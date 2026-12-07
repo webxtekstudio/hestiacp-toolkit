@@ -1,7 +1,12 @@
 #!/bin/bash
 set -o pipefail
 
-CONFIG_FILE="${CONFIG_FILE:-/etc/hestiacp-backup-retention.conf}"
+DEFAULT_CONFIG_FILE="/etc/hestiacp-backup-retention.conf"
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    CONFIG_FILE="$DEFAULT_CONFIG_FILE"
+else
+    CONFIG_FILE="${CONFIG_FILE:-$DEFAULT_CONFIG_FILE}"
+fi
 HESTIA="${HESTIA:-/usr/local/hestia}"
 
 RETENTION_ENABLED="FALSE"
@@ -15,51 +20,97 @@ KEEP_YEARLY_FOR_YEARS=0
 RETENTION_WEEK_FORMAT="%G-W%V"
 RETENTION_DELETE_RELATED_LOGS="TRUE"
 
-for arg in "$@"; do
-    case "$arg" in
-        --config=*) CONFIG_FILE="${arg#*=}" ;;
-    esac
-done
-
-[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
-
 usage() {
     cat <<EOF
-Usage: v-prune-backups [--dry-run|--apply] [--backend local,b2,rclone] [--local-root PATH] [--config PATH] [--help]
+Usage: v-prune-backups [--dry-run|--apply] [--backend=local,b2,rclone] [--local-root=PATH] [--config=PATH] [--help]
 
 Default behavior is safe: disabled unless RETENTION_ENABLED=TRUE, and dry-run unless --apply is used.
 EOF
 }
 
+CLI_DRY_RUN=""
+CLI_RETENTION_ENABLED=""
+CLI_BACKENDS=""
+CLI_LOCAL_ROOT=""
+CLI_CONFIG_FILE=""
+
+# Parse and validate all CLI arguments BEFORE loading any config file.
 for arg in "$@"; do
     case "$arg" in
         --dry-run)
-            RETENTION_DRY_RUN="TRUE"
-            RETENTION_ENABLED="TRUE"
+            CLI_DRY_RUN="TRUE"
+            CLI_RETENTION_ENABLED="TRUE"
             ;;
         --apply)
-            RETENTION_DRY_RUN="FALSE"
-            RETENTION_ENABLED="TRUE"
+            CLI_DRY_RUN="FALSE"
+            CLI_RETENTION_ENABLED="TRUE"
             ;;
         --backend=*)
-            RETENTION_BACKENDS="${arg#*=}"
+            CLI_BACKENDS="${arg#*=}"
             ;;
         --local-root=*)
-            RETENTION_LOCAL_ROOT="${arg#*=}"
+            CLI_LOCAL_ROOT="${arg#*=}"
             ;;
         --config=*)
+            CLI_CONFIG_FILE="${arg#*=}"
             ;;
         --help|-h)
             usage
             exit 0
             ;;
         *)
-            echo "Unknown option: $arg"
-            usage
+            echo "Unknown option: $arg" >&2
+            usage >&2
             exit 1
             ;;
     esac
 done
+
+if [ -n "$CLI_CONFIG_FILE" ]; then
+    if [ "${EUID:-$(id -u)}" -eq 0 ] && { [ -n "${SUDO_USER:-}" ] || [ "$CLI_CONFIG_FILE" != "$DEFAULT_CONFIG_FILE" ]; }; then
+        if [ -n "${SUDO_USER:-}" ] && [ "$CLI_CONFIG_FILE" != "$DEFAULT_CONFIG_FILE" ]; then
+            echo "ERROR: Refusing unsafe config file override (--config) under sudo." >&2
+            exit 1
+        elif [ -n "${SUDO_USER:-}" ]; then
+            echo "ERROR: Refusing --config option under sudo; fixed $DEFAULT_CONFIG_FILE is enforced." >&2
+            exit 1
+        fi
+    fi
+    CONFIG_FILE="$CLI_CONFIG_FILE"
+fi
+
+if [ -L "$CONFIG_FILE" ]; then
+    echo "ERROR: Refusing unsafe config file (symlink): $CONFIG_FILE" >&2
+    exit 1
+fi
+
+if [ -e "$CONFIG_FILE" ]; then
+    if [ ! -f "$CONFIG_FILE" ]; then
+        echo "ERROR: Refusing unsafe config file (not a regular file): $CONFIG_FILE" >&2
+        exit 1
+    fi
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        cfg_uid=$(stat -c '%u' -- "$CONFIG_FILE" 2>/dev/null || true)
+        cfg_mode=$(stat -c '%a' -- "$CONFIG_FILE" 2>/dev/null || true)
+        if [ "$cfg_uid" != "0" ]; then
+            echo "ERROR: Refusing unsafe config file (not owned by UID 0): $CONFIG_FILE" >&2
+            exit 1
+        fi
+        case "$cfg_mode" in
+            ""|*[2367]?|*[2367])
+                echo "ERROR: Refusing unsafe config file (group/world writable mode $cfg_mode): $CONFIG_FILE" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+fi
+
+[ -n "$CLI_DRY_RUN" ] && RETENTION_DRY_RUN="$CLI_DRY_RUN"
+[ -n "$CLI_RETENTION_ENABLED" ] && RETENTION_ENABLED="$CLI_RETENTION_ENABLED"
+[ -n "$CLI_BACKENDS" ] && RETENTION_BACKENDS="$CLI_BACKENDS"
+[ -n "$CLI_LOCAL_ROOT" ] && RETENTION_LOCAL_ROOT="$CLI_LOCAL_ROOT"
 
 is_true() {
     case "$1" in

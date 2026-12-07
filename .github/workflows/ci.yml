@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Linux Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure test runtime dependencies
+        run: |
+          missing=()
+          for cmd in jq php python3 flock; do
+            if ! command -v "$cmd" >/dev/null 2>&1; then
+              case "$cmd" in
+                php) missing+=(php-cli) ;;
+                flock) missing+=(util-linux) ;;
+                *) missing+=("$cmd") ;;
+              esac
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+
+      - name: Verify toolkit manifest
+        run: bash scripts/generate-manifest.sh --check
+
+      - name: Run MCP integration tests
+        run: bash tests/mcp-integration.test.sh
+
+      - name: Run full test suite
+        run: bash tests/run-tests.sh
+
+  debian-bookworm:
+    name: Debian 12 (mawk) Manifest & Integration Suite
+    runs-on: ubuntu-latest
+    container: debian:bookworm-slim
+    steps:
+      - name: Install Debian 12 runtime tools and create unprivileged user
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends bash coreutils findutils git mawk util-linux ca-certificates
+          awk -W version || true
+          useradd -m ci
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run manifest check and MCP integration tests as unprivileged user
+        run: |
+          chown -R ci:ci "$GITHUB_WORKSPACE"
+          su -s /bin/bash ci -c "cd '$GITHUB_WORKSPACE' && bash scripts/generate-manifest.sh --check && bash tests/mcp-integration.test.sh"

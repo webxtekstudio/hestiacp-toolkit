@@ -1,6 +1,26 @@
 #!/bin/bash
 set -o pipefail
 
+NO_EMAIL_MODE=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-email)
+            NO_EMAIL_MODE=1
+            ;;
+        --help|-h)
+            echo "Usage: $0 [--no-email] [--help]"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown option: $arg" >&2
+            echo "Usage: $0 [--no-email] [--help]" >&2
+            exit 2
+            ;;
+    esac
+done
+readonly NO_EMAIL_MODE
+set --
+
 #==========================================
 # CONFIGURATION
 #==========================================
@@ -41,9 +61,18 @@ CHECK_SYSTEM_UPTIME="TRUE"
 # Send email report (TRUE/FALSE)
 SEND_EMAIL_REPORT="TRUE"
 
+SYSTEM_REPORT_CONF="/etc/hestiacp-system-report.conf"
+if [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${SYSTEM_REPORT_ALLOW_NONROOT:-0}" = "1" ]; then
+    SYSTEM_REPORT_CONF="${HESTIA_SYSTEM_REPORT_CONF:-$SYSTEM_REPORT_CONF}"
+fi
+
 # Load external configuration if exists
-if [ -f "/etc/hestiacp-system-report.conf" ]; then
-    source /etc/hestiacp-system-report.conf
+if [ -f "$SYSTEM_REPORT_CONF" ]; then
+    source "$SYSTEM_REPORT_CONF"
+fi
+
+if [ "${NO_EMAIL_MODE:-0}" = "1" ]; then
+    SEND_EMAIL_REPORT="FALSE"
 fi
 #==========================================
 
@@ -104,6 +133,9 @@ get_mail_from_address() {
 
 # Email notification on unexpected fatal crash (trap)
 _send_fatal_email_sysreport() {
+    if [ "${NO_EMAIL_MODE:-0}" = "1" ] || { [ "${SEND_EMAIL_REPORT:-}" != "TRUE" ] && [ "${SEND_EMAIL_REPORT:-}" != "true" ]; }; then
+        return 0
+    fi
     local exit_code="$1"
     local line="$2"
     [ "$exit_code" -eq 0 ] 2>/dev/null && return 0
@@ -2195,6 +2227,9 @@ _sysreport_html_escape() {
 }
 
 send_html_email() {
+    if [ "${NO_EMAIL_MODE:-0}" = "1" ] || { [ "${SEND_EMAIL_REPORT:-}" != "TRUE" ] && [ "${SEND_EMAIL_REPORT:-}" != "true" ]; }; then
+        return 0
+    fi
     local admin_email
     admin_email=$(printf '%s' "$1" | tr -d '\r\n')
     [ -z "$admin_email" ] && return 1
