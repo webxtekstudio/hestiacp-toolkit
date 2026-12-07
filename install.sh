@@ -140,26 +140,14 @@ if [ "$EUID" -ne 0 ] && [ "${HESTIA_INSTALL_ALLOW_NONROOT:-0}" != "1" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Recursion & concurrency guard
+# 3. Recursion, APT-hook detection & concurrency guard
 #    - Env guard catches direct child re-entry (e.g. sub-module -> apt -> DPkg::Post-Invoke)
+#    - Legacy APT-hook detection runs before flock so lock contention exits 0 under apt/dpkg
 #    - Kernel flock in root-owned /run prevents concurrent runs without /tmp symlink/DoS risk
 #    - Sub-processes run with 9>&- so no child or daemon inherits the lock FD
 # ---------------------------------------------------------------------------
 [ "${HESTIA_TOOLS_INSTALLING:-}" = "1" ] && exit 0
 export HESTIA_TOOLS_INSTALLING=1
-
-LOCK_DIR="${LOCK_DIR_OVERRIDE:-/run}"
-[ -d "$LOCK_DIR" ] || LOCK_DIR="/var/lock"
-LOCK_FILE="$LOCK_DIR/hestiacp-useful-tools.lock"
-
-if command -v flock >/dev/null 2>&1; then
-    (umask 077 && : >> "$LOCK_FILE") 2>/dev/null || true
-    exec 9>"$LOCK_FILE"
-    if ! flock -n 9; then
-        echo "[INFO] Another HestiaCP tools installation is already in progress - skipping."
-        exit 0
-    fi
-fi
 
 # Legacy APT DPkg::Post-Invoke calls install.sh with 0 arguments, </dev/null, and no SSH/sudo session.
 # Restrict automatic APT-hook downgrade to actual dpkg/apt parent invocations (or explicit --apt-hook).
@@ -167,6 +155,58 @@ if [ "$ORIG_ARGC" -eq 0 ] && [ ! -t 0 ] && [ "$INTERACTIVE_WIZARD_OVERRIDE" != t
     ppid_comm="$(ps -o comm= -p "${PPID:-0}" 2>/dev/null | tr -d '[:space:]' || true)"
     if [ -n "${DPKG_FRONTEND_LOCKED:-}" ] || [ -n "${APT_HOOK_INFO_FD:-}" ] || [[ "$ppid_comm" =~ ^(dpkg|apt|apt-get)$ ]]; then
         export HESTIA_APT_HOOK=1
+    fi
+fi
+
+LOCK_DIR="${LOCK_DIR_OVERRIDE:-/run}"
+[ -d "$LOCK_DIR" ] || LOCK_DIR="/var/lock"
+LOCK_FILE="$LOCK_DIR/hestiacp-useful-tools.lock"
+
+if [ -L "$LOCK_FILE" ]; then
+    echo "ERROR: Refusing symlinked installer lock file: $LOCK_FILE" >&2
+    exit 1
+fi
+
+verify_inherited_lock_fd() {
+    local lock_fd="${HESTIA_TOOLS_LOCK_FD:-}"
+    local fd_target="/proc/self/fd/$lock_fd"
+    local fd_id="" file_id=""
+
+    case "$lock_fd" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    [ "$lock_fd" -gt 2 ] 2>/dev/null || return 1
+    [ -e "$fd_target" ] && [ -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ] || return 1
+
+    fd_id="$(stat -Lc '%d:%i' -- "$fd_target" 2>/dev/null || true)"
+    file_id="$(stat -c '%d:%i' -- "$LOCK_FILE" 2>/dev/null || true)"
+    [ -n "$fd_id" ] && [ "$fd_id" = "$file_id" ] || return 1
+
+    # Confirm the lock file actually has an active exclusive flock held by an ancestor.
+    if (exec 8>"$LOCK_FILE" && flock -n 8) 2>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
+if command -v flock >/dev/null 2>&1; then
+    if verify_inherited_lock_fd; then
+        :
+    else
+        (umask 077 && : >> "$LOCK_FILE") 2>/dev/null || true
+        if [ -L "$LOCK_FILE" ]; then
+            echo "ERROR: Refusing symlinked installer lock file: $LOCK_FILE" >&2
+            exit 1
+        fi
+        exec 9>"$LOCK_FILE"
+        if ! flock -n 9; then
+            if [ "${HESTIA_APT_HOOK:-0}" = "1" ]; then
+                echo "[INFO] Another HestiaCP tools installation is already in progress - skipping (APT hook)." >&2
+                exit 0
+            fi
+            echo "TOOLKIT_LOCK_BUSY: Another HestiaCP tools installation is already in progress." >&2
+            exit 75
+        fi
     fi
 fi
 
@@ -613,8 +653,8 @@ CRONHEADER
             "root /usr/local/hestia/bin/v-clean-garbage >> /var/log/hestia/clean-garbage.log 2>&1" || cron_write_ok=false
 
         add_cron_entry "github-mirror-sync" \
-            "0 */12 * * *" \
-            "root /usr/local/hestia/bin/v-github-mirror >> /var/log/hestia/github-mirror.cron.log 2>&1" || cron_write_ok=false
+            "0 * * * *" \
+            "root /usr/local/hestia/bin/v-github-mirror --scheduled >> /var/log/hestia/github-mirror.cron.log 2>&1" || cron_write_ok=false
 
         add_cron_entry "github-mirror-weekly-report" \
             "0 6 * * 0" \

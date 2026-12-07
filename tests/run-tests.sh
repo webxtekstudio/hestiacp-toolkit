@@ -16,11 +16,17 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS_COUNT=0
+SKIP_COUNT=0
 FAIL_COUNT=0
 
 pass() {
     echo "  [PASS] $1"
     PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+skip() {
+    echo "  [SKIP] $1"
+    SKIP_COUNT=$((SKIP_COUNT + 1))
 }
 
 fail() {
@@ -73,6 +79,20 @@ for cand_dir in /run /dev/shm "${TMPDIR:-/tmp}" /tmp; do
 done
 SAND_DIR=$(mktemp -d "${SAND_BASE}/hestia-test.XXXXXX")
 trap 'rm -rf "$SAND_DIR"' EXIT
+
+supports_posix_chmod() {
+    local probe mode
+    probe=$(mktemp "${SAND_DIR}/chmod-probe.XXXXXX" 2>/dev/null) || return 1
+    chmod 0640 "$probe" 2>/dev/null || { rm -f "$probe"; return 1; }
+    mode=$(stat -c '%a' "$probe" 2>/dev/null || echo "")
+    rm -f "$probe"
+    [ "$mode" = "640" ]
+}
+
+HAS_POSIX_CHMOD=false
+if supports_posix_chmod; then
+    HAS_POSIX_CHMOD=true
+fi
 
 mkdir -p "$SAND_DIR/bin"
 cat > "$SAND_DIR/bin/systemctl" << 'EOF'
@@ -217,6 +237,8 @@ sed -n '/^sanitize_tenant_web_logs()/,/^}/p' "$REPO_ROOT/scripts/server-hardenin
 
 if [ ! -s "$WEB_FN_SCRIPT" ]; then
     fail "sanitize_tenant_web_logs() function is missing from v-harden-server"
+elif ! command -v python3 >/dev/null 2>&1; then
+    skip "sanitize_tenant_web_logs() B40/B61 tests skipped (python3 not installed)"
 else
     mkdir -p "$SAND_DIR/home/user1/web/example.com/public_html/wp-content/uploads/wc-logs" \
              "$SAND_DIR/home/user1/web/example.com/public_html/wp-content/yaymail-logs" \
@@ -254,17 +276,21 @@ EOF
         fail "0-byte wp-content/debug.log was not removed"
     fi
 
-    nonempty_perm=$(stat -c '%a' "$SAND_DIR/home/user1/web/example.org/public_html/wp-content/debug.log" 2>/dev/null || echo "missing")
-    wc_perm=$(stat -c '%a' "$SAND_DIR/home/user1/web/example.com/public_html/wp-content/uploads/wc-logs/fatal-errors.log" 2>/dev/null || echo "missing")
-    ym_perm=$(stat -c '%a' "$SAND_DIR/home/user1/web/example.com/public_html/wp-content/yaymail-logs/yaymail.log" 2>/dev/null || echo "missing")
-
-    if { [ "$nonempty_perm" = "640" ] && [ "$wc_perm" = "640" ] && [ "$ym_perm" = "640" ]; } || \
-       { grep -q "0640 .*example.org/public_html/wp-content/debug.log" "$SAND_DIR/chmod_calls.txt" && \
-         grep -q "0640 .*wc-logs/fatal-errors.log" "$SAND_DIR/chmod_calls.txt" && \
-         grep -q "0640 .*yaymail-logs/yaymail.log" "$SAND_DIR/chmod_calls.txt"; }; then
-        pass "Clamps non-empty debug.log and world-readable *.log files in public_html to 0640 (fixes B40 WARN)"
+    if [ "$HAS_POSIX_CHMOD" != true ]; then
+        skip "Clamping non-empty *.log files to 0640 skipped (host filesystem lacks POSIX chmod bits)"
     else
-        fail "Expected 640 on non-empty logs, got debug.log=$nonempty_perm wc=$wc_perm yaymail=$ym_perm"
+        nonempty_perm=$(stat -c '%a' "$SAND_DIR/home/user1/web/example.org/public_html/wp-content/debug.log" 2>/dev/null || echo "missing")
+        wc_perm=$(stat -c '%a' "$SAND_DIR/home/user1/web/example.com/public_html/wp-content/uploads/wc-logs/fatal-errors.log" 2>/dev/null || echo "missing")
+        ym_perm=$(stat -c '%a' "$SAND_DIR/home/user1/web/example.com/public_html/wp-content/yaymail-logs/yaymail.log" 2>/dev/null || echo "missing")
+
+        if { [ "$nonempty_perm" = "640" ] && [ "$wc_perm" = "640" ] && [ "$ym_perm" = "640" ]; } || \
+           { grep -q "0640 .*example.org/public_html/wp-content/debug.log" "$SAND_DIR/chmod_calls.txt" && \
+             grep -q "0640 .*wc-logs/fatal-errors.log" "$SAND_DIR/chmod_calls.txt" && \
+             grep -q "0640 .*yaymail-logs/yaymail.log" "$SAND_DIR/chmod_calls.txt"; }; then
+            pass "Clamps non-empty debug.log and world-readable *.log files in public_html to 0640 (fixes B40 WARN)"
+        else
+            fail "Expected 640 on non-empty logs, got debug.log=$nonempty_perm wc=$wc_perm yaymail=$ym_perm"
+        fi
     fi
 fi
 
@@ -290,7 +316,407 @@ else
     fail "v-github-mirror or github-mirror.conf.sample missing _ensure_user_top_dir() / git/<repo> defaults"
 fi
 
+if grep -q '^_summarize_git_err()' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q '^audit_github_drift()' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q '^_mirror_id()' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q '^_is_mirror_due()' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q -- '--audit' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q -- '--scheduled' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q 'FINAL_STATUS="FAILED"' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q 'exit 1' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q 'ALLOW_USER_MIRRORS="true"' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+   grep -q 'ALLOW_USER_MIRRORS="true"' "$REPO_ROOT/scripts/github-mirror/github-mirror.settings.sample" && \
+   grep -q 'DEFAULT_SCHEDULE="daily"' "$REPO_ROOT/scripts/github-mirror/github-mirror.settings.sample" && \
+   [ -f "$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" ] && \
+   [ -f "$REPO_ROOT/scripts/github-mirror/lib/vault.py" ] && \
+   [ -f "$REPO_ROOT/scripts/github-mirror/web/custom_scripts/github-mirror-ui.php" ] && \
+   [ -f "$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" ] && \
+   [ -f "$REPO_ROOT/scripts/github-mirror/web/templates/list_backup_github.php" ] && \
+   grep -q 'list_backup_github.php' "$REPO_ROOT/scripts/github-mirror/install.sh"; then
+    pass "v-github-mirror, v-github-mirror-ctl, vault.py, Backups Web UI, and hybrid defaults are present"
+else
+    fail "Missing hybrid GitHub mirror, vault, Web UI, or settings sample contracts"
+fi
+
+if command -v php >/dev/null 2>&1; then
+    if php -l "$REPO_ROOT/scripts/github-mirror/web/custom_scripts/github-mirror-ui.php" >/dev/null 2>&1 && \
+       php -l "$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" >/dev/null 2>&1 && \
+       php -l "$REPO_ROOT/scripts/github-mirror/web/templates/list_backup_github.php" >/dev/null 2>&1; then
+        pass "GitHub Mirrors Backups Web UI PHP files passed 'php -l' syntax checks"
+    else
+        fail "PHP syntax error in GitHub Mirrors Backups Web UI files"
+    fi
+else
+    skip "GitHub Mirrors Web UI PHP syntax check skipped (php not installed)"
+fi
+
+GM_TEST_DIR="$SAND_DIR/gm_test"
+mkdir -p "$GM_TEST_DIR/hestia/web/inc"
+GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
+{
+    sed -n '/^html_escape()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^send_html_email()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^sanitize_repo_url()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_summarize_git_err()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_mirror_id()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_resolve_schedule()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_is_mirror_due()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_load_readonly_token()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_load_scope_token()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^audit_github_drift()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+} > "$GM_FN_SCRIPT"
+
+if bash -n "$GM_FN_SCRIPT" >/dev/null 2>&1; then
+    pass "Extracted v-github-mirror functions pass 'bash -n' cleanly"
+else
+    fail "Extracted v-github-mirror functions failed 'bash -n'"
+fi
+
+gm_sched_ok=false
+if bash -c "
+    source '$GM_FN_SCRIPT'
+    id1=\$(_mirror_id 'admin' 'user1' 'git/repo-a')
+    id2=\$(_mirror_id 'user' 'user1' 'git/repo-a')
+    [ \"\${#id1}\" -eq 12 ] && [ \"\$id1\" != \"\$id2\" ] || exit 1
+    [ \"\$(_resolve_schedule 'inherit')\" = 'daily' ] || exit 1
+    ! _is_mirror_due 'manual' 0 1000000 || exit 1
+    _is_mirror_due 'daily' 0 1000000 || exit 1
+    ! _is_mirror_due 'daily' 990000 1000000 || exit 1
+    _is_mirror_due 'daily' 900000 1000000 || exit 1
+    _is_mirror_due '6h' 970000 1000000 || exit 1
+    ! _is_mirror_due 'weekly' 800000 1000000 || exit 1
+    _is_mirror_due 'weekly' 200000 1000000 || exit 1
+"; then
+    gm_sched_ok=true
+fi
+if [ "$gm_sched_ok" = true ]; then
+    pass "_mirror_id(), _resolve_schedule(), and _is_mirror_due() enforce deterministic IDs and due intervals"
+else
+    fail "_mirror_id() / _is_mirror_due() unit test failed"
+fi
+
+gm_err_summary=$(bash -c "
+    source '$GM_FN_SCRIPT'
+    raw=\$'Cloning into bare repository...\nAuthorization: Basic dG9rZW4xMjM=\nfatal: unable to access '\''https://x-access-token:secret123@github.com/example-org/private-repo.git/'\'': The requested URL returned error: 403'
+    _summarize_git_err \"\$raw\"
+")
+gm_long_err=$(bash -c "
+    source '$GM_FN_SCRIPT'
+    long_msg='fatal: '$(printf 'a%.0s' {1..260})
+    _summarize_git_err \"\$long_msg\"
+")
+if printf '%s' "$gm_err_summary" | grep -q 'fatal: unable to access' && \
+   printf '%s' "$gm_err_summary" | grep -q 'https://\*\*\*@github.com/example-org/private-repo.git/' && \
+   ! printf '%s' "$gm_err_summary" | grep -q 'secret123' && \
+   ! printf '%s' "$gm_err_summary" | grep -q 'dG9rZW4xMjM=' && \
+   [ "${#gm_long_err}" -eq 220 ] && [[ "$gm_long_err" == *"..." ]]; then
+    pass "_summarize_git_err() extracts fatal line, redacts credentials, and truncates long errors to 220 chars"
+else
+    fail "_summarize_git_err() failed (summary='$gm_err_summary', len=${#gm_long_err})"
+fi
+
+cat > "$GM_TEST_DIR/hestia/web/inc/mail-wrapper.php" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$GM_TEST_DIR/email_args.txt"
+cat > "$GM_TEST_DIR/email_body.html"
+EOF
+chmod +x "$GM_TEST_DIR/hestia/web/inc/mail-wrapper.php"
+
+HESTIA="$GM_TEST_DIR/hestia" bash -c "
+    source '$GM_FN_SCRIPT'
+    REPOS_SUCCESS=('user1/https://github.com/example-org/ok-repo.git (Updated: 2026-01-01 00:00 - abc1234)')
+    REPOS_WARNINGS=(\"Renamed or transferred: configured 'example-org/<script>old' now resolves to 'example-org/new'\")
+    REPOS_FAILED=()
+    send_html_email 'WARNING' 'admin@example.com'
+"
+if grep -q 'GitHub Mirror Report - .* - WARNING' "$GM_TEST_DIR/email_args.txt" && \
+   grep -q 'COMPLETED WITH WARNINGS' "$GM_TEST_DIR/email_body.html" && \
+   grep -q 'Warnings &amp; Drift (1)' "$GM_TEST_DIR/email_body.html" && \
+   grep -q '&lt;script&gt;old' "$GM_TEST_DIR/email_body.html" && \
+   ! grep -q '<script>old' "$GM_TEST_DIR/email_body.html"; then
+    pass "send_html_email() renders WARNING reports, escapes HTML, and includes Warnings & Drift section"
+else
+    fail "send_html_email() WARNING rendering failed"
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    skip "audit_github_drift() mock HTTP API tests skipped (python3 not installed)"
+else
+    cat > "$GM_TEST_DIR/mirror.conf" << 'EOF'
+admin|https://github.com/example-org/old-name.git|main|git/old-name|overwrite
+admin|git@github.com:example-org/archived-repo.git|main|git/archived-repo|overwrite
+admin|https://github.com/example-org/ok-repo.git|main|git/ok-repo|overwrite
+EOF
+    cat > "$GM_TEST_DIR/mock_api.py" << 'EOF'
+import datetime, http.server, json, os, sys
+
+port_file = sys.argv[1]
+exp_str = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+REPOS = {
+    "/repos/example-org/old-name": {
+        "full_name": "example-org/new-name",
+        "archived": False,
+        "disabled": False,
+        "owner": {"login": "example-org", "type": "Organization"},
+    },
+    "/repos/example-org/archived-repo": {
+        "full_name": "example-org/archived-repo",
+        "archived": True,
+        "disabled": False,
+        "owner": {"login": "example-org", "type": "Organization"},
+    },
+    "/repos/example-org/ok-repo": {
+        "full_name": "example-org/ok-repo",
+        "archived": False,
+        "disabled": False,
+        "owner": {"login": "example-org", "type": "Organization"},
+    },
+}
+
+ORG_REPOS = [
+    {"name": "new-name", "full_name": "example-org/new-name", "archived": False, "fork": False, "disabled": False, "default_branch": "main"},
+    {"name": "archived-repo", "full_name": "example-org/archived-repo", "archived": True, "fork": False, "disabled": False, "default_branch": "main"},
+    {"name": "ok-repo", "full_name": "example-org/ok-repo", "archived": False, "fork": False, "disabled": False, "default_branch": "main"},
+    {"name": "ignored-repo", "full_name": "example-org/ignored-repo", "archived": False, "fork": False, "disabled": False, "default_branch": "main"},
+    {"name": "some-fork", "full_name": "example-org/some-fork", "archived": False, "fork": True, "disabled": False, "default_branch": "main"},
+    {"name": "missing-active-repo", "full_name": "example-org/missing-active-repo", "archived": False, "fork": False, "disabled": False, "default_branch": "main"},
+]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in REPOS:
+            code, payload = 200, REPOS[path]
+        elif path == "/orgs/example-org/repos":
+            code, payload = 200, ORG_REPOS
+        else:
+            code, payload = 404, {"message": "Not Found"}
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("github-authentication-token-expiration", exp_str)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, format, *args):
+        return
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+tmp_port = port_file + ".tmp"
+with open(tmp_port, "w", encoding="utf-8") as fh:
+    fh.write(str(srv.server_address[1]))
+os.replace(tmp_port, port_file)
+srv.serve_forever()
+EOF
+    python3 "$GM_TEST_DIR/mock_api.py" "$GM_TEST_DIR/api.port" &
+    GM_API_PID=$!
+    gm_wait=0
+    while [ ! -s "$GM_TEST_DIR/api.port" ] && [ "$gm_wait" -lt 40 ]; do
+        sleep 0.1
+        gm_wait=$((gm_wait + 1))
+    done
+    gm_port=$(cat "$GM_TEST_DIR/api.port" 2>/dev/null || echo "")
+
+    if [ -z "$gm_port" ]; then
+        kill "$GM_API_PID" 2>/dev/null || true
+        wait "$GM_API_PID" 2>/dev/null || true
+        fail "audit_github_drift() mock HTTP server failed to start"
+    else
+        gm_audit_rc=0
+        gm_audit_out=$(bash -c "
+            source '$GM_FN_SCRIPT'
+            CONFIG_FILE='$GM_TEST_DIR/mirror.conf'
+            VAULT_DIR='$GM_TEST_DIR/empty_vault'
+            VAULT_KEY_FILE='$GM_TEST_DIR/empty_vault.key'
+            GITHUB_API_BASE='http://127.0.0.1:$gm_port'
+            AUDIT_UNMIRRORED_ORG_REPOS='true'
+            AUDIT_IGNORE_REPOS='example-org/ignored-repo'
+            TOKEN_EXPIRY_WARN_DAYS=14
+            REPOS_WARNINGS=()
+            _load_readonly_token() { printf '%s' 'mock_pat_token_value_123'; }
+            log() { printf '%s\n' \"\$1\"; }
+            audit_github_drift
+            printf 'WARN_COUNT=%d\n' \"\${#REPOS_WARNINGS[@]}\"
+        " 2>&1) || gm_audit_rc=$?
+        kill "$GM_API_PID" 2>/dev/null || true
+        wait "$GM_API_PID" 2>/dev/null || true
+
+        if [ "$gm_audit_rc" -eq 0 ] && \
+           printf '%s' "$gm_audit_out" | grep -q "WARN_COUNT=4" && \
+           printf '%s' "$gm_audit_out" | grep -q "Renamed or transferred: configured 'example-org/old-name' now resolves to 'example-org/new-name'" && \
+           printf '%s' "$gm_audit_out" | grep -q "Archived repository: 'example-org/archived-repo' is archived on GitHub" && \
+           printf '%s' "$gm_audit_out" | grep -q "Unmirrored active org repository: 'example-org/missing-active-repo'" && \
+           printf '%s' "$gm_audit_out" | grep -q "GitHub PAT expires in " && \
+           ! printf '%s' "$gm_audit_out" | grep -q "ignored-repo" && \
+           ! printf '%s' "$gm_audit_out" | grep -q "some-fork" && \
+           ! printf '%s' "$gm_audit_out" | grep -q "mock_pat_token_value_123"; then
+            pass "audit_github_drift() detects renamed, archived, unmirrored org repos, and expiring PAT without token leaks"
+        else
+            fail "audit_github_drift() mock HTTP test failed (rc=$gm_audit_rc, out=$gm_audit_out)"
+        fi
+    fi
+
+    if command -v openssl >/dev/null 2>&1; then
+        GM_VAULT_TEST_DIR="$GM_TEST_DIR/vault_test"
+        mkdir -p "$GM_VAULT_TEST_DIR"
+        if python3 - "$REPO_ROOT/scripts/github-mirror/lib/vault.py" "$GM_VAULT_TEST_DIR" << 'PYEOF'
+import importlib.util, json, os, sys
+vpath, tdir = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("gm_vault", vpath)
+v = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(v)
+
+vdir = os.path.join(tdir, "vault")
+kfile = os.path.join(tdir, ".vault.key")
+leg = os.path.join(tdir, "legacy.token")
+
+with open(leg, "w", encoding="utf-8") as fh:
+    fh.write("legacy_pat_secret_abc\n")
+os.chmod(leg, 0o600)
+
+assert v.read_slot("admin", vault_dir=vdir, master_key_file=kfile, legacy_token_file=leg)["pat"] == "legacy_pat_secret_abc"
+assert v.read_slot("user", "user1", vault_dir=vdir, master_key_file=kfile, legacy_token_file=leg)["pat"] == ""
+
+mig = v.migrate_legacy_admin_token(vault_dir=vdir, master_key_file=kfile, legacy_token_file=leg)
+assert mig["migrated"] is True
+assert not os.path.exists(leg)
+assert v.read_slot("admin", vault_dir=vdir, master_key_file=kfile, legacy_token_file=leg)["pat"] == "legacy_pat_secret_abc"
+
+v.write_slot("user", "user1", pat="user1_secret_xyz", label="User1 Key", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+assert v.read_slot("user", "user1", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")["pat"] == "user1_secret_xyz"
+assert v.read_slot("user", "user2", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")["pat"] == ""
+
+# Tamper check must fail closed
+enc_path = os.path.join(vdir, "user-user1.enc")
+os.chmod(enc_path, 0o600)
+with open(enc_path, "r", encoding="utf-8") as fh:
+    env = json.load(fh)
+env["ct"] = "A" + env["ct"][1:]
+with open(enc_path, "w", encoding="utf-8") as fh:
+    json.dump(env, fh)
+os.chmod(enc_path, 0o400)
+try:
+    v.read_slot("user", "user1", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+    raise AssertionError("Tampered ciphertext should raise VaultError")
+except v.VaultError:
+    pass
+PYEOF
+        then
+            pass "vault.py AES-256 + HMAC-SHA256 encrypts/decrypts, migrates legacy token, isolates user slots, and rejects tampering"
+        else
+            fail "vault.py functional test failed"
+        fi
+    else
+        skip "vault.py OpenSSL encryption tests skipped (openssl not installed)"
+    fi
+
+    # Functional RBAC, isolation, live repos catalog, and log filtering tests for v-github-mirror-ctl
+    GM_CTL_DIR="$GM_TEST_DIR/ctl_test"
+    mkdir -p "$GM_CTL_DIR/hestia/data/users/admin" \
+             "$GM_CTL_DIR/hestia/data/users/user1" \
+             "$GM_CTL_DIR/hestia/data/users/user2" \
+             "$GM_CTL_DIR/etc/users" \
+             "$GM_CTL_DIR/etc/vault" \
+             "$GM_CTL_DIR/state/cache" \
+             "$GM_CTL_DIR/home/user1/web/example.com/private" \
+             "$GM_CTL_DIR/home/user2"
+    printf "ROLE='admin'\nSUSPENDED='no'\n" > "$GM_CTL_DIR/hestia/data/users/admin/user.conf"
+    printf "ROLE='user'\nSUSPENDED='no'\n" > "$GM_CTL_DIR/hestia/data/users/user1/user.conf"
+    printf "DOMAIN='example.com'\n" > "$GM_CTL_DIR/hestia/data/users/user1/web.conf"
+    printf "ROLE='user'\nSUSPENDED='no'\n" > "$GM_CTL_DIR/hestia/data/users/user2/user.conf"
+    : > "$GM_CTL_DIR/etc/mirror.conf"
+    cat > "$GM_CTL_DIR/state/github-mirror.log" << 'EOF'
+2026-12-07 01:30:01 - [user=user1][scope=admin][id=111111111111] SUCCESS: Updated https://github.com/example-org/admin-repo.git
+2026-12-07 01:30:02 - [user=user2][scope=user][id=222222222222] SUCCESS: Updated https://github.com/example-org/user2-repo.git
+EOF
+
+    python3 "$GM_TEST_DIR/mock_api.py" "$GM_CTL_DIR/api.port" &
+    GM_CTL_API_PID=$!
+    gm_wait=0
+    while [ ! -s "$GM_CTL_DIR/api.port" ] && [ "$gm_wait" -lt 40 ]; do
+        sleep 0.1
+        gm_wait=$((gm_wait + 1))
+    done
+    gm_ctl_port=$(cat "$GM_CTL_DIR/api.port" 2>/dev/null || echo "")
+
+    if [ -z "$gm_ctl_port" ]; then
+        kill "$GM_CTL_API_PID" 2>/dev/null || true
+        wait "$GM_CTL_API_PID" 2>/dev/null || true
+        fail "v-github-mirror-ctl mock HTTP server failed to start"
+    else
+        ctl_ok=false
+        if env \
+            HESTIA_MIRROR_CTL_TEST_MODE=1 \
+            HESTIA="$GM_CTL_DIR/hestia" \
+            CONFIG_FILE="$GM_CTL_DIR/etc/mirror.conf" \
+            SETTINGS_FILE="$GM_CTL_DIR/etc/mirror.settings" \
+            TOKEN_FILE="$GM_CTL_DIR/etc/legacy.token" \
+            USER_CONF_DIR="$GM_CTL_DIR/etc/users" \
+            VAULT_DIR="$GM_CTL_DIR/etc/vault" \
+            VAULT_KEY_FILE="$GM_CTL_DIR/etc/.vault.key" \
+            VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+            STATE_FILE="$GM_CTL_DIR/state/state.json" \
+            CACHE_DIR="$GM_CTL_DIR/state/cache" \
+            LOG_FILE="$GM_CTL_DIR/state/github-mirror.log" \
+            HOME_ROOT="$GM_CTL_DIR/home" \
+            GITHUB_API_BASE="http://127.0.0.1:$gm_ctl_port" \
+            bash -c '
+                set -e
+                CTL="'"$REPO_ROOT"'/scripts/github-mirror/v-github-mirror-ctl"
+                admin_add=$("$CTL" add --actor admin --user user1 --repo https://github.com/example-org/admin-repo.git --branch main --dest git/admin-repo)
+                admin_id=$(printf "%s" "$admin_add" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
+
+                # User1 sees admin mirror as read-only
+                u1_list=$("$CTL" list --json --actor user1)
+                printf "%s" "$u1_list" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+assert len(d[\"mirrors\"]) == 1
+m = d[\"mirrors\"][0]
+assert m[\"managed_by\"] == \"admin\" and m[\"can_edit\"] is False and m[\"can_delete\"] is False
+"
+
+                # User1 cannot edit, delete, or collide with admin mirror
+                ! "$CTL" edit --actor user1 --id "$admin_id" --branch dev >/dev/null 2>&1
+                ! "$CTL" delete --actor user1 --id "$admin_id" >/dev/null 2>&1
+                ! "$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/x.git --branch main --dest git/admin-repo >/dev/null 2>&1
+
+                # User1 cannot escape private paths, target user2, or use SSH/SSRF URLs
+                ! "$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/x.git --branch main --dest web/example.com/public_html/x >/dev/null 2>&1
+                ! "$CTL" add --actor user1 --user user2 --repo https://github.com/example-org/x.git --branch main --dest git/x >/dev/null 2>&1
+                ! "$CTL" add --actor user1 --user user1 --repo git@github.com:example-org/x.git --branch main --dest git/x >/dev/null 2>&1
+                ! "$CTL" add --actor user1 --user user1 --repo https://127.0.0.1/example-org/x.git --branch main --dest git/x >/dev/null 2>&1
+
+                # User1 can add own mirror into git/ or owned web/<domain>/private/
+                u1_add=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/ok-repo.git --branch main --dest web/example.com/private/ok-repo --schedule daily)
+                u1_id=$(printf "%s" "$u1_add" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
+
+                # Logs are strictly scoped to user1
+                u1_logs=$("$CTL" logs --actor user1)
+                printf "%s" "$u1_logs" | grep -q "admin-repo"
+                ! printf "%s" "$u1_logs" | grep -q "user2-repo"
+
+                # User1 can delete own mirror cleanly
+                "$CTL" delete --actor user1 --id "$u1_id" >/dev/null
+            '; then
+            ctl_ok=true
+        fi
+        kill "$GM_CTL_API_PID" 2>/dev/null || true
+        wait "$GM_CTL_API_PID" 2>/dev/null || true
+
+        if [ "$ctl_ok" = true ]; then
+            pass "v-github-mirror-ctl enforces Admin lock, path/SSRF/URL isolation, user CRUD, and scoped log filtering"
+        else
+            fail "v-github-mirror-ctl RBAC & isolation test failed"
+        fi
+    fi
+fi
+
 # Test v-verify-backups monthly .tar schedule auto-detection + Restic snapshot verification
+if ! command -v jq >/dev/null 2>&1; then
+    skip "v-verify-backups Restic JSON tests skipped (jq not installed)"
+else
 VB_DIR="$SAND_DIR/vb_test"
 mkdir -p "$VB_DIR/hestia/conf" "$VB_DIR/hestia/data/users/alice" "$VB_DIR/backup" "$VB_DIR/bin"
 cat > "$VB_DIR/hestia/conf/hestia.conf" << EOF
@@ -357,6 +783,7 @@ if [ "$vb_ordered_rc" -eq 0 ] && printf '%s' "$vb_ordered_out" | grep -q 'restic
     pass "v-verify-backups selects the newest snapshot independently of array order and declares metadata scope"
 else
     fail "Restic ordering or verification-scope regression"
+fi
 fi
 
 # Test v-restic-manager (--init-master-key, --run-daily, staging cleanup, key enrollment & BACKUPS_INCREMENTAL propagation)
@@ -469,6 +896,9 @@ else
 fi
 
 # Test v-restic-manager --export-tar (reconstructs HestiaCP v-restore-user compatible .tar archive from Restic snapshot)
+if ! command -v flock >/dev/null 2>&1; then
+    skip "v-restic-manager --export-tar test skipped (flock not installed)"
+else
 mkdir -p "$RM_DIR/backup"
 cat >> "$RM_DIR/hestia/conf/hestia.conf" << EOF
 BACKUP='$RM_DIR/backup'
@@ -514,18 +944,37 @@ if [ "$rm_export_rc" -eq 0 ] && \
 else
     fail "v-restic-manager --export-tar failed (rc=$rm_export_rc): $rm_export_out"
 fi
+fi
 
 # -----------------------------------------------------------------------------
-if bash "$REPO_ROOT/tests/restic-export.test.sh"; then
+export_test_rc=0
+bash "$REPO_ROOT/tests/restic-export.test.sh" || export_test_rc=$?
+if [ "$export_test_rc" -eq 0 ]; then
     pass "Restic exports publish complete archives atomically and serialize concurrent downloads"
+elif [ "$export_test_rc" -eq 77 ]; then
+    skip "Restic export regression suite skipped (flock not installed)"
 else
     fail "Restic export regression suite failed"
 fi
 
-if bash "$REPO_ROOT/tests/mail-forward-policy.test.sh"; then
-    pass "Mail forward policy suite passed (hooks, PHP enforcement, audit, S67)"
+if ! command -v php >/dev/null 2>&1; then
+    skip "Mail forward policy suite skipped (php not installed)"
 else
-    fail "Mail forward policy regression suite failed"
+    mfp_test_rc=0
+    bash "$REPO_ROOT/tests/mail-forward-policy.test.sh" || mfp_test_rc=$?
+    if [ "$mfp_test_rc" -eq 0 ]; then
+        pass "Mail forward policy suite passed (hooks, PHP enforcement, audit, S67)"
+    elif [ "$mfp_test_rc" -eq 77 ]; then
+        skip "Mail forward policy suite skipped"
+    else
+        fail "Mail forward policy regression suite failed"
+    fi
+fi
+
+if bash "$REPO_ROOT/tests/mcp-integration.test.sh"; then
+    pass "MCP integration suite passed (manifest check, v-system-report --no-email, install.sh lock-busy)"
+else
+    fail "MCP integration regression suite failed"
 fi
 
 # 5. v-security-audit Accuracy (S15c .local filter & S38/S59 ACCOUNTS='0')
@@ -642,10 +1091,10 @@ run_sandbox_install() {
     fi
 
     if [ -n "${SANDBOX_STDIN:-}" ]; then
-        printf '%b' "$SANDBOX_STDIN" | env -u SSH_CONNECTION -u SUDO_USER -u HESTIA_APT_HOOK "${cmd_args[@]}" \
+        printf '%b' "$SANDBOX_STDIN" | env -u SSH_CONNECTION -u SUDO_USER -u HESTIA_APT_HOOK -u DPKG_FRONTEND_LOCKED -u APT_HOOK_INFO_FD "${cmd_args[@]}" \
             bash "$REPO_ROOT/install.sh" "$@" >/dev/null 2>&1
     else
-        env -u SSH_CONNECTION -u SUDO_USER -u HESTIA_APT_HOOK "${cmd_args[@]}" \
+        env -u SSH_CONNECTION -u SUDO_USER -u HESTIA_APT_HOOK -u DPKG_FRONTEND_LOCKED -u APT_HOOK_INFO_FD "${cmd_args[@]}" \
             bash "$REPO_ROOT/install.sh" "$@" </dev/null >/dev/null 2>&1
     fi
 }
@@ -896,20 +1345,24 @@ else
     fail "install.sh interactive wizard failed to apply monthly .tar with active Restic (rc=$inst_wiz_ok_rc crontab='$(cat "$INST_DIR/crontab.hestiaweb")')"
 fi
 
-# 6g. Documented APT hook preservation (--apt-hook and legacy 0-arg non-TTY without SSH/SUDO_USER)
+# 6g. Documented APT hook preservation (--apt-hook and DPkg::Post-Invoke 0-arg non-TTY; plain non-TTY fails)
 inst_apt_flag_rc=0
 run_sandbox_install 1 "$INST_DIR/cron.d/hestiacp-custom" "" --apt-hook || inst_apt_flag_rc=$?
 apt_flag_trace="$(tr '\n' ',' < "$INST_DIR/mod_trace.log" 2>/dev/null)"
 
 inst_apt_legacy_rc=0
-run_sandbox_install 1 "$INST_DIR/cron.d/hestiacp-custom" "" || inst_apt_legacy_rc=$?
+run_sandbox_install 1 "$INST_DIR/cron.d/hestiacp-custom" "DPKG_FRONTEND_LOCKED=1" || inst_apt_legacy_rc=$?
 apt_legacy_trace="$(tr '\n' ',' < "$INST_DIR/mod_trace.log" 2>/dev/null)"
 
-if [ "$inst_apt_flag_rc" -eq 0 ] && [ "$inst_apt_legacy_rc" -eq 0 ] && \
-   [ "$apt_flag_trace" = "ran:1," ] && [ "$apt_legacy_trace" = "ran:1," ]; then
-    pass "install.sh reaches module and preserves documented exit 0 in --apt-hook and legacy non-SSH DPkg::Post-Invoke modes"
+inst_plain_nontty_rc=0
+run_sandbox_install 1 "$INST_DIR/cron.d/hestiacp-custom" "" || inst_plain_nontty_rc=$?
+plain_nontty_trace="$(tr '\n' ',' < "$INST_DIR/mod_trace.log" 2>/dev/null)"
+
+if [ "$inst_apt_flag_rc" -eq 0 ] && [ "$inst_apt_legacy_rc" -eq 0 ] && [ "$inst_plain_nontty_rc" -ne 0 ] && \
+   [ "$apt_flag_trace" = "ran:1," ] && [ "$apt_legacy_trace" = "ran:1," ] && [ "$plain_nontty_trace" = "ran:1," ]; then
+    pass "install.sh reaches module and preserves documented exit 0 in --apt-hook and DPkg::Post-Invoke modes while failing plain non-TTY runs"
 else
-    fail "install.sh APT hook behavior regressed (flag_rc=$inst_apt_flag_rc trace='$apt_flag_trace', legacy_rc=$inst_apt_legacy_rc trace='$apt_legacy_trace')"
+    fail "install.sh APT hook behavior regressed (flag_rc=$inst_apt_flag_rc trace='$apt_flag_trace', legacy_rc=$inst_apt_legacy_rc trace='$apt_legacy_trace', plain_rc=$inst_plain_nontty_rc trace='$plain_nontty_trace')"
 fi
 
 # 6h. Unprivileged isolation: non-root run without HESTIA_INSTALL_ALLOW_NONROOT refuses and skips modules
@@ -1023,6 +1476,6 @@ fi
 
 echo ""
 echo "================================================================="
-echo " Summary: $PASS_COUNT PASSED, $FAIL_COUNT FAILED"
+echo " Summary: $PASS_COUNT PASSED, $SKIP_COUNT SKIPPED, $FAIL_COUNT FAILED"
 echo "================================================================="
 [ "$FAIL_COUNT" -eq 0 ]

@@ -12,18 +12,63 @@ export HESTIA="${HESTIA:-/usr/local/hestia}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HESTIA_BIN="$HESTIA/bin"
 BAK_DIR="/var/backups/hestiacp-useful-tools"
+INSTALL_UI=true
 
-echo "--- Installing v-github-mirror ---"
+for arg in "$@"; do
+    case "$arg" in
+        --disable-ui) INSTALL_UI=false ;;
+        *) echo "ERROR: Unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
 
-target_bin="$HESTIA_BIN/v-github-mirror"
-if [ -f "$target_bin" ] && ! cmp -s "$SCRIPT_DIR/v-github-mirror" "$target_bin"; then
-    install -d -m 0700 "$BAK_DIR"
-    cp "$target_bin" "$BAK_DIR/v-github-mirror.bak.$(date +%Y%m%d-%H%M%S)"
-    ls -1t "$BAK_DIR"/v-github-mirror.bak.* 2>/dev/null | tail -n +4 | xargs -r rm -f -- 2>/dev/null || true
+echo "--- Installing v-github-mirror & control plane ---"
+
+_install_bin_with_bak() {
+    local src="$1"
+    local dst="$2"
+    local base
+    base=$(basename "$dst")
+    if [ -f "$dst" ] && ! cmp -s "$src" "$dst"; then
+        install -d -m 0700 "$BAK_DIR"
+        cp "$dst" "$BAK_DIR/${base}.bak.$(date +%Y%m%d-%H%M%S)"
+        ls -1t "$BAK_DIR/${base}.bak."* 2>/dev/null | tail -n +4 | xargs -r rm -f -- 2>/dev/null || true
+    fi
+    rm -f "$dst"
+    install -o root -g root -m 0755 "$src" "$dst"
+    echo "  -> [OK] Installed script: $dst"
+}
+
+_install_bin_with_bak "$SCRIPT_DIR/v-github-mirror" "$HESTIA_BIN/v-github-mirror"
+_install_bin_with_bak "$SCRIPT_DIR/v-github-mirror-ctl" "$HESTIA_BIN/v-github-mirror-ctl"
+
+if [ -f "$SCRIPT_DIR/lib/vault.py" ]; then
+    install -d -o root -g root -m 0700 "$HESTIA_BIN/v-github-mirror.d"
+    install -o root -g root -m 0600 "$SCRIPT_DIR/lib/vault.py" "$HESTIA_BIN/v-github-mirror.d/vault.py"
+    echo "  -> [OK] Installed encrypted vault library: $HESTIA_BIN/v-github-mirror.d/vault.py"
 fi
-rm -f "$target_bin"
-install -o root -g root -m 0755 "$SCRIPT_DIR/v-github-mirror" "$target_bin"
-echo "  -> [OK] Installed script: $target_bin"
+
+install -d -o root -g root -m 0700 /etc/hestiacp-github-mirror.d
+install -d -o root -g root -m 0700 /etc/hestiacp-github-mirror.d/users
+install -d -o root -g root -m 0700 /etc/hestiacp-github-mirror.d/vault
+install -d -o root -g root -m 0711 /var/lib/hestiacp-github-mirror
+install -d -o root -g root -m 0700 /var/lib/hestiacp-github-mirror/cache
+
+if [ "$INSTALL_UI" = true ]; then
+    if [ -d "$HESTIA/web" ]; then
+        install -d -o root -g root -m 0755 "$HESTIA/web/js/custom_scripts"
+        install -d -o root -g root -m 0755 "$HESTIA/web/list/backup/github"
+        install -d -o root -g root -m 0755 "$HESTIA/web/templates/pages"
+        install -o root -g root -m 0644 "$SCRIPT_DIR/web/custom_scripts/github-mirror-ui.php" "$HESTIA/web/js/custom_scripts/github-mirror-ui.php"
+        install -o root -g root -m 0644 "$SCRIPT_DIR/web/list_backup_github/index.php" "$HESTIA/web/list/backup/github/index.php"
+        install -o root -g root -m 0644 "$SCRIPT_DIR/web/templates/list_backup_github.php" "$HESTIA/web/templates/pages/list_backup_github.php"
+        echo "  -> [OK] Installed Backups -> GitHub Mirrors Web UI (/list/backup/github/)"
+    fi
+else
+    rm -f "$HESTIA/web/js/custom_scripts/github-mirror-ui.php" \
+          "$HESTIA/web/list/backup/github/index.php" \
+          "$HESTIA/web/templates/pages/list_backup_github.php" 2>/dev/null || true
+    echo "  -> [INFO] Web UI disabled (--disable-ui)"
+fi
 
 if [ ! -f "/etc/hestiacp-github-mirror.conf" ]; then
     install -o root -g root -m 0600 "$SCRIPT_DIR/github-mirror.conf.sample" "/etc/hestiacp-github-mirror.conf"

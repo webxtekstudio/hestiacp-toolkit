@@ -1,65 +1,112 @@
-# 🛠️ GitHub Mirror (`github-mirror`)
+# GitHub Mirror (`github-mirror`)
 
-*Automatically clones and syncs private or public GitHub/GitLab repositories into a HestiaCP user's dedicated `git/` directory (or `web/<domain>/private/`) using a **Zero-Trust Pull-Only Architecture** — so HestiaCP backups (`v-backup-users` / Restic) include up-to-date source code snapshots without ever exposing Git credentials to tenant accounts or `public_html`.*
+Zero-trust pull-only Git repository mirroring with a native **Backups -> GitHub Mirrors** Web UI, encrypted credential vault, per-repository schedules, and hybrid Admin + User self-service isolation for HestiaCP.
 
 ---
 
-## 🚀 1. How to Install (The Easy Way)
-Instead of copying files manually, use the module installer to place the script, default configs (`0600 root:root`), and pin GitHub's official Ed25519 SSH host key in `/root/.ssh/known_hosts`. To add the recommended 12-hour sync schedule, run the repository root installer with `--setup-crons`.
+## Why Pull-Only GitHub Mirrors Belong Inside HestiaCP Backups
+
+GitHub is a collaboration platform, not an immutable backup vault. Account lockouts, compromised tokens, accidental `git push --force`, or repository deletions can wipe remote history in seconds.
+
+By mirroring repositories pull-only into `/home/<user>/git/<repo>` (or `/home/<user>/web/<domain>/private/<repo>`):
+1. **Incremental & Immutable Off-Site Code Backups:** Every scheduled HestiaCP backup (`v-backup-users`, Restic incremental snapshots, and Backblaze B2 archives) automatically includes your latest source code as `User Directory: git` alongside databases, web files, and mail.
+2. **Block-Level Deduplication:** Because mirrors stay synced daily (default `daily`) without duplicating credentials or `public_html` files, Restic deduplicates unchanged Git objects efficiently.
+3. **Zero Exposure to Web Roots:** Repositories live strictly in private directories (`0700 <user>:<user>`), never inside `public_html`.
+
+---
+
+## Hybrid Admin + User Permission Model
+
+| Capability | Server Administrator (`admin`) | HestiaCP User (`ALLOW_USER_MIRRORS="true"`) |
+|---|---|---|
+| **View mirrors** | All accounts (`Admin Managed` + `User Managed`) | Own account (`User Managed` + read-only `Admin Managed`) |
+| **Add / Edit / Delete Admin mirrors** | Full CRUD across any user | Read-only (`Admin Managed` lock; edit/delete/collision blocked) |
+| **Add / Edit / Delete User mirrors** | Full CRUD | Own account only (up to `MAX_USER_MIRRORS`, default `10`) |
+| **Allowed URLs** | `https://`, `git@host:org/repo.git`, `ssh://` | `https://` only (private/loopback SSRF hosts blocked) |
+| **Allowed Destinations** | `git/<slug>` or `web/<domain>/private/<slug>` | `git/<slug>` or `web/<owned-domain>/private/<slug>` |
+| **Credentials Used** | Admin vault slot (`admin.enc`, legacy `.token`, or `/root/.ssh`) | Strictly user vault slot (`user-<user>.enc`) or public HTTPS |
+| **Logs & Drift Audit** | Full server log + full org/user drift audit | Filtered strictly to `[user=<actor>]` and own PAT |
+
+---
+
+## Architecture & File Layout
+
+| Component | Path | Permissions & Role |
+|---|---|---|
+| **Sync Engine** | `/usr/local/hestia/bin/v-github-mirror` | `0755 root:root` (pull-only staging + `state.json` writer) |
+| **Control Plane CLI** | `/usr/local/hestia/bin/v-github-mirror-ctl` | `0755 root:root` (RBAC, CRUD, live catalog, vault management) |
+| **Vault Library** | `/usr/local/hestia/bin/v-github-mirror.d/vault.py` | `0600 root:root` (AES-256-CBC + HMAC-SHA256 crypto) |
+| **Admin Config** | `/etc/hestiacp-github-mirror.conf` | `0600 root:root` (Admin-managed mirrors, 7th field `SCHEDULE`) |
+| **User Configs** | `/etc/hestiacp-github-mirror.d/users/<user>.conf` | `0600 root:root` (User self-service mirrors) |
+| **Encrypted Vault** | `/etc/hestiacp-github-mirror.d/vault/*.enc` | `0400 root:root` (master key in `.vault.key`, `0400`) |
+| **Global Settings** | `/etc/hestiacp-github-mirror.settings` | `0600 root:root` (schedules, notifications, self-service limits) |
+| **Runtime State & Cache** | `/var/lib/hestiacp-github-mirror/state.json` | `0640 root:root` (sync status, commit SHA/date, size, warnings) |
+| **Web UI (No Core Patches)** | `/usr/local/hestia/web/list/backup/github/` | Standalone HestiaCP Backups view + toolbar button hook |
+| **Execution Log** | `/var/log/hestia/github-mirror.log` | `0640` (tagged with `[user=...][scope=...][id=...]`) |
+
+### Encrypted Credential Vault (AES-256-CBC + HMAC-SHA256)
+- All PATs and optional Admin SSH deploy keys are encrypted at rest inside `/etc/hestiacp-github-mirror.d/vault/` (`admin.enc` and `user-<user>.enc`) using per-slot keys derived from `/etc/hestiacp-github-mirror.d/.vault.key` (`0400 root:root`).
+- Encryption and decryption run via `openssl enc -aes-256-cbc -pbkdf2 -iter 100000` with secrets passed over `os.pipe()` file descriptors (`-pass fd:<fd>`), verified with Encrypt-then-MAC (`HMAC-SHA256`) before decryption.
+- Secrets are never passed on CLI arguments, never stored inside `/home/<user>/`, never archived into user backups, and never returned to the browser.
+- Legacy plaintext `/etc/hestiacp-github-mirror.token` files remain supported transparently until migrated via `v-github-mirror-ctl vault-migrate` (or the 1-click banner in the Web UI).
+
+---
+
+## Installation
+
 ```bash
-cd /root/hestiacp-useful-tools/scripts/github-mirror
+cd /root/hestiacp-toolkit/scripts/github-mirror
 bash install.sh
 ```
 
-## 📂 2. File Paths (Where is everything?)
-* **The Executable Script:** `/usr/local/hestia/bin/v-github-mirror`
-* **The Target URLs List:** `/etc/hestiacp-github-mirror.conf` (`0600 root:root` — where you list your repositories)
-* **The Optional Read-Only PAT File:** `/etc/hestiacp-github-mirror.token` (`0400`/`0600 root:root` — Fine-Grained Read-Only GitHub Personal Access Token for HTTPS private repos)
-* **The Settings File:** `/etc/hestiacp-github-mirror.settings` (`0600 root:root` — notification & backup retention settings)
-* **Isolated Root Staging Directory:** `/var/lib/hestiacp-github-mirror` (`0711 root:root`)
-* **Execution Log:** `/var/log/hestia/github-mirror.log` (`0640`)
+Pass `--disable-ui` if you prefer CLI-only installation without the Backups Web UI button and `/list/backup/github/` page:
 
-## ⚙️ 3. How to Configure
-You need to tell the script WHICH repositories to clone and into WHICH user's folder (recommended: `git/<repo-name>`, which creates `/home/<user>/git/<repo-name>` with `0700` permissions and is backed up automatically by HestiaCP as `User Directory: git` without coupling repositories to any single web domain).
-
-1. Open `/etc/hestiacp-github-mirror.conf` in your editor (`nano /etc/hestiacp-github-mirror.conf`).
-2. Add your repositories using the pipe-delimited (`|`) format:
-   ```text
-   # Format: USER|REPO_URL|BRANCH|DESTINATION_PATH_RELATIVE_TO_HOME|RETENTION_MODE|RETENTION_COUNT
-   admin|https://github.com/your-org/repo.git|main|git/repo|overwrite
-   client1|git@github.com:your-org/website-source.git|production|git/website-source|versioned|5
-   ```
-3. **Authentication for Private Repositories (Choose Option A or Option B):**
-   * **Option A — Fine-Grained Read-Only Token over HTTPS (Recommended):**
-     Create a GitHub Fine-Grained Personal Access Token with **`Contents: Read-only`** permission, save it into `/etc/hestiacp-github-mirror.token`, and lock permissions:
-     ```bash
-     chmod 400 /etc/hestiacp-github-mirror.token
-     chown root:root /etc/hestiacp-github-mirror.token
-     ```
-     The script injects the token transiently as root via HTTP header (`GIT_CONFIG_VALUE_0`) during staging — it is **never** written to `.git/config` or command-line arguments.
-   * **Option B — Root SSH Deploy Key:**
-     Add `/root/.ssh/id_ed25519.pub` (or `/root/.ssh/id_rsa.pub`) as a Read-Only Deploy Key on your GitHub repository and use `git@github.com:org/repo.git`.
-
-## ⛔ 4. Crucial Rules (What NOT to do)
-* **DO NOT** mirror repositories directly into `public_html` unless intentional — always use `git/<repo>` (recommended) or `web/<domain>/private/<folder>` so `.git` metadata and source files stay out of public web reach while still being included in HestiaCP user backups.
-* **DO NOT** edit the executable `/usr/local/hestia/bin/v-github-mirror` directly. Always edit `/etc/hestiacp-github-mirror.conf` and `/etc/hestiacp-github-mirror.settings`.
-* **DO NOT** run this script as a normal user. It must be executed as `root`.
+```bash
+bash install.sh --disable-ui
+```
 
 ---
 
-## 🔬 Advanced Architecture Notes (Geeks Only)
+## Backups -> GitHub Mirrors Web UI (`/list/backup/github/`)
 
-### Zero-Trust Pull-Only Security Model
-1. **Pull-Only Root Staging:** Network `git ls-remote` / `git fetch` / `git clone --bare` runs exclusively as `root` inside `/var/lib/hestiacp-github-mirror` (and scrubs staged metadata once synced).
+Open **Backups -> GitHub Mirrors** in the HestiaCP panel to:
+1. **Inspect all mirrors sorted and searchable** by user, repository, status (`OK`, `WARNING`, `ERROR`, `SYNCING`, `PENDING`), last commit SHA/date, schedule, disk usage, and unified `Per page: 10 / 25 / 50 / 100 / All` pagination.
+2. **Add Repositories via Live GitHub Search:** Click **Add Mirror** to load your accessible GitHub repositories in real time (`?ajax=repos`), search by name/description, filter out archived/forked/already-mirrored repos, and click any repository to auto-fill its URL, default branch, and private `git/<slug>` destination.
+3. **Assign to Any User (Admin) or Manage Own Repos (User):** Admins assign repos to any HestiaCP account (`Admin Managed`), while users manage only their own `User Managed` repos.
+4. **Sync On Demand, Download `.tar.gz`, & Inspect/Download Logs:** Trigger asynchronous background pulls (`Sync Now`, bulk `Sync`, `Sync All`) with live polling, download a full mirror archive (`.tar.gz`, including `.git` history) with one click (`?ajax=download`), run on-demand **Audit Drift**, and view or download scoped execution logs (`?ajax=logs&download=1`).
+5. **Manage Encrypted Keys, Custom Cron & Settings:** Store/test/rotate PATs (and optional SSH deploy keys for `git@`/`ssh://` remotes) in the **Vault** modal, configure global or per-mirror schedules (including 5-field **Custom cron...**), and click inline `i` info popovers for field help.
+
+---
+
+## CLI Usage & Configuration
+
+### Config Format (`hestiacp-github-mirror.conf`)
+```text
+# USER|REPO_URL|BRANCH|DESTINATION_PATH|RETENTION_MODE|RETENTION_COUNT|SCHEDULE
+admin|https://github.com/example-org/repo.git|main|git/repo|overwrite|1|inherit
+user1|https://github.com/example-org/site-src.git|production|web/example.com/private/site-src|versioned|5|daily
+```
+Supported schedules: `inherit` (uses `DEFAULT_SCHEDULE="daily"`), `daily`, `12h`, `6h`, `weekly`, `manual`, or custom 5-field cron `cron:<min>_<hour>_<dom>_<mon>_<dow>` (e.g. `cron:30_1_*_*_*`).
+
+### Engine & Control Plane Commands
+```bash
+v-github-mirror                      # Sync all configured mirrors + run API drift audit (exits 1 on sync failure)
+v-github-mirror --scheduled          # Sync only mirrors currently due according to state.json
+v-github-mirror --audit              # Read-only GitHub API drift & PAT expiry audit (exits 0 clean, 2 warnings)
+v-github-mirror --test-email         # Send test HTML report (OK/WARN/FAIL sections) to admin
+v-github-mirror --force-notification # Sync and send HTML report even when status is SUCCESS
+
+v-github-mirror-ctl list --json
+v-github-mirror-ctl repos --json --refresh
+v-github-mirror-ctl token-set --scope admin < /path/to/token
+v-github-mirror-ctl vault-migrate
+v-github-mirror-ctl sync --id <mirror_id> --async
+v-github-mirror-ctl export --id <mirror_id> > mirror.tar.gz
+```
+
+---
+
+## Zero-Trust Security Model
+1. **Pull-Only Root Staging:** Network `git ls-remote`, `git fetch`, and `git clone --bare` run strictly as `root` inside `/var/lib/hestiacp-github-mirror`, with credentials injected transiently via `GIT_CONFIG_VALUE_0` HTTP headers (or ephemeral `0600` stage SSH key cleaned immediately on exit).
 2. **Offline Tenant Repositories:** Local fetches/resets inside `/home/<user>/...` run as the unprivileged HestiaCP user with `protocol.allow=never`, `GIT_SSH_COMMAND=/bin/false`, and `core.hooksPath=/dev/null`.
-3. **Sanitized `.git/config` (`0700`):** Before and after each sync, `_sanitize_user_git_repo` atomically overwrites the tenant's `.git/config` (removing all `remote "origin"` URLs, hooks, filters, and `fsmonitor` directives) and locks the mirror directory to `0700 <user>:<user>`. Even if a tenant account is compromised, the attacker cannot read GitHub credentials or push back upstream.
-
-### Flexible Retention Modes
-* **`overwrite`:** Keeps a single live mirror synced to the latest commit on the configured branch.
-* **`versioned|<N>`:** Keeps the last `N` timestamped snapshots (`v_YYYYMMDD_HHMMSS`).
-* **`backup`:** Keeps GFS-style Daily/Weekly/Monthly snapshots when enabled in `/etc/hestiacp-github-mirror.settings`.
-
-### CLI Testing Commands
-* `/usr/local/hestia/bin/v-github-mirror` (Runs the sync engine)
-* `/usr/local/hestia/bin/v-github-mirror --test-email` (Sends a test alert to verify your SMTP config)
-* `/usr/local/hestia/bin/v-github-mirror --force-notification` (Used by the weekly Sunday `06:00` cron to send a heartbeat summary email even when all syncs succeed)
+3. **Sanitized `.git/config` (`0700`):** Before and after every local git operation, `_sanitize_user_git_repo` atomically rewrites `.git/config` using `O_NOFOLLOW` file descriptors, stripping all remote URLs, credentials, hooks, filters, and `fsmonitor` directives.

@@ -29,7 +29,7 @@ An email reputation and anti-spoofing protector. Blocks outgoing emails larger t
 Sends you a beautiful HTML email report every morning showing your Server RAM, CPU usage, Disk Space, and service health.
 
 ### 7. [github-mirror](./github-mirror/)
-Automates the cloning and syncing of your private GitHub repositories down to your server folders.
+Automates zero-trust pull-only cloning and syncing of private or public GitHub repositories into private HestiaCP directories, complete with a native Backups Web UI (`/list/backup/github/`), AES-256 encrypted credential vault, live GitHub repository picker, custom cron schedules, streaming `.tar.gz` downloads, and GitHub API drift alerts.
 
 ### 8. [logrotate-optimize](./logrotate-optimize/)
 Upgrades Apache & Nginx log rotation from weekly to daily (14 days compressed). Prevents single domain logs from growing to 100MB+ during ad campaigns or brute-force attacks.

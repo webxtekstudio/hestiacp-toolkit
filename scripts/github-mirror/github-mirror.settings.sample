@@ -8,6 +8,43 @@
 # Set to "false" to receive emails ONLY when failures occur.
 NOTIFY_ON_SUCCESS="false"
 
+# Set to "true" to receive email alerts when GitHub API drift warnings are detected
+# (renamed/transferred repos, archived repos, unmirrored org repos, expiring PAT).
+NOTIFY_ON_WARNINGS="true"
+
+#==========================================
+# GITHUB API DRIFT & TOKEN EXPIRY AUDIT
+#==========================================
+# Requires a read-only PAT in /etc/hestiacp-github-mirror.token
+GITHUB_API_AUDIT="true"
+
+# Warn when an organization has active non-fork repositories missing from hestiacp-github-mirror.conf
+AUDIT_UNMIRRORED_ORG_REPOS="true"
+
+# Optional comma- or space-separated repos to exclude from drift/unmirrored warnings (e.g. "your-org/.github,your-org/temp-repo")
+AUDIT_IGNORE_REPOS=""
+
+# Warn when the Fine-Grained PAT expires within N days (0 disables expiry warnings)
+TOKEN_EXPIRY_WARN_DAYS=14
+
+#==========================================
+# HYBRID SCHEDULING & USER SELF-SERVICE
+#==========================================
+# Default schedule when a mirror specifies 'inherit' (or omits the 7th field):
+# daily | 12h | 6h | weekly | manual
+DEFAULT_SCHEDULE="daily"
+
+# Allow non-admin HestiaCP users to connect their own GitHub token and mirror
+# their own HTTPS repositories via the Backups -> GitHub Mirrors panel UI.
+# Admin-managed mirrors remain strictly read-only to users.
+ALLOW_USER_MIRRORS="true"
+
+# Maximum number of self-service mirrors per non-admin user
+MAX_USER_MIRRORS=10
+
+# Allowed schedules for user self-service mirrors (comma-separated)
+USER_ALLOWED_SCHEDULES="daily,weekly,manual"
+
 #==========================================
 # SMART BACKUP RETENTION SETTINGS
 #==========================================

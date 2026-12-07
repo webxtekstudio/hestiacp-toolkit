@@ -1,0 +1,1576 @@
+<?php
+$gm_data = $gm_page_data ?? [];
+$gm_payload = $gm_data["payload"] ?? [];
+$gm_is_admin = !empty($gm_payload["is_admin"]);
+$gm_actor = (string) ($gm_payload["actor"] ?? $user_plain ?? "");
+$gm_settings = $gm_payload["settings"] ?? [];
+$gm_vault = $gm_payload["vault"] ?? [];
+$gm_vault_active = $gm_vault["active"] ?? [];
+$gm_mirrors = $gm_payload["mirrors"] ?? [];
+$gm_users = $gm_data["users"] ?? [$gm_actor];
+$gm_user_domains = $gm_data["userDomains"] ?? [];
+$gm_allow_user = !empty($gm_settings["allow_user_mirrors"]);
+$gm_can_add = $gm_is_admin || $gm_allow_user;
+$gm_csrf = (string) ($_SESSION["token"] ?? "");
+$gm_ok_msg = (string) ($_SESSION["ok_msg"] ?? "");
+unset($_SESSION["ok_msg"]);
+$gm_pat_configured = !empty($gm_vault_active["has_pat"]);
+$gm_ssh_configured = !empty($gm_vault_active["has_ssh_key"]);
+
+function gm_fmt_bytes_parts($bytes): array {
+	$b = (int) $bytes;
+	if ($b <= 0) {
+		return ["val" => "0.00", "unit" => "mb"];
+	}
+	if ($b < 1048576) {
+		return ["val" => number_format($b / 1024, 1, ".", ""), "unit" => "kb"];
+	}
+	if ($b < 1073741824) {
+		return ["val" => number_format($b / 1048576, 1, ".", ""), "unit" => "mb"];
+	}
+	return ["val" => number_format($b / 1073741824, 2, ".", ""), "unit" => "gb"];
+}
+
+function gm_fmt_short_date($raw): string {
+	$s = trim((string) $raw);
+	if ($s === "") {
+		return "";
+	}
+	$ts = strtotime($s);
+	if ($ts === false) {
+		return $s;
+	}
+	return date("Y-m-d H:i", $ts);
+}
+
+function gm_fmt_schedule($raw): string {
+	$s = strtolower(trim((string) $raw));
+	if (str_starts_with($s, "cron:")) {
+		return str_replace("_", " ", substr($s, 5));
+	}
+	$map = [
+		"daily" => _("Daily"),
+		"12h" => _("12h"),
+		"6h" => _("6h"),
+		"weekly" => _("Weekly"),
+		"manual" => _("Manual"),
+		"inherit" => _("Default"),
+	];
+	return $map[$s] ?? ($s !== "" ? $s : _("Daily"));
+}
+
+function gm_parse_cron_parts($raw): array {
+	$s = strtolower(trim((string) $raw));
+	if (str_starts_with($s, "cron:")) {
+		$parts = explode("_", substr($s, 5));
+		if (count($parts) === 5) {
+			return $parts;
+		}
+	}
+	return ["30", "1", "*", "*", "*"];
+}
+
+function gm_info_btn(string $text): string {
+	return '<button type="button" class="gm-info-btn" data-info="' .
+		tohtml($text) .
+		'" aria-label="' .
+		tohtml(_("Information")) .
+		'"><i class="fas fa-circle-info"></i></button>';
+}
+
+$gm_def_sched = strtolower(trim((string) ($gm_settings["default_schedule"] ?? "daily")));
+$gm_def_is_cron = str_starts_with($gm_def_sched, "cron:");
+$gm_def_cron_parts = gm_parse_cron_parts($gm_def_sched);
+?>
+<style>
+@media (min-width: 960px) {
+	.toolbar .toolbar-buttons .button {
+		white-space: nowrap;
+		padding-left: 8px;
+		padding-right: 8px;
+		margin-right: 6px;
+	}
+	.toolbar .toolbar-buttons .button:last-child {
+		margin-right: 0;
+	}
+	.toolbar .toolbar-sorting-toggle {
+		white-space: nowrap;
+	}
+	.toolbar .toolbar-sorting form .form-select {
+		max-width: 145px;
+	}
+	.toolbar .toolbar-search .form-control {
+		max-width: 135px;
+	}
+}
+.gm-alert-inline {
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	flex-wrap: wrap;
+}
+.gm-alert-inline > p {
+	flex: 1 1 260px;
+}
+.gm-alert-inline .button {
+	white-space: nowrap;
+}
+.gm-alert-inline .button .fas {
+	width: auto;
+	height: auto;
+	font-size: inherit;
+	line-height: inherit;
+	border-radius: 0;
+	background-color: transparent;
+	color: var(--icon-color-green);
+	margin: 0 6px 0 0;
+}
+.gm-repo-meta {
+	font-style: normal;
+	line-height: 1.4;
+	margin-top: 2px;
+	display: block;
+}
+.gm-row-btn {
+	background: transparent;
+	border: 0;
+	padding: 0;
+	cursor: pointer;
+	font: inherit;
+	color: inherit;
+}
+dialog.modal.gm-modal {
+	max-width: 720px;
+	width: 92vw;
+	max-height: 86vh;
+	padding: 0;
+	margin: auto;
+	overflow: hidden;
+}
+dialog.modal.gm-modal.gm-modal-sm {
+	max-width: 460px;
+}
+dialog.modal.gm-modal.gm-theme-dark {
+	color-scheme: dark;
+}
+dialog.modal.gm-modal.gm-theme-light {
+	color-scheme: light;
+}
+.gm-modal-frame {
+	display: flex;
+	flex-direction: column;
+	max-height: 86vh;
+	overflow: hidden;
+}
+.gm-modal-head {
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 14px 20px;
+	border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+}
+.gm-modal-head .modal-title {
+	padding: 0;
+	text-align: left;
+	margin: 0;
+}
+.gm-modal-body {
+	flex: 1 1 auto;
+	overflow-y: auto;
+	padding: 16px 20px;
+	scrollbar-width: thin;
+	scrollbar-color: rgba(140, 140, 140, 0.45) transparent;
+}
+.gm-modal-body::-webkit-scrollbar,
+.gm-repo-picker-list::-webkit-scrollbar,
+.gm-log-pre::-webkit-scrollbar {
+	width: 7px;
+	height: 7px;
+}
+.gm-modal-body::-webkit-scrollbar-track,
+.gm-repo-picker-list::-webkit-scrollbar-track,
+.gm-log-pre::-webkit-scrollbar-track {
+	background: transparent;
+}
+.gm-modal-body::-webkit-scrollbar-thumb,
+.gm-repo-picker-list::-webkit-scrollbar-thumb,
+.gm-log-pre::-webkit-scrollbar-thumb {
+	background: rgba(140, 140, 140, 0.42);
+	border-radius: 4px;
+}
+.gm-modal-body::-webkit-scrollbar-thumb:hover,
+.gm-repo-picker-list::-webkit-scrollbar-thumb:hover,
+.gm-log-pre::-webkit-scrollbar-thumb:hover {
+	background: rgba(140, 140, 140, 0.65);
+}
+.gm-modal-frame .modal-options {
+	flex: none;
+	gap: 10px;
+	padding: 12px 20px;
+}
+.gm-grid-2 {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+	gap: 12px;
+}
+.gm-field {
+	margin-bottom: 12px;
+}
+.gm-repo-picker-list {
+	max-height: 210px;
+	overflow-y: auto;
+	border: 1px solid rgba(128, 128, 128, 0.3);
+	border-radius: var(--border-radius-base, 4px);
+	margin-top: 8px;
+	scrollbar-width: thin;
+	scrollbar-color: rgba(140, 140, 140, 0.45) transparent;
+}
+.gm-repo-item {
+	padding: 9px 12px;
+	border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+	cursor: pointer;
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 10px;
+}
+.gm-repo-item:last-child {
+	border-bottom: none;
+}
+.gm-repo-item:hover {
+	background: rgba(79, 171, 233, 0.12);
+}
+.gm-repo-item.is-selected {
+	background: rgba(79, 171, 233, 0.22);
+	outline: 1px solid rgba(79, 171, 233, 0.55);
+}
+.gm-tag {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 1px 7px;
+	font-size: 0.72rem;
+	font-weight: 600;
+	border-radius: var(--border-radius-base, 4px);
+	border: 1px solid rgba(128, 128, 128, 0.35);
+	opacity: 0.9;
+}
+.gm-tag-ok {
+	border-color: rgba(83, 186, 85, 0.55);
+	color: var(--icon-color-green, #53ba55);
+}
+.gm-log-pre {
+	font-family: var(--font-family-monospace, monospace);
+	font-size: 0.78rem;
+	line-height: 1.45;
+	padding: 12px;
+	border: 1px solid rgba(128, 128, 128, 0.28);
+	border-radius: var(--border-radius-base, 4px);
+	background: rgba(0, 0, 0, 0.24);
+	max-height: 360px;
+	overflow: auto;
+	white-space: pre-wrap;
+	word-break: break-word;
+	scrollbar-width: thin;
+	scrollbar-color: rgba(140, 140, 140, 0.45) transparent;
+}
+.gm-theme-light .gm-log-pre {
+	background: rgba(0, 0, 0, 0.04);
+}
+.gm-info-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	background: transparent;
+	border: 0;
+	padding: 0 3px;
+	margin-left: 4px;
+	font-size: 0.85em;
+	color: var(--color-text-link, #4fabe9);
+	opacity: 0.78;
+	cursor: pointer;
+	vertical-align: middle;
+}
+.gm-info-btn:hover,
+.gm-info-btn:focus-visible {
+	opacity: 1;
+	color: var(--color-text-link-hover, #ff3478);
+	outline: none;
+}
+.gm-info-pop {
+	position: fixed;
+	z-index: 9999;
+	max-width: 280px;
+	padding: 9px 12px;
+	font-size: 0.78rem;
+	font-weight: 400;
+	line-height: 1.45;
+	border-radius: var(--border-radius-base, 4px);
+	box-shadow: 0 6px 22px rgba(0, 0, 0, 0.35);
+	border: 1px solid #555;
+	background: #2c2c2c;
+	color: #e8e8e8;
+	display: none;
+	text-align: left;
+	pointer-events: auto;
+}
+.gm-info-pop.gm-theme-light {
+	background: #ffffff;
+	color: #353535;
+	border-color: #cccccc;
+	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+}
+.gm-cron-panel {
+	margin-top: -2px;
+	margin-bottom: 12px;
+	padding: 10px 12px;
+	border: 1px solid rgba(128, 128, 128, 0.28);
+	border-radius: var(--border-radius-base, 4px);
+	background: rgba(128, 128, 128, 0.06);
+}
+.gm-cron-grid {
+	display: grid;
+	grid-template-columns: repeat(5, minmax(0, 1fr));
+	gap: 6px;
+}
+.gm-cron-col label {
+	display: block;
+	font-size: 0.72rem;
+	margin-bottom: 3px;
+	opacity: 0.85;
+}
+.gm-cron-col .form-control {
+	padding: 5px 6px;
+	text-align: center;
+	font-family: var(--font-family-monospace, monospace);
+	font-size: 0.8rem;
+}
+.gm-adv-collapse > summary {
+	font-size: 0.8rem;
+	opacity: 0.78;
+	cursor: pointer;
+	user-select: none;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+.gm-adv-collapse > summary:hover {
+	opacity: 1;
+	color: var(--color-text-link, #4fabe9);
+}
+</style>
+
+<!-- Begin toolbar -->
+<div class="toolbar">
+	<div class="toolbar-inner">
+		<div class="toolbar-buttons">
+			<a class="button button-secondary button-back js-button-back" href="/list/backup/">
+				<i class="fas fa-arrow-left icon-blue"></i><?= tohtml(_("Back")) ?>
+			</a>
+			<?php if ($gm_can_add) { ?>
+				<button type="button" class="button button-secondary js-button-create" id="gm-btn-add">
+					<i class="fas fa-circle-plus icon-green"></i><?= tohtml(_("Add Mirror")) ?>
+				</button>
+				<button type="button" class="button button-secondary" id="gm-btn-vault" title="<?= tohtml(_("Keys & Encrypted Vault")) ?>">
+					<i class="fas fa-key icon-purple"></i><?= tohtml(_("Vault")) ?>
+				</button>
+			<?php } ?>
+			<button type="button" class="button button-secondary" id="gm-btn-logs">
+				<i class="fas fa-binoculars icon-orange"></i><?= tohtml(_("Logs")) ?>
+			</button>
+			<?php if ($gm_is_admin) { ?>
+				<button type="button" class="button button-secondary" id="gm-btn-settings">
+					<i class="fas fa-gear icon-maroon"></i><?= tohtml(_("Configure")) ?>
+				</button>
+			<?php } ?>
+		</div>
+		<div class="toolbar-right">
+			<div class="toolbar-sorting">
+				<button class="toolbar-sorting-toggle js-toggle-sorting-menu" type="button" title="<?= tohtml(_("Sort items")) ?>">
+					<?= tohtml(_("Sort by")) ?>:
+					<span class="u-text-bold">
+						<?= tohtml(_("User")) ?> <i class="fas fa-arrow-down-a-z"></i>
+					</span>
+				</button>
+				<ul class="toolbar-sorting-menu js-sorting-menu u-hidden">
+					<li data-entity="sort-user">
+						<span class="name active"><?= tohtml(_("User")) ?> <i class="fas fa-arrow-down-a-z"></i></span><span class="up"><i class="fas fa-arrow-up-a-z"></i></span>
+					</li>
+					<li data-entity="sort-name">
+						<span class="name"><?= tohtml(_("Repository")) ?> <i class="fas fa-arrow-down-a-z"></i></span><span class="up"><i class="fas fa-arrow-up-a-z"></i></span>
+					</li>
+					<li data-entity="sort-date" data-sort-as-int="1">
+						<span class="name"><?= tohtml(_("Last Pull")) ?> <i class="fas fa-arrow-down-a-z"></i></span><span class="up"><i class="fas fa-arrow-up-a-z"></i></span>
+					</li>
+					<li data-entity="sort-disk" data-sort-as-int="1">
+						<span class="name"><?= tohtml(_("Size")) ?> <i class="fas fa-arrow-down-a-z"></i></span><span class="up"><i class="fas fa-arrow-up-a-z"></i></span>
+					</li>
+					<li data-entity="sort-status">
+						<span class="name"><?= tohtml(_("Status")) ?> <i class="fas fa-arrow-down-a-z"></i></span><span class="up"><i class="fas fa-arrow-up-a-z"></i></span>
+					</li>
+				</ul>
+				<?php if ($gm_can_add) { ?>
+					<form x-data x-bind="BulkEdit" action="/list/backup/github/" method="post">
+						<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+						<select class="form-select" name="action">
+							<option value=""><?= tohtml(_("Apply to selected")) ?></option>
+							<option value="bulk_sync"><?= tohtml(_("Sync")) ?></option>
+							<option value="sync_all"><?= tohtml($gm_is_admin ? _("Sync All") : _("Sync Mine")) ?></option>
+							<option value="audit"><?= tohtml(_("Audit Drift")) ?></option>
+							<option value="bulk_delete"><?= tohtml(_("Delete")) ?></option>
+						</select>
+						<button type="submit" class="toolbar-input-submit" title="<?= tohtml(_("Apply to selected")) ?>">
+							<i class="fas fa-arrow-right"></i>
+						</button>
+					</form>
+				<?php } ?>
+			</div>
+			<div class="toolbar-search">
+				<form action="/list/backup/github/" method="get">
+					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+					<input type="search" class="form-control js-search-input" name="q" value="<?= tohtml((string) ($_GET["q"] ?? "")) ?>" title="<?= tohtml(_("Search")) ?>">
+					<button type="submit" class="toolbar-input-submit" title="<?= tohtml(_("Search")) ?>">
+						<i class="fas fa-magnifying-glass"></i>
+					</button>
+				</form>
+			</div>
+		</div>
+	</div>
+</div>
+<!-- End toolbar -->
+
+<div class="container">
+	<h1 class="u-text-center u-hide-desktop u-mt20 u-pr30 u-mb20 u-pl30"><?= tohtml(_("GitHub Mirrors")) ?></h1>
+
+	<?php if ($gm_ok_msg !== "") { ?>
+		<div class="alert alert-success u-mt15 u-mb15" role="alert">
+			<i class="fas fa-circle-check"></i>
+			<p><?= tohtml($gm_ok_msg) ?></p>
+		</div>
+	<?php } ?>
+
+	<?php if (!$gm_is_admin && !$gm_allow_user) { ?>
+		<div class="alert alert-info u-mt15 u-mb15" role="alert">
+			<i class="fas fa-lock"></i>
+			<p><?= tohtml(_("User self-service mirrors are currently disabled by the server administrator. Admin-managed mirrors on your account remain visible in read-only mode.")) ?></p>
+		</div>
+	<?php } ?>
+
+	<?php if ($gm_is_admin && !empty($gm_vault_active["legacy_plaintext"])) { ?>
+		<div class="alert alert-info u-mt15 u-mb15 gm-alert-inline" role="alert">
+			<i class="fas fa-shield-halved"></i>
+			<p><?= tohtml(_("Your Admin GitHub token is currently stored in a legacy plaintext file. Encrypt it into the AES-256 Credential Vault with one click.")) ?></p>
+			<form method="post" action="/list/backup/github/">
+				<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+				<input type="hidden" name="action" value="vault_migrate">
+				<button type="submit" class="button button-secondary"><i class="fas fa-lock"></i><?= tohtml(_("Encrypt Token Now")) ?></button>
+			</form>
+		</div>
+	<?php } ?>
+
+	<div class="units-table js-units-container" id="gm-mirrors-table">
+		<div class="units-table-header">
+			<div class="units-table-cell">
+				<input type="checkbox" class="js-toggle-all-checkbox" title="<?= tohtml(_("Select all")) ?>">
+			</div>
+			<div class="units-table-cell"><?= tohtml(_("Repository")) ?></div>
+			<div class="units-table-cell"></div>
+			<div class="units-table-cell u-text-center"><?= tohtml(_("Account")) ?><?= gm_info_btn(_("Target HestiaCP user storing the private mirror under /home/<user>/. Shield = admin-managed (read-only to users); Person = user-managed.")) ?></div>
+			<div class="units-table-cell u-text-center"><?= tohtml(_("Last Pull")) ?></div>
+			<div class="units-table-cell u-text-center"><?= tohtml(_("Schedule")) ?><?= gm_info_btn(_("Sync frequency for this mirror: uses global Default Schedule unless overridden with a preset, Manual on-demand, or Custom cron expression.")) ?></div>
+			<div class="units-table-cell u-text-center"><?= tohtml(_("Size")) ?></div>
+			<div class="units-table-cell u-text-center"><?= tohtml(_("Status")) ?><?= gm_info_btn(_("OK = synced cleanly; Warning = GitHub API drift or PAT expiry alert; Error = git failure (triggers alert email); Syncing = running in background.")) ?></div>
+		</div>
+
+		<?php
+		$i = 0;
+		foreach ($gm_mirrors as $m) {
+			$i++;
+			$st = (string) ($m["status"] ?? "PENDING");
+			$is_admin_managed = (($m["managed_by"] ?? "admin") === "admin");
+			$can_edit = !empty($m["can_edit"]);
+			$can_delete = !empty($m["can_delete"]);
+			$can_sync = !empty($m["can_sync"]);
+			$cb_disabled = ($is_admin_managed && !$gm_is_admin) ? "disabled" : "";
+			$size_parts = gm_fmt_bytes_parts($m["disk_bytes"] ?? 0);
+			$last_pull_str = gm_fmt_short_date($m["last_run_at"] ?? "");
+			$last_pull_title = trim(implode(" ", array_filter([
+				(string) ($m["last_commit_sha"] ?? ""),
+				(string) ($m["last_commit_msg"] ?? ""),
+			])));
+			$ret_mode = (string) ($m["retention_mode"] ?? "overwrite");
+
+			if ($st === "OK") {
+				$st_icon = "fa-circle-check icon-green";
+				$st_title = _("OK");
+			} elseif ($st === "WARNING") {
+				$st_icon = "fa-triangle-exclamation icon-orange";
+				$st_title = _("Warning");
+			} elseif ($st === "ERROR") {
+				$st_icon = "fa-circle-xmark icon-red";
+				$st_title = _("Error");
+			} elseif ($st === "SYNCING") {
+				$st_icon = "fa-arrows-rotate fa-spin icon-blue gm-is-syncing";
+				$st_title = _("Syncing...");
+			} else {
+				$st_icon = "fa-clock icon-dim";
+				$st_title = _("Pending");
+			}
+		?>
+			<div class="units-table-row js-unit gm-mirror-row"
+				data-id="<?= tohtml((string) $m["id"]) ?>"
+				data-sort-user="<?= tohtml(strtolower((string) $m["user"])) ?>"
+				data-sort-name="<?= tohtml(strtolower((string) ($m["slug"] ?: $m["repo_url"]))) ?>"
+				data-sort-date="<?= tohtml((string) ($m["last_run_epoch"] ?? 0)) ?>"
+				data-sort-disk="<?= tohtml((string) ($m["disk_bytes"] ?? 0)) ?>"
+				data-sort-status="<?= tohtml(strtolower($st)) ?>"
+				data-json="<?= tohtml(json_encode($m, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?: "{}") ?>">
+				<div class="units-table-cell">
+					<div>
+						<input id="check<?= tohtml((string) $i) ?>" class="js-unit-checkbox" type="checkbox" title="<?= tohtml(_("Select")) ?>" name="mirror[]" value="<?= tohtml((string) $m["id"]) ?>" <?= $cb_disabled ?>>
+						<label for="check<?= tohtml((string) $i) ?>" class="u-hide-desktop"><?= tohtml(_("Select")) ?></label>
+					</div>
+				</div>
+				<div class="units-table-cell units-table-heading-cell u-text-bold">
+					<span class="u-hide-desktop"><?= tohtml(_("Repository")) ?>:</span>
+					<?php if ($can_edit) { ?>
+						<a href="#edit" class="gm-btn-row-edit" title="<?= tohtml(_("Edit")) ?>">
+							<?= tohtml((string) ($m["slug"] ?: $m["repo_url"])) ?>
+						</a>
+					<?php } else { ?>
+						<a href="#logs" class="gm-btn-row-logs" data-id="<?= tohtml((string) $m["id"]) ?>" title="<?= tohtml(_("Logs")) ?>">
+							<?= tohtml((string) ($m["slug"] ?: $m["repo_url"])) ?>
+						</a>
+					<?php } ?>
+					<span class="hint gm-repo-meta">
+						<i class="fas fa-code-branch icon-dim"></i> <?= tohtml((string) ($m["branch"] ?? "main")) ?>
+						&middot; <?= tohtml((string) $m["dest_path"]) ?>
+						<?php if ($ret_mode !== "overwrite") { ?>
+							&middot; <?= tohtml($ret_mode) ?>
+						<?php } ?>
+					</span>
+					<?php if (!empty($m["last_error"])) { ?>
+						<span class="inline-alert inline-alert-danger u-mt5">
+							<i class="fas fa-circle-xmark"></i>
+							<span><?= tohtml((string) $m["last_error"]) ?></span>
+						</span>
+					<?php } ?>
+					<?php if (!empty($m["warnings"]) && is_array($m["warnings"])) { ?>
+						<?php foreach ($m["warnings"] as $wmsg) { ?>
+							<span class="inline-alert inline-alert-warning u-mt5">
+								<i class="fas fa-triangle-exclamation"></i>
+								<span><?= tohtml((string) $wmsg) ?></span>
+							</span>
+						<?php } ?>
+					<?php } ?>
+				</div>
+				<div class="units-table-cell">
+					<ul class="units-table-row-actions">
+						<?php if ($can_sync) { ?>
+							<li class="units-table-row-action">
+								<form method="post" action="/list/backup/github/" style="display:inline;">
+									<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+									<input type="hidden" name="action" value="sync">
+									<input type="hidden" name="mirror_id" value="<?= tohtml((string) $m["id"]) ?>">
+									<button type="submit" class="units-table-row-action-link gm-row-btn" title="<?= tohtml(_("Sync Now")) ?>">
+										<i class="fas fa-arrows-rotate icon-blue"></i>
+										<span class="u-hide-desktop"><?= tohtml(_("Sync Now")) ?></span>
+									</button>
+								</form>
+							</li>
+						<?php } ?>
+						<li class="units-table-row-action">
+							<a class="units-table-row-action-link" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "download", "id" => (string) $m["id"], "token" => $gm_csrf])) ?>" title="<?= tohtml(_("Download .tar.gz")) ?>">
+								<i class="fas fa-file-arrow-down icon-lightblue"></i>
+								<span class="u-hide-desktop"><?= tohtml(_("Download")) ?></span>
+							</a>
+						</li>
+						<li class="units-table-row-action">
+							<button type="button" class="units-table-row-action-link gm-row-btn gm-btn-row-logs" data-id="<?= tohtml((string) $m["id"]) ?>" title="<?= tohtml(_("Logs")) ?>">
+								<i class="fas fa-binoculars icon-lightblue"></i>
+								<span class="u-hide-desktop"><?= tohtml(_("Logs")) ?></span>
+							</button>
+						</li>
+						<?php if ($can_edit) { ?>
+							<li class="units-table-row-action shortcut-enter">
+								<button type="button" class="units-table-row-action-link gm-row-btn gm-btn-row-edit" title="<?= tohtml(_("Edit")) ?>">
+									<i class="fas fa-pencil icon-orange"></i>
+									<span class="u-hide-desktop"><?= tohtml(_("Edit")) ?></span>
+								</button>
+							</li>
+						<?php } ?>
+						<?php if ($can_delete) { ?>
+							<li class="units-table-row-action shortcut-delete">
+								<button type="button" class="units-table-row-action-link gm-row-btn gm-btn-row-del" title="<?= tohtml(_("Delete")) ?>">
+									<i class="fas fa-trash icon-red"></i>
+									<span class="u-hide-desktop"><?= tohtml(_("Delete")) ?></span>
+								</button>
+							</li>
+						<?php } elseif ($is_admin_managed && !$gm_is_admin) { ?>
+							<li class="units-table-row-action" title="<?= tohtml(_("Managed by server administrator (read-only)")) ?>">
+								<span class="units-table-row-action-link">
+									<i class="fas fa-lock icon-dim"></i>
+								</span>
+							</li>
+						<?php } ?>
+					</ul>
+				</div>
+				<div class="units-table-cell u-text-center-desktop u-text-no-wrap">
+					<span class="u-hide-desktop u-text-bold"><?= tohtml(_("Account")) ?>:</span>
+					<?php if ($is_admin_managed) { ?>
+						<i class="fas fa-shield-halved icon-blue" title="<?= tohtml(_("Admin managed")) ?>"></i>
+					<?php } else { ?>
+						<i class="fas fa-user icon-green" title="<?= tohtml(_("User managed")) ?>"></i>
+					<?php } ?>
+					<span class="u-text-bold"><?= tohtml((string) $m["user"]) ?></span>
+				</div>
+				<div class="units-table-cell u-text-center-desktop u-text-no-wrap" title="<?= tohtml($last_pull_title) ?>">
+					<span class="u-hide-desktop u-text-bold"><?= tohtml(_("Last Pull")) ?>:</span>
+					<?php if ($last_pull_str !== "") { ?>
+						<span class="u-text-bold"><?= tohtml($last_pull_str) ?></span>
+					<?php } else { ?>
+						<span class="hint"><?= tohtml(_("Pending")) ?></span>
+					<?php } ?>
+				</div>
+				<div class="units-table-cell u-text-center-desktop u-text-no-wrap">
+					<span class="u-hide-desktop u-text-bold"><?= tohtml(_("Schedule")) ?>:</span>
+					<span class="u-text-bold"><?= tohtml(gm_fmt_schedule($m["effective_schedule"] ?? "daily")) ?></span>
+				</div>
+				<div class="units-table-cell u-text-center-desktop u-text-no-wrap">
+					<span class="u-hide-desktop u-text-bold"><?= tohtml(_("Size")) ?>:</span>
+					<span class="u-text-bold"><?= tohtml($size_parts["val"]) ?></span>
+					<span class="u-text-small"><?= tohtml($size_parts["unit"]) ?></span>
+				</div>
+				<div class="units-table-cell u-text-center-desktop">
+					<span class="u-hide-desktop u-text-bold"><?= tohtml(_("Status")) ?>:</span>
+					<i class="fas <?= tohtml($st_icon) ?>" title="<?= tohtml($st_title) ?>"></i>
+				</div>
+			</div>
+		<?php } ?>
+	</div>
+
+	<div class="units-table-footer">
+		<p>
+			<?php printf(ngettext("%d mirror", "%d mirrors", $i), $i); ?>
+		</p>
+	</div>
+</div>
+
+<!-- Add / Edit Repository Modal -->
+<dialog class="modal gm-modal" id="gm-modal-mirror">
+	<form class="gm-modal-frame" method="post" action="/list/backup/github/" id="gm-form-mirror">
+		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+		<input type="hidden" name="action" id="gm-form-action" value="add">
+		<input type="hidden" name="mirror_id" id="gm-form-mirror-id" value="">
+
+		<div class="gm-modal-head">
+			<h2 class="modal-title" id="gm-modal-title"><?= tohtml(_("Add GitHub Mirror")) ?></h2>
+			<button type="button" class="button button-secondary button-circle gm-close-dialog" data-dialog="gm-modal-mirror" title="<?= tohtml(_("Close")) ?>">
+				<i class="fas fa-xmark"></i>
+			</button>
+		</div>
+
+		<div class="gm-modal-body">
+			<div id="gm-picker-section" class="u-mb15">
+				<div class="tabs-items u-mb10" role="tablist">
+					<button type="button" class="tabs-item" id="gm-tab-picker" role="tab" aria-selected="true">
+						<i class="fas fa-code-branch icon-blue"></i> <?= tohtml(_("Pick from GitHub")) ?>
+					</button>
+					<button type="button" class="tabs-item" id="gm-tab-manual" role="tab" aria-selected="false">
+						<i class="fas fa-link icon-purple"></i> <?= tohtml(_("Manual URL")) ?>
+					</button>
+				</div>
+
+				<div id="gm-picker-pane">
+					<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+						<input type="search" id="gm-picker-search" class="form-control" style="flex:1; min-width:180px;" placeholder="<?= tohtml(_("Search GitHub repositories...")) ?>">
+						<button type="button" class="button button-secondary" id="gm-picker-refresh">
+							<i class="fas fa-arrows-rotate icon-blue"></i><?= tohtml(_("Refresh")) ?>
+						</button>
+					</div>
+					<div style="display:flex; gap:16px; margin-top:8px; flex-wrap:wrap;">
+						<div class="form-check">
+							<input class="form-check-input" type="checkbox" id="gm-filter-hide-archived" checked>
+							<label for="gm-filter-hide-archived"><?= tohtml(_("Hide archived")) ?></label>
+						</div>
+						<div class="form-check">
+							<input class="form-check-input" type="checkbox" id="gm-filter-hide-forks" checked>
+							<label for="gm-filter-hide-forks"><?= tohtml(_("Hide forks")) ?></label>
+						</div>
+						<div class="form-check">
+							<input class="form-check-input" type="checkbox" id="gm-filter-unmirrored">
+							<label for="gm-filter-unmirrored"><?= tohtml(_("Unmirrored only")) ?></label>
+						</div>
+					</div>
+					<div class="gm-repo-picker-list" id="gm-picker-list">
+						<div class="u-text-center u-p15 hint"><?= tohtml(_("Loading repositories...")) ?></div>
+					</div>
+				</div>
+			</div>
+
+			<div class="gm-grid-2">
+				<div class="gm-field">
+					<label class="form-label" for="gm-input-repo"><?= tohtml(_("Repository URL")) ?></label>
+					<input type="text" class="form-control" id="gm-input-repo" name="repo_url" required placeholder="https://github.com/example-org/project.git">
+				</div>
+				<div class="gm-field">
+					<label class="form-label" for="gm-input-branch"><?= tohtml(_("Branch / Tag")) ?></label>
+					<input type="text" class="form-control" id="gm-input-branch" name="branch" value="main" required>
+				</div>
+			</div>
+
+			<div class="gm-grid-2">
+				<div class="gm-field">
+					<label class="form-label" for="gm-input-user"><?= tohtml(_("Target HestiaCP User")) ?></label>
+					<?php if ($gm_is_admin) { ?>
+						<select class="form-select" id="gm-input-user" name="target_user">
+							<?php foreach ($gm_users as $u) { ?>
+								<option value="<?= tohtml((string) $u) ?>"><?= tohtml((string) $u) ?></option>
+							<?php } ?>
+						</select>
+					<?php } else { ?>
+						<input type="text" class="form-control" id="gm-input-user" name="target_user" value="<?= tohtml($gm_actor) ?>" readonly>
+					<?php } ?>
+				</div>
+
+				<div class="gm-field">
+					<label class="form-label" for="gm-input-schedule"><?= tohtml(_("Sync Schedule")) ?><?= gm_info_btn(_("Controls how often scheduled cron pulls this repository. Choose Default to follow global Settings, Manual to sync only on demand, or Custom cron (admin) for an exact 5-field schedule.")) ?></label>
+					<select class="form-select" id="gm-input-schedule" name="schedule">
+						<option value="inherit"><?= tohtml(_("Default (inherit)")) ?></option>
+						<?php
+						$sched_labels = [
+							"daily" => _("Daily (once per day)"),
+							"12h" => _("Every 12 hours"),
+							"6h" => _("Every 6 hours"),
+							"weekly" => _("Weekly"),
+							"manual" => _("Manual only (no auto sync)"),
+						];
+						$sched_opts = $gm_is_admin ? array_keys($sched_labels) : ($gm_settings["user_allowed_schedules"] ?? ["daily", "weekly", "manual"]);
+						foreach ($sched_opts as $so) {
+						?>
+							<option value="<?= tohtml((string) $so) ?>"><?= tohtml($sched_labels[$so] ?? (string) $so) ?></option>
+						<?php } ?>
+						<?php if ($gm_is_admin) { ?>
+							<option value="custom"><?= tohtml(_("Custom cron...")) ?></option>
+						<?php } ?>
+					</select>
+				</div>
+			</div>
+
+			<?php if ($gm_is_admin) { ?>
+			<div class="gm-cron-panel" id="gm-mirror-cron-panel" style="display:none;">
+				<div class="gm-cron-grid">
+					<div class="gm-cron-col">
+						<label for="gm-cron-min"><?= tohtml(_("Minute")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-cron-min" name="cron_min" value="30" maxlength="20">
+					</div>
+					<div class="gm-cron-col">
+						<label for="gm-cron-hour"><?= tohtml(_("Hour")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-cron-hour" name="cron_hour" value="1" maxlength="20">
+					</div>
+					<div class="gm-cron-col">
+						<label for="gm-cron-dom"><?= tohtml(_("Day")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-cron-dom" name="cron_dom" value="*" maxlength="20">
+					</div>
+					<div class="gm-cron-col">
+						<label for="gm-cron-mon"><?= tohtml(_("Month")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-cron-mon" name="cron_mon" value="*" maxlength="20">
+					</div>
+					<div class="gm-cron-col">
+						<label for="gm-cron-dow"><?= tohtml(_("Weekday")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-cron-dow" name="cron_dow" value="*" maxlength="20">
+					</div>
+				</div>
+				<div class="hint u-mt5"><?= tohtml(_("Standard 5-field cron (e.g. 30 1 * * * runs daily at 01:30, 0 */6 * * 1-5 weekdays every 6h).")) ?></div>
+			</div>
+			<?php } ?>
+
+			<div class="gm-grid-2">
+				<div class="gm-field">
+					<label class="form-label" for="gm-input-dest-type"><?= tohtml(_("Private Destination")) ?><?= gm_info_btn(_("Always stored outside public_html so .git objects and source code are never HTTP-accessible, while remaining included in HestiaCP/Restic user backups.")) ?></label>
+					<select class="form-select" id="gm-input-dest-type" name="dest_type">
+						<option value="git"><?= tohtml(_("git/<repo> (Recommended)")) ?></option>
+						<option value="private"><?= tohtml(_("web/<domain>/private/<repo>")) ?></option>
+					</select>
+				</div>
+
+				<div class="gm-field" id="gm-domain-wrap" style="display:none;">
+					<label class="form-label" for="gm-input-domain"><?= tohtml(_("Owned Domain")) ?></label>
+					<select class="form-select" id="gm-input-domain" name="dest_domain"></select>
+				</div>
+
+				<div class="gm-field">
+					<label class="form-label" for="gm-input-slug"><?= tohtml(_("Folder Name (slug)")) ?></label>
+					<input type="text" class="form-control" id="gm-input-slug" name="dest_slug" required placeholder="my-repo">
+				</div>
+			</div>
+
+			<div class="gm-grid-2">
+				<div class="gm-field">
+					<label class="form-label" for="gm-input-ret"><?= tohtml(_("Retention Mode")) ?><?= gm_info_btn(_("overwrite keeps a single latest working mirror (ideal with Restic incremental backups); versioned keeps N timestamped snapshots locally; backup applies Daily/Weekly/Monthly rotation.")) ?></label>
+					<select class="form-select" id="gm-input-ret" name="retention_mode">
+						<option value="overwrite"><?= tohtml(_("overwrite (Recommended with Restic)")) ?></option>
+						<option value="versioned"><?= tohtml(_("versioned (keep N snapshots)")) ?></option>
+						<option value="backup"><?= tohtml(_("backup (Daily/Weekly/Monthly)")) ?></option>
+					</select>
+				</div>
+				<div class="gm-field">
+					<label class="form-label" for="gm-input-ret-count"><?= tohtml(_("Retention Count")) ?><?= gm_info_btn(_("Number of local snapshots to retain when Retention Mode is set to versioned. Ignored in overwrite mode.")) ?></label>
+					<input type="number" class="form-control" id="gm-input-ret-count" name="retention_count" min="1" max="365" value="1">
+				</div>
+			</div>
+		</div>
+
+		<div class="modal-options">
+			<button type="button" class="button button-secondary gm-close-dialog" data-dialog="gm-modal-mirror"><?= tohtml(_("Cancel")) ?></button>
+			<button type="submit" class="button"><i class="fas fa-floppy-disk"></i><?= tohtml(_("Save")) ?></button>
+		</div>
+	</form>
+</dialog>
+
+<!-- Delete Confirm Modal -->
+<dialog class="modal gm-modal gm-modal-sm" id="gm-modal-delete">
+	<form class="gm-modal-frame" method="post" action="/list/backup/github/">
+		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+		<input type="hidden" name="action" value="delete">
+		<input type="hidden" name="mirror_id" id="gm-del-id" value="">
+
+		<div class="gm-modal-head">
+			<h2 class="modal-title"><?= tohtml(_("Delete Mirror")) ?></h2>
+			<button type="button" class="button button-secondary button-circle gm-close-dialog" data-dialog="gm-modal-delete" title="<?= tohtml(_("Close")) ?>">
+				<i class="fas fa-xmark"></i>
+			</button>
+		</div>
+
+		<div class="gm-modal-body">
+			<p id="gm-del-desc" class="u-mb10"></p>
+			<div class="form-check">
+				<input class="form-check-input" type="checkbox" id="gm-del-purge" name="purge_files" value="1">
+				<label for="gm-del-purge"><?= tohtml(_("Also delete mirrored directory files from disk")) ?></label>
+			</div>
+		</div>
+
+		<div class="modal-options">
+			<button type="button" class="button button-secondary gm-close-dialog" data-dialog="gm-modal-delete"><?= tohtml(_("Cancel")) ?></button>
+			<button type="submit" class="button button-danger"><i class="fas fa-trash"></i><?= tohtml(_("Delete")) ?></button>
+		</div>
+	</form>
+</dialog>
+
+<!-- Keys & Encrypted Vault Modal -->
+<dialog class="modal gm-modal" id="gm-modal-vault">
+	<div class="gm-modal-frame">
+		<div class="gm-modal-head">
+			<h2 class="modal-title"><?= tohtml(_("Keys & Encrypted Credential Vault")) ?></h2>
+			<button type="button" class="button button-secondary button-circle gm-close-dialog" data-dialog="gm-modal-vault" title="<?= tohtml(_("Close")) ?>">
+				<i class="fas fa-xmark"></i>
+			</button>
+		</div>
+
+		<div class="gm-modal-body">
+			<p class="hint u-mb15"><?= tohtml(_("Tokens are encrypted at rest (AES-256-CBC + HMAC-SHA256) outside /home and never exposed to user backups or browser HTML.")) ?></p>
+
+			<div class="panel u-mb15">
+				<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+					<div>
+						<strong><?= tohtml($gm_is_admin ? _("Admin GitHub PAT") : _("Your GitHub PAT")) ?>:</strong>
+						<?= gm_info_btn(_("Fine-grained read-only GitHub token (Metadata + Contents: Read-only). Encrypted at rest in an admin/user vault outside /home and never readable by users or backups.")) ?>
+						<?php if ($gm_pat_configured) { ?>
+							<span class="u-text-bold" style="color:var(--icon-color-green, #53ba55);">
+								<i class="fas fa-circle-check icon-green"></i> <?= tohtml(_("Connected")) ?>
+							</span>
+							<?php if (!empty($gm_vault_active["encrypted"])) { ?>
+								<span class="gm-tag gm-tag-ok"><i class="fas fa-lock"></i> <?= tohtml(_("AES-256")) ?></span>
+							<?php } elseif (!empty($gm_vault_active["legacy_plaintext"])) { ?>
+								<span class="gm-tag"><i class="fas fa-triangle-exclamation icon-orange"></i> <?= tohtml(_("Legacy Plaintext")) ?></span>
+							<?php } ?>
+							<div class="hint u-mt5">
+								<?php if (!empty($gm_vault_active["github_login"])) { ?>
+									@<?= tohtml((string) $gm_vault_active["github_login"]) ?>
+								<?php } ?>
+								<?php if (!empty($gm_vault_active["label"])) { ?>
+									&middot; <?= tohtml((string) $gm_vault_active["label"]) ?>
+								<?php } ?>
+								<?php if (!empty($gm_vault_active["expires_at"])) { ?>
+									&middot; <?= tohtml(_("Expires: ") . (string) $gm_vault_active["expires_at"]) ?>
+								<?php } ?>
+							</div>
+						<?php } else { ?>
+							<span class="hint"><?= tohtml(_("Not configured (public repositories only)")) ?></span>
+						<?php } ?>
+					</div>
+					<div style="display:flex; gap:8px; flex-wrap:wrap;">
+						<?php if ($gm_pat_configured) { ?>
+							<form method="post" action="/list/backup/github/">
+								<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+								<input type="hidden" name="action" value="token_test">
+								<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+								<button type="submit" class="button button-secondary"><i class="fas fa-plug icon-blue"></i><?= tohtml(_("Test Connection")) ?></button>
+							</form>
+							<button type="button" class="button button-secondary" id="gm-btn-toggle-pat">
+								<i class="fas fa-arrows-rotate icon-orange"></i><?= tohtml(_("Rotate PAT")) ?>
+							</button>
+							<form method="post" action="/list/backup/github/">
+								<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+								<input type="hidden" name="action" value="token_clear">
+								<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+								<input type="hidden" name="field" value="pat">
+								<button type="submit" class="button button-secondary button-danger"><i class="fas fa-eraser icon-red"></i><?= tohtml(_("Clear")) ?></button>
+							</form>
+						<?php } ?>
+					</div>
+				</div>
+				<?php if ($gm_is_admin && !empty($gm_vault_active["legacy_plaintext"])) { ?>
+					<div class="u-mt10">
+						<form method="post" action="/list/backup/github/">
+							<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+							<input type="hidden" name="action" value="vault_migrate">
+							<button type="submit" class="button"><i class="fas fa-lock"></i><?= tohtml(_("Encrypt Legacy Token Now")) ?></button>
+						</form>
+					</div>
+				<?php } ?>
+			</div>
+
+			<div id="gm-pat-form-wrap" class="panel u-mb15" style="display:<?= $gm_pat_configured ? "none" : "block" ?>;">
+				<form method="post" action="/list/backup/github/">
+					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+					<input type="hidden" name="action" value="token_set">
+					<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+					<div class="gm-field">
+						<label class="form-label" for="gm-pat-input"><?= tohtml($gm_pat_configured ? _("New Fine-Grained Read-Only GitHub PAT") : _("Configure Fine-Grained Read-Only GitHub PAT")) ?></label>
+						<input type="password" class="form-control" id="gm-pat-input" name="pat" required autocomplete="new-password" placeholder="github_pat_...">
+					</div>
+					<div class="gm-field">
+						<label class="form-label" for="gm-pat-label"><?= tohtml(_("Label")) ?> <span class="optional">(<?= tohtml(_("Optional")) ?>)</span></label>
+						<input type="text" class="form-control" id="gm-pat-label" name="label" placeholder="Organization read-only mirror key">
+					</div>
+					<button type="submit" class="button"><i class="fas fa-lock"></i><?= tohtml(_("Encrypt & Save PAT")) ?></button>
+				</form>
+			</div>
+
+			<?php if ($gm_is_admin) { ?>
+				<details class="gm-adv-collapse u-mt10" id="gm-ssh-collapse">
+					<summary>
+						<i class="fas fa-key"></i>
+						<span>
+							<?= tohtml(_("Advanced: SSH deploy key for git@ / ssh:// URLs")) ?>
+							(<?= tohtml($gm_ssh_configured ? _("Configured") : _("Not configured")) ?>)
+						</span>
+						<?= gm_info_btn(_("Not needed if your repositories use HTTPS with the connected GitHub PAT above. Only configure this for git@host:org/repo.git, non-GitHub SSH remotes, or orgs requiring SSH Deploy Keys.")) ?>
+					</summary>
+					<div class="panel u-mt10">
+						<form method="post" action="/list/backup/github/">
+							<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+							<input type="hidden" name="action" value="ssh_key_set">
+							<div class="gm-field">
+								<label class="form-label" for="gm-ssh-input"><?= tohtml(_("SSH Private Key (encrypted in vault)")) ?></label>
+								<textarea class="form-control" id="gm-ssh-input" name="ssh_key" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+							</div>
+							<button type="submit" class="button button-secondary"><i class="fas fa-key"></i><?= tohtml(_("Encrypt & Save SSH Key")) ?></button>
+						</form>
+					</div>
+				</details>
+			<?php } ?>
+		</div>
+
+		<div class="modal-options">
+			<button type="button" class="button button-secondary gm-close-dialog" data-dialog="gm-modal-vault"><?= tohtml(_("Close")) ?></button>
+		</div>
+	</div>
+</dialog>
+
+<!-- Admin Settings Modal -->
+<?php if ($gm_is_admin) { ?>
+<dialog class="modal gm-modal" id="gm-modal-settings">
+	<form class="gm-modal-frame" method="post" action="/list/backup/github/">
+		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+		<input type="hidden" name="action" value="settings_set">
+
+		<div class="gm-modal-head">
+			<h2 class="modal-title"><?= tohtml(_("GitHub Mirrors Settings")) ?></h2>
+			<button type="button" class="button button-secondary button-circle gm-close-dialog" data-dialog="gm-modal-settings" title="<?= tohtml(_("Close")) ?>">
+				<i class="fas fa-xmark"></i>
+			</button>
+		</div>
+
+		<div class="gm-modal-body">
+			<div class="gm-grid-2">
+				<div class="gm-field">
+					<label class="form-label" for="gm-set-sched"><?= tohtml(_("Default Schedule")) ?><?= gm_info_btn(_("Global default schedule applied to mirrors set to Default (inherit). Choose Manual for on-demand only, or Custom cron to define exact 5-field cron timing.")) ?></label>
+					<select class="form-select" id="gm-set-sched" name="default_schedule">
+						<?php
+						$ds_labels = [
+							"daily" => _("Daily (once per day)"),
+							"12h" => _("Every 12 hours"),
+							"6h" => _("Every 6 hours"),
+							"weekly" => _("Weekly"),
+							"manual" => _("Manual only (no auto sync)"),
+						];
+						foreach ($ds_labels as $ds => $dl) {
+						?>
+							<option value="<?= tohtml($ds) ?>" <?= (!$gm_def_is_cron && $gm_def_sched === $ds) ? "selected" : "" ?>><?= tohtml($dl) ?></option>
+						<?php } ?>
+						<option value="custom" <?= $gm_def_is_cron ? "selected" : "" ?>><?= tohtml(_("Custom cron...")) ?></option>
+					</select>
+				</div>
+				<div class="gm-field">
+					<label class="form-label" for="gm-set-warn-days"><?= tohtml(_("PAT Expiry Warn Days")) ?><?= gm_info_btn(_("Number of days before GitHub PAT expiration when Drift Audit triggers a Warning and email alert (set 0 to disable).")) ?></label>
+					<input type="number" class="form-control" id="gm-set-warn-days" name="token_expiry_warn_days" min="0" max="365" value="<?= tohtml((string) ($gm_settings["token_expiry_warn_days"] ?? 14)) ?>">
+				</div>
+			</div>
+
+			<div class="gm-cron-panel" id="gm-set-cron-panel" style="display:<?= $gm_def_is_cron ? "block" : "none" ?>;">
+				<div class="gm-cron-grid">
+					<div class="gm-cron-col">
+						<label for="gm-set-cron-min"><?= tohtml(_("Minute")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-set-cron-min" name="default_cron_min" value="<?= tohtml($gm_def_cron_parts[0]) ?>" maxlength="20">
+					</div>
+					<div class="gm-cron-col">
+						<label for="gm-set-cron-hour"><?= tohtml(_("Hour")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-set-cron-hour" name="default_cron_hour" value="<?= tohtml($gm_def_cron_parts[1]) ?>" maxlength="20">
+					</div>
+					<div class="gm-cron-col">
+						<label for="gm-set-cron-dom"><?= tohtml(_("Day")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-set-cron-dom" name="default_cron_dom" value="<?= tohtml($gm_def_cron_parts[2]) ?>" maxlength="20">
+					</div>
+					<div class="gm-cron-col">
+						<label for="gm-set-cron-mon"><?= tohtml(_("Month")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-set-cron-mon" name="default_cron_mon" value="<?= tohtml($gm_def_cron_parts[3]) ?>" maxlength="20">
+					</div>
+					<div class="gm-cron-col">
+						<label for="gm-set-cron-dow"><?= tohtml(_("Weekday")) ?></label>
+						<input type="text" class="form-control gm-cron-input" id="gm-set-cron-dow" name="default_cron_dow" value="<?= tohtml($gm_def_cron_parts[4]) ?>" maxlength="20">
+					</div>
+				</div>
+				<div class="hint u-mt5"><?= tohtml(_("Standard 5-field cron (e.g. 30 1 * * * runs daily at 01:30).")) ?></div>
+			</div>
+
+			<div class="gm-grid-2">
+				<div class="gm-field">
+					<label class="form-label" for="gm-set-max-user"><?= tohtml(_("Max Mirrors per User")) ?><?= gm_info_btn(_("Maximum number of mirrors each non-admin user can add using their own GitHub token. Mirrors assigned by the Admin do not count against this limit.")) ?></label>
+					<input type="number" class="form-control" id="gm-set-max-user" name="max_user_mirrors" min="1" max="100" value="<?= tohtml((string) ($gm_settings["max_user_mirrors"] ?? 10)) ?>">
+				</div>
+				<div class="gm-field">
+					<label class="form-label" for="gm-set-ignore"><?= tohtml(_("Ignored Repos (comma-separated)")) ?><?= gm_info_btn(_("Comma-separated owner/repo slugs excluded from the unmirrored organization repository warning (e.g. my-org/.github, my-org/scratch).")) ?></label>
+					<input type="text" class="form-control" id="gm-set-ignore" name="audit_ignore_repos" value="<?= tohtml((string) ($gm_settings["audit_ignore_repos"] ?? "")) ?>" placeholder="example-org/.github">
+				</div>
+			</div>
+			<div class="form-check u-mb5">
+				<input class="form-check-input" type="checkbox" id="gm-set-allow-user" name="allow_user_mirrors" value="1" <?= !empty($gm_settings["allow_user_mirrors"]) ? "checked" : "" ?>>
+				<label for="gm-set-allow-user"><?= tohtml(_("Allow users to manage their own mirrors")) ?><?= gm_info_btn(_("Lets non-admin HestiaCP users store their own encrypted GitHub PAT and mirror repositories into their own account. Admin-assigned mirrors always stay read-only to users.")) ?></label>
+			</div>
+			<div class="form-check u-mb5">
+				<input class="form-check-input" type="checkbox" id="gm-set-api-audit" name="github_api_audit" value="1" <?= !empty($gm_settings["github_api_audit"]) ? "checked" : "" ?>>
+				<label for="gm-set-api-audit"><?= tohtml(_("Enable GitHub API drift & PAT expiry audit")) ?><?= gm_info_btn(_("Detects renamed/transferred repositories, archived repos, branch changes, unmirrored org repos, and expiring GitHub PATs via the GitHub API.")) ?></label>
+			</div>
+			<div class="form-check u-mb5">
+				<input class="form-check-input" type="checkbox" id="gm-set-unmirrored" name="audit_unmirrored_org_repos" value="1" <?= !empty($gm_settings["audit_unmirrored_org_repos"]) ? "checked" : "" ?>>
+				<label for="gm-set-unmirrored"><?= tohtml(_("Warn on active non-fork organization repositories missing from mirror list")) ?></label>
+			</div>
+			<div class="form-check u-mb5">
+				<input class="form-check-input" type="checkbox" id="gm-set-warn-email" name="notify_on_warnings" value="1" <?= !empty($gm_settings["notify_on_warnings"]) ? "checked" : "" ?>>
+				<label for="gm-set-warn-email"><?= tohtml(_("Email admin on drift/expiry warnings")) ?></label>
+			</div>
+			<div class="form-check">
+				<input class="form-check-input" type="checkbox" id="gm-set-ok-email" name="notify_on_success" value="1" <?= !empty($gm_settings["notify_on_success"]) ? "checked" : "" ?>>
+				<label for="gm-set-ok-email"><?= tohtml(_("Email admin on every successful run")) ?></label>
+			</div>
+		</div>
+
+		<div class="modal-options">
+			<button type="button" class="button button-secondary gm-close-dialog" data-dialog="gm-modal-settings"><?= tohtml(_("Cancel")) ?></button>
+			<button type="submit" class="button"><i class="fas fa-floppy-disk"></i><?= tohtml(_("Save")) ?></button>
+		</div>
+	</form>
+</dialog>
+<?php } ?>
+
+<!-- Logs Viewer Modal -->
+<dialog class="modal gm-modal" id="gm-modal-logs">
+	<div class="gm-modal-frame">
+		<div class="gm-modal-head">
+			<h2 class="modal-title"><?= tohtml(_("GitHub Mirror Logs")) ?></h2>
+			<button type="button" class="button button-secondary button-circle gm-close-dialog" data-dialog="gm-modal-logs" title="<?= tohtml(_("Close")) ?>">
+				<i class="fas fa-xmark"></i>
+			</button>
+		</div>
+
+		<div class="gm-modal-body">
+			<div style="display:flex; gap:8px; margin-bottom:12px; align-items:center; flex-wrap:wrap;">
+				<select class="form-select" id="gm-logs-filter" style="flex:1; min-width:200px;">
+					<option value=""><?= tohtml(_("All visible repositories")) ?></option>
+					<?php foreach ($gm_mirrors as $m) { ?>
+						<option value="<?= tohtml((string) $m["id"]) ?>"><?= tohtml(($m["user"] ?? "") . " / " . ($m["slug"] ?: $m["repo_url"])) ?></option>
+					<?php } ?>
+				</select>
+				<button type="button" class="button button-secondary" id="gm-logs-refresh">
+					<i class="fas fa-arrows-rotate icon-blue"></i><?= tohtml(_("Refresh")) ?>
+				</button>
+				<a class="button button-secondary" id="gm-logs-download" href="/list/backup/github/?ajax=logs&download=1">
+					<i class="fas fa-file-arrow-down icon-lightblue"></i><?= tohtml(_("Download")) ?>
+				</a>
+			</div>
+			<pre class="gm-log-pre" id="gm-logs-content"><?= tohtml(_("Loading logs...")) ?></pre>
+		</div>
+
+		<div class="modal-options">
+			<button type="button" class="button button-secondary gm-close-dialog" data-dialog="gm-modal-logs"><?= tohtml(_("Close")) ?></button>
+		</div>
+	</div>
+</dialog>
+
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+	var userDomains = <?= json_encode($gm_user_domains, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?: "{}" ?>;
+	var cachedRepos = null;
+	var pickerLoaded = false;
+
+	// Sync dialog theme & scrollbar polarity with active HestiaCP theme
+	var isDarkTheme = (function () {
+		try {
+			var bg = window.getComputedStyle(document.body).backgroundColor || '';
+			var m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+			if (m) {
+				var sum = parseInt(m[1], 10) + parseInt(m[2], 10) + parseInt(m[3], 10);
+				return sum < 380;
+			}
+		} catch (_e) {}
+		return false;
+	})();
+
+	function openDialog(id) {
+		var el = document.getElementById(id);
+		if (el && typeof el.showModal === 'function') el.showModal();
+	}
+	function closeDialog(id) {
+		var el = document.getElementById(id);
+		if (el && typeof el.close === 'function') el.close();
+	}
+
+	document.querySelectorAll('dialog.gm-modal').forEach(function (dlg) {
+		dlg.classList.add(isDarkTheme ? 'gm-theme-dark' : 'gm-theme-light');
+		dlg.addEventListener('click', function (evt) {
+			if (evt.target === dlg) {
+				dlg.close();
+			}
+		});
+	});
+
+	document.querySelectorAll('.gm-close-dialog').forEach(function (btn) {
+		btn.addEventListener('click', function () {
+			closeDialog(btn.getAttribute('data-dialog'));
+		});
+	});
+
+	var togglePatBtn = document.getElementById('gm-btn-toggle-pat');
+	var patFormWrap = document.getElementById('gm-pat-form-wrap');
+	if (togglePatBtn && patFormWrap) {
+		togglePatBtn.addEventListener('click', function () {
+			patFormWrap.style.display = (patFormWrap.style.display === 'none') ? 'block' : 'none';
+		});
+	}
+
+	function refreshDomains() {
+		var userEl = document.getElementById('gm-input-user');
+		var typeEl = document.getElementById('gm-input-dest-type');
+		var wrapEl = document.getElementById('gm-domain-wrap');
+		var domEl = document.getElementById('gm-input-domain');
+		if (!userEl || !typeEl || !wrapEl || !domEl) return;
+		var show = typeEl.value === 'private';
+		wrapEl.style.display = show ? 'block' : 'none';
+		if (!show) return;
+		var doms = userDomains[userEl.value] || [];
+		domEl.innerHTML = '';
+		if (doms.length === 0) {
+			var opt = document.createElement('option');
+			opt.value = '';
+			opt.textContent = 'No web domains for this user';
+			domEl.appendChild(opt);
+		} else {
+			doms.forEach(function (d) {
+				var opt = document.createElement('option');
+				opt.value = d;
+				opt.textContent = d;
+				domEl.appendChild(opt);
+			});
+		}
+	}
+
+	var userInput = document.getElementById('gm-input-user');
+	var typeInput = document.getElementById('gm-input-dest-type');
+	if (userInput) userInput.addEventListener('change', refreshDomains);
+	if (typeInput) typeInput.addEventListener('change', refreshDomains);
+
+	var repoInput = document.getElementById('gm-input-repo');
+	var slugInput = document.getElementById('gm-input-slug');
+	if (repoInput && slugInput) {
+		repoInput.addEventListener('input', function () {
+			if (document.getElementById('gm-form-action').value === 'add' && !slugInput.dataset.touched) {
+				var m = repoInput.value.trim().match(/([^/:]+?)(?:\.git)?$/);
+				if (m) slugInput.value = m[1].replace(/[^A-Za-z0-9._-]/g, '-');
+			}
+		});
+		slugInput.addEventListener('input', function () { slugInput.dataset.touched = '1'; });
+	}
+
+	function renderRepoPicker() {
+		var listEl = document.getElementById('gm-picker-list');
+		if (!listEl) return;
+		listEl.innerHTML = '';
+		if (!cachedRepos) {
+			listEl.innerHTML = '<div class="u-text-center u-p15 hint">Loading repositories...</div>';
+			return;
+		}
+		if (cachedRepos.error) {
+			var errDiv = document.createElement('div');
+			errDiv.className = 'inline-alert inline-alert-warning u-p15';
+			errDiv.textContent = cachedRepos.error;
+			listEl.appendChild(errDiv);
+			return;
+		}
+		var q = (document.getElementById('gm-picker-search').value || '').toLowerCase().trim();
+		var hideArch = document.getElementById('gm-filter-hide-archived').checked;
+		var hideForks = document.getElementById('gm-filter-hide-forks').checked;
+		var onlyUnmirrored = document.getElementById('gm-filter-unmirrored').checked;
+
+		var items = (cachedRepos.repos || []).filter(function (r) {
+			if (hideArch && r.archived) return false;
+			if (hideForks && r.fork) return false;
+			if (onlyUnmirrored && r.already_mirrored) return false;
+			if (q) {
+				var hay = (r.full_name + ' ' + (r.description || '')).toLowerCase();
+				if (hay.indexOf(q) === -1) return false;
+			}
+			return true;
+		});
+
+		if (items.length === 0) {
+			var empty = document.createElement('div');
+			empty.className = 'u-text-center u-p15 hint';
+			empty.textContent = 'No matching repositories found.';
+			listEl.appendChild(empty);
+			return;
+		}
+
+		items.forEach(function (r) {
+			var row = document.createElement('div');
+			row.className = 'gm-repo-item';
+
+			var left = document.createElement('div');
+			var title = document.createElement('div');
+			title.className = 'u-text-bold';
+			title.textContent = r.full_name;
+			left.appendChild(title);
+			if (r.description) {
+				var desc = document.createElement('div');
+				desc.className = 'hint';
+				desc.textContent = r.description;
+				left.appendChild(desc);
+			}
+
+			var right = document.createElement('div');
+			right.style.display = 'flex';
+			right.style.gap = '6px';
+			right.style.flexWrap = 'wrap';
+			right.style.justifyContent = 'flex-end';
+
+			var vis = document.createElement('span');
+			vis.className = 'gm-tag';
+			vis.textContent = r.private ? 'Private' : 'Public';
+			right.appendChild(vis);
+
+			if (r.already_mirrored) {
+				var mir = document.createElement('span');
+				mir.className = 'gm-tag gm-tag-ok';
+				mir.textContent = 'Mirrored (' + (r.mirrored_users || []).join(', ') + ')';
+				right.appendChild(mir);
+			}
+
+			row.appendChild(left);
+			row.appendChild(right);
+			row.addEventListener('click', function () {
+				listEl.querySelectorAll('.gm-repo-item').forEach(function (el) { el.classList.remove('is-selected'); });
+				row.classList.add('is-selected');
+				document.getElementById('gm-input-repo').value = r.clone_url;
+				document.getElementById('gm-input-branch').value = r.default_branch || 'main';
+				document.getElementById('gm-input-slug').value = r.name.replace(/[^A-Za-z0-9._-]/g, '-');
+				delete document.getElementById('gm-input-slug').dataset.touched;
+			});
+			listEl.appendChild(row);
+		});
+	}
+
+	function loadGitHubCatalog(refresh) {
+		var listEl = document.getElementById('gm-picker-list');
+		if (listEl) listEl.innerHTML = '<div class="u-text-center u-p15 hint">Syncing repository list from GitHub...</div>';
+		var url = '/list/backup/github/?ajax=repos' + (refresh ? '&refresh=1' : '');
+		fetch(url, { credentials: 'same-origin' })
+			.then(function (r) { return r.json(); })
+			.then(function (data) {
+				cachedRepos = data;
+				pickerLoaded = true;
+				renderRepoPicker();
+			})
+			.catch(function () {
+				cachedRepos = { error: 'Failed to load repositories from GitHub.' };
+				renderRepoPicker();
+			});
+	}
+
+	var pickerSearch = document.getElementById('gm-picker-search');
+	if (pickerSearch) pickerSearch.addEventListener('input', renderRepoPicker);
+	['gm-filter-hide-archived', 'gm-filter-hide-forks', 'gm-filter-unmirrored'].forEach(function (fid) {
+		var cb = document.getElementById(fid);
+		if (cb) cb.addEventListener('change', renderRepoPicker);
+	});
+	var pickerRefresh = document.getElementById('gm-picker-refresh');
+	if (pickerRefresh) pickerRefresh.addEventListener('click', function () { loadGitHubCatalog(true); });
+
+	var tabPicker = document.getElementById('gm-tab-picker');
+	var tabManual = document.getElementById('gm-tab-manual');
+	var pickerPane = document.getElementById('gm-picker-pane');
+	if (tabPicker && tabManual && pickerPane) {
+		tabPicker.addEventListener('click', function () {
+			tabPicker.setAttribute('aria-selected', 'true');
+			tabManual.setAttribute('aria-selected', 'false');
+			pickerPane.style.display = 'block';
+			if (!pickerLoaded) loadGitHubCatalog(false);
+		});
+		tabManual.addEventListener('click', function () {
+			tabPicker.setAttribute('aria-selected', 'false');
+			tabManual.setAttribute('aria-selected', 'true');
+			pickerPane.style.display = 'none';
+		});
+	}
+
+	var addBtn = document.getElementById('gm-btn-add');
+	function syncCronPanel(selectId, panelId, prefix, schedVal) {
+		var sel = document.getElementById(selectId);
+		var panel = document.getElementById(panelId);
+		if (!sel || !panel) return;
+		var v = (schedVal !== undefined ? String(schedVal) : sel.value || '').trim().toLowerCase();
+		if (v.indexOf('cron:') === 0) {
+			sel.value = 'custom';
+			var parts = v.slice(5).split('_');
+			var fields = ['min', 'hour', 'dom', 'mon', 'dow'];
+			var defs = ['30', '1', '*', '*', '*'];
+			for (var i = 0; i < 5; i++) {
+				var inp = document.getElementById(prefix + fields[i]);
+				if (inp) inp.value = (parts[i] && parts[i].trim()) ? parts[i].trim() : defs[i];
+			}
+			panel.style.display = 'block';
+		} else {
+			if (schedVal !== undefined) sel.value = v || 'inherit';
+			panel.style.display = (sel.value === 'custom') ? 'block' : 'none';
+		}
+	}
+
+	var mirrorSchedSel = document.getElementById('gm-input-schedule');
+	if (mirrorSchedSel) {
+		mirrorSchedSel.addEventListener('change', function () {
+			syncCronPanel('gm-input-schedule', 'gm-mirror-cron-panel', 'gm-cron-');
+		});
+	}
+	var setSchedSel = document.getElementById('gm-set-sched');
+	if (setSchedSel) {
+		setSchedSel.addEventListener('change', function () {
+			syncCronPanel('gm-set-sched', 'gm-set-cron-panel', 'gm-set-cron-');
+		});
+	}
+
+	// Reusable info popover anchored near active .gm-info-btn (top-layer aware for <dialog>)
+	var infoPop = document.createElement('div');
+	infoPop.id = 'gm-info-popover';
+	infoPop.className = 'gm-info-pop ' + (isDarkTheme ? 'gm-theme-dark' : 'gm-theme-light');
+	infoPop.setAttribute('role', 'tooltip');
+	var activeInfoBtn = null;
+
+	function hideInfoPop() {
+		infoPop.style.display = 'none';
+		activeInfoBtn = null;
+	}
+
+	function showInfoPop(btn) {
+		var text = btn.getAttribute('data-info') || '';
+		if (!text) return;
+		var hostDialog = btn.closest('dialog[open]');
+		var mountTarget = hostDialog || document.body;
+		if (infoPop.parentElement !== mountTarget) {
+			mountTarget.appendChild(infoPop);
+		}
+		infoPop.textContent = text;
+		infoPop.style.visibility = 'hidden';
+		infoPop.style.display = 'block';
+
+		var r = btn.getBoundingClientRect();
+		var popW = infoPop.offsetWidth || 260;
+		var popH = infoPop.offsetHeight || 80;
+		var left = Math.min(Math.max(8, r.left + r.width / 2 - popW / 2), window.innerWidth - popW - 8);
+		var top = r.bottom + 8;
+		if (top + popH > window.innerHeight - 8 && r.top - popH - 8 >= 8) {
+			top = r.top - popH - 8;
+		}
+		infoPop.style.left = Math.round(left) + 'px';
+		infoPop.style.top = Math.round(top) + 'px';
+		infoPop.style.visibility = 'visible';
+		activeInfoBtn = btn;
+	}
+
+	document.querySelectorAll('.gm-info-btn').forEach(function (btn) {
+		btn.addEventListener('click', function (evt) {
+			evt.preventDefault();
+			evt.stopPropagation();
+			if (activeInfoBtn === btn && infoPop.style.display === 'block') {
+				hideInfoPop();
+			} else {
+				showInfoPop(btn);
+			}
+		});
+	});
+	document.addEventListener('click', function (evt) {
+		if (activeInfoBtn && !infoPop.contains(evt.target) && !evt.target.closest('.gm-info-btn')) {
+			hideInfoPop();
+		}
+	});
+	document.addEventListener('keydown', function (evt) {
+		if (evt.key === 'Escape' && activeInfoBtn) hideInfoPop();
+	});
+
+	if (addBtn) {
+		addBtn.addEventListener('click', function () {
+			document.getElementById('gm-modal-title').textContent = 'Add GitHub Mirror';
+			document.getElementById('gm-form-action').value = 'add';
+			document.getElementById('gm-form-mirror-id').value = '';
+			document.getElementById('gm-picker-section').style.display = 'block';
+			if (tabPicker && tabManual && pickerPane) {
+				tabPicker.setAttribute('aria-selected', 'true');
+				tabManual.setAttribute('aria-selected', 'false');
+				pickerPane.style.display = 'block';
+			}
+			document.getElementById('gm-input-repo').value = '';
+			document.getElementById('gm-input-branch').value = 'main';
+			document.getElementById('gm-input-slug').value = '';
+			delete document.getElementById('gm-input-slug').dataset.touched;
+			document.getElementById('gm-input-dest-type').value = 'git';
+			syncCronPanel('gm-input-schedule', 'gm-mirror-cron-panel', 'gm-cron-', 'inherit');
+			document.getElementById('gm-input-ret').value = 'overwrite';
+			document.getElementById('gm-input-ret-count').value = '1';
+			if (userInput && userInput.tagName === 'SELECT') userInput.disabled = false;
+			refreshDomains();
+			openDialog('gm-modal-mirror');
+			if (!pickerLoaded) loadGitHubCatalog(false);
+		});
+	}
+
+	document.querySelectorAll('.gm-btn-row-edit').forEach(function (btn) {
+		btn.addEventListener('click', function (evt) {
+			evt.preventDefault();
+			var row = btn.closest('.gm-mirror-row');
+			var m = JSON.parse(row.getAttribute('data-json') || '{}');
+			document.getElementById('gm-modal-title').textContent = 'Edit GitHub Mirror';
+			document.getElementById('gm-form-action').value = 'edit';
+			document.getElementById('gm-form-mirror-id').value = m.id || '';
+			document.getElementById('gm-picker-section').style.display = 'none';
+			document.getElementById('gm-input-repo').value = m.repo_url || '';
+			document.getElementById('gm-input-branch').value = m.branch || 'main';
+			if (userInput) {
+				userInput.value = m.user || '';
+				if (userInput.tagName === 'SELECT') userInput.disabled = true;
+			}
+			var dp = m.dest_path || '';
+			var privMatch = dp.match(/^web\/([^/]+)\/private\/(.+)$/);
+			if (privMatch) {
+				document.getElementById('gm-input-dest-type').value = 'private';
+				refreshDomains();
+				document.getElementById('gm-input-domain').value = privMatch[1];
+				document.getElementById('gm-input-slug').value = privMatch[2];
+			} else {
+				document.getElementById('gm-input-dest-type').value = 'git';
+				refreshDomains();
+				document.getElementById('gm-input-slug').value = dp.replace(/^git\//, '');
+			}
+			document.getElementById('gm-input-slug').dataset.touched = '1';
+			syncCronPanel('gm-input-schedule', 'gm-mirror-cron-panel', 'gm-cron-', m.schedule || 'inherit');
+			document.getElementById('gm-input-ret').value = m.retention_mode || 'overwrite';
+			document.getElementById('gm-input-ret-count').value = String(m.retention_count || 1);
+			openDialog('gm-modal-mirror');
+		});
+	});
+
+	document.querySelectorAll('.gm-btn-row-del').forEach(function (btn) {
+		btn.addEventListener('click', function () {
+			var row = btn.closest('.gm-mirror-row');
+			var m = JSON.parse(row.getAttribute('data-json') || '{}');
+			document.getElementById('gm-del-id').value = m.id || '';
+			document.getElementById('gm-del-desc').textContent = 'Remove mirror "' + (m.slug || m.repo_url) + '" (' + m.user + ' -> ' + m.dest_path + ')?';
+			openDialog('gm-modal-delete');
+		});
+	});
+
+	var vaultBtn = document.getElementById('gm-btn-vault');
+	if (vaultBtn) vaultBtn.addEventListener('click', function () { openDialog('gm-modal-vault'); });
+
+	var settingsBtn = document.getElementById('gm-btn-settings');
+	if (settingsBtn) settingsBtn.addEventListener('click', function () { openDialog('gm-modal-settings'); });
+
+	function updateLogDownloadHref(id) {
+		var dl = document.getElementById('gm-logs-download');
+		if (!dl) return;
+		dl.href = '/list/backup/github/?ajax=logs&download=1' + (id ? '&id=' + encodeURIComponent(id) : '');
+	}
+
+	function fetchLogs(id) {
+		updateLogDownloadHref(id);
+		var pre = document.getElementById('gm-logs-content');
+		if (pre) pre.textContent = 'Loading logs...';
+		var url = '/list/backup/github/?ajax=logs' + (id ? '&id=' + encodeURIComponent(id) : '');
+		fetch(url, { credentials: 'same-origin' })
+			.then(function (r) { return r.json(); })
+			.then(function (data) {
+				var lines = data.lines || [];
+				pre.textContent = lines.length ? lines.join('\n') : 'No matching log entries found.';
+				pre.scrollTop = pre.scrollHeight;
+			})
+			.catch(function () { pre.textContent = 'Failed to load logs.'; });
+	}
+
+	var logsBtn = document.getElementById('gm-btn-logs');
+	var logsFilter = document.getElementById('gm-logs-filter');
+	var logsRefresh = document.getElementById('gm-logs-refresh');
+	if (logsBtn) {
+		logsBtn.addEventListener('click', function () {
+			if (logsFilter) logsFilter.value = '';
+			openDialog('gm-modal-logs');
+			fetchLogs('');
+		});
+	}
+	if (logsFilter) logsFilter.addEventListener('change', function () { fetchLogs(logsFilter.value); });
+	if (logsRefresh) logsRefresh.addEventListener('click', function () { fetchLogs(logsFilter ? logsFilter.value : ''); });
+	document.querySelectorAll('.gm-btn-row-logs').forEach(function (btn) {
+		btn.addEventListener('click', function (evt) {
+			evt.preventDefault();
+			var id = btn.getAttribute('data-id') || '';
+			if (logsFilter) logsFilter.value = id;
+			openDialog('gm-modal-logs');
+			fetchLogs(id);
+		});
+	});
+
+	// Poll every 3s while any mirror is SYNCING
+	if (document.querySelectorAll('.gm-is-syncing').length > 0) {
+		var timer = setInterval(function () {
+			fetch('/list/backup/github/?ajax=status', { credentials: 'same-origin' })
+				.then(function (r) { return r.json(); })
+				.then(function (data) {
+					if (data && data.summary && Number(data.summary.syncing || 0) === 0) {
+						clearInterval(timer);
+						window.location.reload();
+					}
+				})
+				.catch(function () {});
+		}, 3000);
+	}
+});
+</script>

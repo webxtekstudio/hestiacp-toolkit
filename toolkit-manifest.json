@@ -1,0 +1,493 @@
+{
+  "schemaVersion": 1,
+  "files": [
+    {
+      "source": "scripts/exim-limit/monitor_large_emails.py",
+      "destRelativeToHestia": "bin/monitor_large_emails.py",
+      "module": "exim-limit",
+      "sha256": "542cb6d0e5c702de916a8dce021bd6eb44535d4ffecad0258c61bb747b31084a",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/exim-limit/v-add-exim-limit",
+      "destRelativeToHestia": "bin/v-add-exim-limit",
+      "module": "exim-limit",
+      "sha256": "22cedc523e3289a16f4cf1488027938979ab7f534bd127b0347acd414220ed30",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/backup-core-patches/hooks/v-backup-user-hook",
+      "destRelativeToHestia": "bin/v-backup-user-hook",
+      "module": "backup-core-patches",
+      "sha256": "7d40e8a3e4794980a86bfcf4b0180ae6de40d7981b2065321b61cd3851c7c6d9",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/backup-core-patches/hooks/v-backup-user-notify-hook",
+      "destRelativeToHestia": "bin/v-backup-user-notify-hook",
+      "module": "backup-core-patches",
+      "sha256": "8ca750a8bbe80a6dd06b7a688c1d3737f333b2a8285186fc8693c32abc25f26a",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/backup-core-patches/hooks/v-backup-users-notify-hook",
+      "destRelativeToHestia": "bin/v-backup-users-notify-hook",
+      "module": "backup-core-patches",
+      "sha256": "3d5408e8a8cd4061cb8a47a11eed4aa008e7f3a31c22494a4a7143403b71e07f",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/backup-core-patches/hooks/v-backup-users-retention-hook",
+      "destRelativeToHestia": "bin/v-backup-users-retention-hook",
+      "module": "backup-core-patches",
+      "sha256": "a638e2c8448acb6013e6c16f0944a3c934218f8dfa143e8b1cd27f9bce0910c1",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/clean-garbage/v-clean-garbage",
+      "destRelativeToHestia": "bin/v-clean-garbage",
+      "module": "clean-garbage",
+      "sha256": "9dc80798f0112d375410f171e4026e48a97353499235b0f97b6c822d5b4391fd",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/fix-web-permissions/v-fix-web-permissions",
+      "destRelativeToHestia": "bin/v-fix-web-permissions",
+      "module": "fix-web-permissions",
+      "sha256": "9e551835d0d3a1aedc75002e193634413ea414f5fb85bd9d6daca0e040664a72",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/github-mirror/v-github-mirror",
+      "destRelativeToHestia": "bin/v-github-mirror",
+      "module": "github-mirror",
+      "sha256": "4513ea7c278819c40c2613580feee5c0b6e950555b11ca0ce41bc96483f112f7",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/github-mirror/v-github-mirror-ctl",
+      "destRelativeToHestia": "bin/v-github-mirror-ctl",
+      "module": "github-mirror",
+      "sha256": "2a708bae303874e9727f85a650976cdd4919b6142040cfc3293bdfe13894df1c",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/github-mirror/lib/vault.py",
+      "destRelativeToHestia": "bin/v-github-mirror.d/vault.py",
+      "module": "github-mirror",
+      "sha256": "0b7da379d38fef61da04ac88e068bd168ba954d4e2f25b021bb5e9b4420dd62a",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/server-hardening/v-harden-server",
+      "destRelativeToHestia": "bin/v-harden-server",
+      "module": "server-hardening",
+      "sha256": "85c7b37ca84488d98cbd5187b138f0ac3448054b47dc238966d41d4d3210d6b6",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/mail-forward-policy/v-mail-forward-policy",
+      "destRelativeToHestia": "bin/v-mail-forward-policy",
+      "module": "mail-forward-policy",
+      "sha256": "89a39e97b04dbbb8882278a3f61890e1dab4f165d9c53402f9c90717c3f9d23f",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/fail2ban-optimize/v-optimize-fail2ban",
+      "destRelativeToHestia": "bin/v-optimize-fail2ban",
+      "module": "fail2ban-optimize",
+      "sha256": "5a519d535ab567c739e04b7329484f9bd2527d90b889a6fe8daf6c286ae4a6d8",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/logrotate-optimize/v-optimize-logrotate",
+      "destRelativeToHestia": "bin/v-optimize-logrotate",
+      "module": "logrotate-optimize",
+      "sha256": "74dd7fd17a23fdb6b6eddd7236c25d80308d79c977e95ed25c7c1d1686726655",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/nginx-txt-nocache/v-patch-nginx-txt-nocache",
+      "destRelativeToHestia": "bin/v-patch-nginx-txt-nocache",
+      "module": "nginx-txt-nocache",
+      "sha256": "af953fbfed05e8fde8a637f1c58389442ff8d02e6f9469fa239e396978334eab",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/backup-core-patches/bin/v-prune-backups",
+      "destRelativeToHestia": "bin/v-prune-backups",
+      "module": "backup-core-patches",
+      "sha256": "56cccd2e41226c4ccda5761004b6a43324a69168953b754212d6090f1d590dac",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/backup-core-patches/bin/v-restic-manager",
+      "destRelativeToHestia": "bin/v-restic-manager",
+      "module": "backup-core-patches",
+      "sha256": "9c496e4f5dd71bcbfa584e2121eac07227a87b72c9aa4eca7ded6d4799000693",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/v-security-audit",
+      "destRelativeToHestia": "bin/v-security-audit",
+      "module": "security-audit",
+      "sha256": "1e92c174939f83c8c6fd79f52a69d78acbc3ca20c2deb9aa45ea45eff5aa61a8",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/backend/cms.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/backend/cms.sh",
+      "module": "security-audit",
+      "sha256": "b442b237a087ce370069463c889c226a7346ade2223bb2ea4000e33b22c49c40",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/backend/exposure.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/backend/exposure.sh",
+      "module": "security-audit",
+      "sha256": "db1f2b5c6be23300fa50d7e9b38526596763e05b4888ceea58b44fc9809c10a4",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/backend/main.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/backend/main.sh",
+      "module": "security-audit",
+      "sha256": "9bd93806caa627582f3f23bfd7260eed16a15bd135b302234c86085defb66292",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/backend/malware.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/backend/malware.sh",
+      "module": "security-audit",
+      "sha256": "056cc8293e2bea6ed70be7a283fc77091c5283afdef1c8926db8bc9f2a1cc3d5",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/backend/misc.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/backend/misc.sh",
+      "module": "security-audit",
+      "sha256": "262325967185d5bd877b69d23deec0c8cad8e53efc4da1c5bd5275b4bf66344a",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/backend/permissions.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/backend/permissions.sh",
+      "module": "security-audit",
+      "sha256": "e0e2ee3b9e5838b1ddd5edb90f181c17009c4a24b268031cbf38eabfb0d490ac",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/core.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/core.sh",
+      "module": "security-audit",
+      "sha256": "bad862c2b1d8df017e6e445c86ad29b35f1a58f582f3e59e7dbcf21ba4f7ec52",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/frontend/advanced.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/frontend/advanced.sh",
+      "module": "security-audit",
+      "sha256": "8bde2dc26f526d51a191ba53e38bcc451f28c613594d17fdd53cae2ead0beb4e",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/frontend/cookies.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/frontend/cookies.sh",
+      "module": "security-audit",
+      "sha256": "4728b700b5936ef313abf79b019f11e29c04e16cef203ea911574c9b012c7d0f",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/frontend/headers.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/frontend/headers.sh",
+      "module": "security-audit",
+      "sha256": "497414b5a4417a079d87a36aceddad224883fd6ebd3d068a86f1d4a3264ccd0e",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/frontend/info.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/frontend/info.sh",
+      "module": "security-audit",
+      "sha256": "428de56fe4f016dd650e12520efdb88b831b290a0b2f541f531d895b674de8bd",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/frontend/main.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/frontend/main.sh",
+      "module": "security-audit",
+      "sha256": "e92abe979bee11a5fd77b4a676686a75930c1c9ea21255d04a38b6682a8aea9a",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/frontend/redirects.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/frontend/redirects.sh",
+      "module": "security-audit",
+      "sha256": "f37388648a69d8b5e0fec072c81fca325453df7c03898c4b80ed964176375519",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/frontend/ssl.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/frontend/ssl.sh",
+      "module": "security-audit",
+      "sha256": "7c80c81bfa0eaf6b6ad18018a693cef7cb6cb503a8df80d4abd641d4a1d5d189",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/pentest/auth.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/pentest/auth.sh",
+      "module": "security-audit",
+      "sha256": "8cf41895a36cf93dd59026825813f3beb4cdf5be06732f7fabbea34752b1f715",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/pentest/cms-php.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/pentest/cms-php.sh",
+      "module": "security-audit",
+      "sha256": "061d0fab956f11ccd58740d581579300b7697a075b2532982de7d9e06bbc9c55",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/pentest/cms-wordpress.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/pentest/cms-wordpress.sh",
+      "module": "security-audit",
+      "sha256": "1de081d8ba95e85b28b8435b6dc7c8aece34cf40b8ea4c77769bd3e22495d6b6",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/pentest/hestiacp.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/pentest/hestiacp.sh",
+      "module": "security-audit",
+      "sha256": "5aa261375784c29284aa19f85839abaa4e3ca3bb5d3d6ba596356d7d6727190f",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/pentest/injection.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/pentest/injection.sh",
+      "module": "security-audit",
+      "sha256": "bdbec9feb79f6d3b3bf2b7246f1eed40606b738ea17241efaf578f196ff69617",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/pentest/main.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/pentest/main.sh",
+      "module": "security-audit",
+      "sha256": "fee80e5f58c92ddd30275fc07d34378aad77f61bdcb8ad51bd25b2834112da39",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/pentest/network.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/pentest/network.sh",
+      "module": "security-audit",
+      "sha256": "fb9872a6dd2c6882467596993b598c3970773d920d3555b42731d4ada8b721bc",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/pentest/recon.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/pentest/recon.sh",
+      "module": "security-audit",
+      "sha256": "91a49597f9836462764692d2a8889797c8f3e010260f6d1ec1db900b7fb39e13",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/database.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/database.sh",
+      "module": "security-audit",
+      "sha256": "96b5c1ee526873017391a929084621a018900430544163397ec93039aec1271d",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/firewall.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/firewall.sh",
+      "module": "security-audit",
+      "sha256": "ac881e5d222d6ebee22949e913c0dd07ac61e64970e4587e4f039a0e2590c1ee",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/hardening.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/hardening.sh",
+      "module": "security-audit",
+      "sha256": "80a52d6a40abcef7cb4783919f43913b45a100958858dfe39d093819704048bb",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/hestia.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/hestia.sh",
+      "module": "security-audit",
+      "sha256": "c5ad37b6b7780fd241f31b70cec2ca04886c45683471c648f81b7209fcc9e21f",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/kernel.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/kernel.sh",
+      "module": "security-audit",
+      "sha256": "a8a32ecd73501dc9932c3d4792c566ee8afb3eed44085c20844ca4778ccb933b",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/mail.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/mail.sh",
+      "module": "security-audit",
+      "sha256": "1ef20efde0ecf333a7d09eca491b222edd23dd69da1c968bb8ab1399df0b19f0",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/main.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/main.sh",
+      "module": "security-audit",
+      "sha256": "81bc06b4a5cdd7dcc75e085c1103110caf1117ff7e472a01b19273271c6510aa",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/os.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/os.sh",
+      "module": "security-audit",
+      "sha256": "1f0d6627336aa91101eb7dba6c205bf9ecd7369c4c6d2ffae9f1852a91880c87",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/services.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/services.sh",
+      "module": "security-audit",
+      "sha256": "5217ba601ed524e5d28fba82b461a1fd302801e368e0577fed601277238c06f3",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/ssh.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/ssh.sh",
+      "module": "security-audit",
+      "sha256": "f11706fc390d82211a8ce2184fdf78070b8b08898e790425dbbe5623ecdf5b6a",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/security-audit/lib/system/users.sh",
+      "destRelativeToHestia": "bin/v-security-audit.d/system/users.sh",
+      "module": "security-audit",
+      "sha256": "35359d5a75e6ed562d3bafe5492fc29d8b9bc08180a4d29f6589137bf309e91b",
+      "executable": false,
+      "optional": false
+    },
+    {
+      "source": "scripts/system-report/v-system-report",
+      "destRelativeToHestia": "bin/v-system-report",
+      "module": "system-report",
+      "sha256": "78e96edee9e3fbb8928572042cf0165535359f6ed146a12c5b5a540278927f1d",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/backup-core-patches/bin/v-verify-backups",
+      "destRelativeToHestia": "bin/v-verify-backups",
+      "module": "backup-core-patches",
+      "sha256": "a21abd97193f9a231e3c3c7b1755d615f76c23f1d80ea120ec4082f895a37a0c",
+      "executable": true,
+      "optional": false
+    },
+    {
+      "source": "scripts/mail-forward-policy/inc/mail_forward_policy.php",
+      "destRelativeToHestia": "web/inc/mail_forward_policy.php",
+      "module": "mail-forward-policy",
+      "sha256": "c0b842e6973b0c62970f3d49265c3fe092b68a71bd5e796eddac83c0ea76fce2",
+      "executable": false,
+      "optional": true
+    },
+    {
+      "source": "scripts/backup-core-patches/js/backup-instant-search.js",
+      "destRelativeToHestia": "web/js/custom_scripts/backup-instant-search.js",
+      "module": "backup-core-patches",
+      "sha256": "b29bba2c2ce7596e981b8ee4a4192ba4f541f58bc7d928011bf0d2a881bae291",
+      "executable": false,
+      "optional": true
+    },
+    {
+      "source": "scripts/github-mirror/web/custom_scripts/github-mirror-ui.php",
+      "destRelativeToHestia": "web/js/custom_scripts/github-mirror-ui.php",
+      "module": "github-mirror",
+      "sha256": "05c98f49726ec3820722c2190c6059e6a85bbcc6f0e55f98dec56f227f506e14",
+      "executable": false,
+      "optional": true
+    },
+    {
+      "source": "scripts/mail-forward-policy/custom_scripts/mail-forward-policy-ui.php",
+      "destRelativeToHestia": "web/js/custom_scripts/mail-forward-policy-ui.php",
+      "module": "mail-forward-policy",
+      "sha256": "0bc548ab607bd1f1d4a10a0a9bd32cdf0b41b225a5d81b3c604505eaff10c928",
+      "executable": false,
+      "optional": true
+    },
+    {
+      "source": "scripts/github-mirror/web/list_backup_github/index.php",
+      "destRelativeToHestia": "web/list/backup/github/index.php",
+      "module": "github-mirror",
+      "sha256": "7705c2a418d7d00b207b5cf266087823216f1f91b807d6307e89dbd0ec818d8c",
+      "executable": false,
+      "optional": true
+    },
+    {
+      "source": "scripts/github-mirror/web/templates/list_backup_github.php",
+      "destRelativeToHestia": "web/templates/pages/list_backup_github.php",
+      "module": "github-mirror",
+      "sha256": "d9b34a4f4a74b4db913d22f7b01d34c20fd8f9750ee3d335e6bb46105f19194b",
+      "executable": false,
+      "optional": true
+    },
+    {
+      "source": "scripts/backup-core-patches/templates/list_backup_incremental.php",
+      "destRelativeToHestia": "web/templates/pages/list_backup_incremental.php",
+      "module": "backup-core-patches",
+      "sha256": "d8676b321f28c365efb339f4113c866bb79d647fe39f4bcf2d2f1a0cace77d2d",
+      "executable": false,
+      "optional": true
+    }
+  ]
+}

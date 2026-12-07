@@ -808,13 +808,13 @@ DEL_PHP_EOF
 
     # Search filtering, cache refresh toggle & back URL in web/list/backup/incremental/index.php
     local inc_ctrl="$HESTIA/web/list/backup/incremental/index.php"
-    if [ -f "$inc_ctrl" ] && ! grep -q 'hestia-restic-inc-ctrl-v3' "$inc_ctrl" 2>/dev/null; then
+    if [ -f "$inc_ctrl" ] && ! grep -q 'hestia-restic-inc-ctrl-v4' "$inc_ctrl" 2>/dev/null; then
         if ! grep -qE 'U_BACKUPS_INCREMENTAL|hestia-restic-inc-ctrl-v' "$inc_ctrl" 2>/dev/null || [ ! -f "${inc_ctrl}.original" ]; then
             cp -f "$inc_ctrl" "${inc_ctrl}.original" 2>/dev/null || true
         fi
         cat > "$inc_ctrl" << 'INC_CTRL_EOF'
 <?php
-// hestia-restic-inc-ctrl-v3
+// hestia-restic-inc-ctrl-v4
 use function Hestiacp\quoteshellarg\quoteshellarg;
 $TAB = "BACKUP";
 
@@ -841,13 +841,9 @@ if (empty($_GET["snapshot"])) {
 	$data = json_decode(implode("", $output), true);
 	if (is_array($data)) {
 		$panel[$user_plain]["U_BACKUPS_INCREMENTAL"] = count($data);
-		if ($_SESSION["userSortOrder"] == "name") {
-			usort($data, function ($a, $b) {
-				return strcmp($a["short_id"] ?? "", $b["short_id"] ?? "");
-			});
-		} else {
-			$data = array_reverse($data);
-		}
+		usort($data, function ($a, $b) {
+			return (strtotime($b["time"] ?? "") ?: 0) <=> (strtotime($a["time"] ?? "") ?: 0);
+		});
 		if (!empty($_GET["q"])) {
 			$q = $_GET["q"];
 			$data = array_values(

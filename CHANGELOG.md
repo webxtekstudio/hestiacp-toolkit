@@ -2,6 +2,17 @@
 
 All notable changes to `hestiacp-toolkit` are documented in this file.
 
+## [1.2.0] - 2026-12-07
+
+### Added
+- `v-github-mirror`, `v-github-mirror-ctl`, and `lib/vault.py`: Hybrid Admin + User GitHub Mirror architecture with AES-256-CBC + HMAC-SHA256 encrypted credential vault (`/etc/hestiacp-github-mirror.d/vault/`), one-click legacy `.token` migration, GitHub API drift & PAT expiration auditing (`--audit`, `NOTIFY_ON_WARNINGS`), per-mirror scheduling (`daily`, `12h`, `6h`, `weekly`, `manual`, and 5-field `cron:<min>_<hour>_<dom>_<mon>_<dow>`), and streaming `.tar.gz` archive export (`export`).
+- Standalone **Backups -> GitHub Mirrors** Web UI (`/list/backup/github/` and `/usr/local/hestia/web/js/custom_scripts/github-mirror-ui.php`, zero core HestiaCP patches) styled natively with HestiaCP `units-table` and themes: live searchable GitHub repo picker, conditional custom cron inputs, encrypted vault modal, bulk sync/delete/audit actions, downloadable scoped logs, and inline `i` info popovers.
+- `toolkit-manifest.json` + `scripts/generate-manifest.sh` (`--check`) + `tests/mcp-integration.test.sh` + CI workflow for automated integrity verification with `hestiacp-mcp`, `v-system-report --no-email`, and `install.sh` lock-contention hardening.
+
+### Changed
+- `backup-core-patches`: defaulted `/list/backup/incremental/` (`hestia-restic-inc-ctrl-v4`) to newest-first `Date` ordering instead of inheriting `$_SESSION["userSortOrder"] === "name"` on hex snapshot hashes, and unified `Per page: 10 / 25 / 50 / 100 / All` pagination (persisted in `localStorage`) across `/list/backup/`, `/list/backup/incremental/`, and `/list/backup/github/` in `backup-instant-search.js`.
+- `install.sh`: updated `github-mirror-sync` cron setup to hourly `--scheduled` so per-mirror schedules evaluate accurately while avoiding unnecessary pulls.
+
 ## [1.1.1] - 2026-12-03
 
 ### Security & Fixes

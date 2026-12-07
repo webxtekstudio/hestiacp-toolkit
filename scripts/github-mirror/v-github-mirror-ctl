@@ -1,0 +1,1702 @@
+#!/usr/bin/env bash
+# HestiaCP GitHub Mirror Control Plane CLI
+# Callable by root or HestiaCP Web UI (via sudo HESTIA_CMD).
+# Never outputs decrypted PATs or SSH keys.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export HESTIA="${HESTIA:-/usr/local/hestia}"
+export GM_CTL_SCRIPT_DIR="$SCRIPT_DIR"
+
+exec python3 - "$@" << 'PYEOF'
+import datetime
+import fcntl
+import hashlib
+import importlib.util
+import ipaddress
+import json
+import math
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HESTIA = os.environ.get("HESTIA", "/usr/local/hestia").rstrip("/")
+CONFIG_FILE = os.environ.get("CONFIG_FILE", "/etc/hestiacp-github-mirror.conf")
+SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "/etc/hestiacp-github-mirror.settings")
+TOKEN_FILE = os.environ.get("TOKEN_FILE", "/etc/hestiacp-github-mirror.token")
+USER_CONF_DIR = os.environ.get("USER_CONF_DIR", "/etc/hestiacp-github-mirror.d/users")
+VAULT_DIR = os.environ.get("VAULT_DIR", "/etc/hestiacp-github-mirror.d/vault")
+VAULT_KEY_FILE = os.environ.get("VAULT_KEY_FILE", "/etc/hestiacp-github-mirror.d/.vault.key")
+STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/hestiacp-github-mirror/state.json")
+CACHE_DIR = os.environ.get("CACHE_DIR", "/var/lib/hestiacp-github-mirror/cache")
+LOG_FILE = os.environ.get("LOG_FILE", "/var/log/hestia/github-mirror.log")
+MIRROR_BIN = os.environ.get("MIRROR_BIN", f"{HESTIA}/bin/v-github-mirror")
+HOME_ROOT = os.environ.get("HOME_ROOT", "/home").rstrip("/")
+GITHUB_API_BASE = os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/")
+TEST_MODE = os.environ.get("HESTIA_MIRROR_CTL_TEST_MODE", "") == "1"
+
+VALID_SCHEDULES = ("inherit", "daily", "12h", "6h", "weekly", "manual")
+PRESET_SCHEDULES = ("daily", "12h", "6h", "weekly", "manual")
+CRON_FIELD_RE = re.compile(r"^[0-9*,/-]{1,20}$")
+VALID_RETENTIONS = ("overwrite", "versioned", "backup")
+USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+
+
+def fail(msg: str, code: int = 1) -> None:
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(code)
+
+
+def load_vault_module():
+    candidates = [
+        os.environ.get("VAULT_LIB", ""),
+        f"{HESTIA}/bin/v-github-mirror.d/vault.py",
+        os.path.join(os.environ.get("GM_CTL_SCRIPT_DIR", ""), "lib", "vault.py"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location("gm_vault", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    fail("Vault library (vault.py) not found")
+
+
+vault = load_vault_module()
+
+
+def require_root_or_test() -> None:
+    if not TEST_MODE and os.geteuid() != 0:
+        fail("v-github-mirror-ctl must be run as root.", 1)
+
+
+def read_user_conf(username: str) -> dict[str, str] | None:
+    if not USER_RE.match(username) or ".." in username:
+        return None
+    uconf = os.path.join(HESTIA, "data", "users", username, "user.conf")
+    if not os.path.isfile(uconf) or os.path.islink(uconf):
+        return None
+    data: dict[str, str] = {}
+    with open(uconf, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and ((v[0] == "'" and v[-1] == "'") or (v[0] == '"' and v[-1] == '"')):
+                v = v[1:-1]
+            data[k] = v
+    return data
+
+
+def resolve_actor(actor_arg: str | None) -> tuple[str, bool]:
+    if not actor_arg:
+        if os.geteuid() == 0 or TEST_MODE:
+            return "admin", True
+        fail("--actor is required")
+    uinfo = read_user_conf(actor_arg)
+    if uinfo is None:
+        fail(f"Actor user '{actor_arg}' does not exist", 1)
+    if uinfo.get("SUSPENDED", "no") == "yes":
+        fail(f"Actor user '{actor_arg}' is suspended", 1)
+    is_admin = uinfo.get("ROLE", "") == "admin"
+    return actor_arg, is_admin
+
+
+def user_exists(username: str) -> bool:
+    if not USER_RE.match(username) or ".." in username:
+        return False
+    if read_user_conf(username) is not None:
+        return True
+    return os.path.isdir(os.path.join(HOME_ROOT, username))
+
+
+def get_user_domains(username: str) -> set[str]:
+    domains: set[str] = set()
+    wconf = os.path.join(HESTIA, "data", "users", username, "web.conf")
+    if os.path.isfile(wconf) and not os.path.islink(wconf):
+        with open(wconf, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                m = re.search(r"DOMAIN=['\"]?([^'\"\s]+)['\"]?", raw)
+                if m:
+                    domains.add(m.group(1).lower())
+    web_dir = os.path.join(HOME_ROOT, username, "web")
+    if os.path.isdir(web_dir) and not os.path.islink(web_dir):
+        try:
+            for entry in os.scandir(web_dir):
+                if entry.is_dir(follow_symlinks=False) and DOMAIN_RE.match(entry.name):
+                    domains.add(entry.name.lower())
+        except OSError:
+            pass
+    return domains
+
+
+def load_settings() -> dict:
+    cfg = {
+        "notify_on_success": False,
+        "notify_on_warnings": True,
+        "github_api_audit": True,
+        "audit_unmirrored_org_repos": True,
+        "audit_ignore_repos": "",
+        "token_expiry_warn_days": 14,
+        "default_schedule": "daily",
+        "allow_user_mirrors": True,
+        "max_user_mirrors": 10,
+        "user_allowed_schedules": ["daily", "weekly", "manual"],
+    }
+    if not os.path.isfile(SETTINGS_FILE) or os.path.islink(SETTINGS_FILE):
+        return cfg
+
+    raw_map: dict[str, str] = {}
+    with open(SETTINGS_FILE, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            raw_map[k] = v
+
+    def as_bool(val: str | None, default: bool) -> bool:
+        if val is None:
+            return default
+        return val.strip().lower() == "true"
+
+    def as_int(val: str | None, default: int, minimum: int = 0) -> int:
+        try:
+            n = int((val or "").strip())
+            return n if n >= minimum else default
+        except ValueError:
+            return default
+
+    cfg["notify_on_success"] = as_bool(raw_map.get("NOTIFY_ON_SUCCESS"), False)
+    cfg["notify_on_warnings"] = as_bool(raw_map.get("NOTIFY_ON_WARNINGS"), True)
+    cfg["github_api_audit"] = as_bool(raw_map.get("GITHUB_API_AUDIT"), True)
+    cfg["audit_unmirrored_org_repos"] = as_bool(raw_map.get("AUDIT_UNMIRRORED_ORG_REPOS"), True)
+    cfg["audit_ignore_repos"] = raw_map.get("AUDIT_IGNORE_REPOS", "").strip()
+    cfg["token_expiry_warn_days"] = as_int(raw_map.get("TOKEN_EXPIRY_WARN_DAYS"), 14, 0)
+    ds = raw_map.get("DEFAULT_SCHEDULE", "daily").strip().lower()
+    cfg["default_schedule"] = ds if is_valid_schedule(ds, allow_inherit=False) else "daily"
+    cfg["allow_user_mirrors"] = as_bool(raw_map.get("ALLOW_USER_MIRRORS"), True)
+    cfg["max_user_mirrors"] = as_int(raw_map.get("MAX_USER_MIRRORS"), 10, 1)
+    scheds = [
+        s.strip().lower()
+        for s in raw_map.get("USER_ALLOWED_SCHEDULES", "daily,weekly,manual").split(",")
+        if s.strip().lower() in ("daily", "12h", "6h", "weekly", "manual")
+    ]
+    cfg["user_allowed_schedules"] = scheds or ["daily", "weekly", "manual"]
+    return cfg
+
+
+def save_settings(cfg: dict) -> None:
+    lines = [
+        "# Global Settings for v-github-mirror",
+        "# Managed by v-github-mirror-ctl",
+        "",
+        f'NOTIFY_ON_SUCCESS="{"true" if cfg["notify_on_success"] else "false"}"',
+        f'NOTIFY_ON_WARNINGS="{"true" if cfg["notify_on_warnings"] else "false"}"',
+        f'GITHUB_API_AUDIT="{"true" if cfg["github_api_audit"] else "false"}"',
+        f'AUDIT_UNMIRRORED_ORG_REPOS="{"true" if cfg["audit_unmirrored_org_repos"] else "false"}"',
+        f'AUDIT_IGNORE_REPOS="{cfg["audit_ignore_repos"].replace(chr(34), "")}"',
+        f'TOKEN_EXPIRY_WARN_DAYS={int(cfg["token_expiry_warn_days"])}',
+        f'DEFAULT_SCHEDULE="{cfg["default_schedule"]}"',
+        f'ALLOW_USER_MIRRORS="{"true" if cfg["allow_user_mirrors"] else "false"}"',
+        f'MAX_USER_MIRRORS={int(cfg["max_user_mirrors"])}',
+        f'USER_ALLOWED_SCHEDULES="{",".join(cfg["user_allowed_schedules"])}"',
+        "",
+    ]
+    parent = os.path.dirname(SETTINGS_FILE) or "/etc"
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(parent, f".settings.tmp.{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        os.write(fd, ("\n".join(lines)).encode("utf-8"))
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, SETTINGS_FILE)
+
+
+def mirror_id(scope: str, user: str, dest_path: str) -> str:
+    payload = f"{scope}|{user}|{dest_path}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:12]
+
+
+def sanitize_repo_url(url: str) -> str:
+    return re.sub(r"(https?://)[^/@]+@", r"\1***@", url)
+
+
+def validate_branch(branch: str) -> str:
+    b = branch.strip()
+    if not BRANCH_RE.match(b) or b.startswith("-") or ".." in b or b.endswith("/") or b.startswith("/"):
+        fail(f"Invalid branch or tag name: '{branch}'")
+    return b
+
+
+def validate_repo_url(url: str, is_admin_scope: bool) -> str:
+    u = url.strip()
+    if not u or len(u) > 512 or any(c in u for c in ("|", "\n", "\r", "\t", " ")):
+        fail("Repository URL contains invalid whitespace or separator characters")
+    if re.match(r"^https?://[^/@]+@", u, re.IGNORECASE):
+        fail("Embedded credentials in repository URL are disallowed; store tokens in the encrypted vault instead")
+
+    if not is_admin_scope:
+        if not u.lower().startswith("https://"):
+            fail("User-managed mirrors require an https:// repository URL")
+        parsed = urllib.parse.urlparse(u)
+        host = (parsed.hostname or "").lower()
+        if not host or host in ("localhost", "localhost.localdomain"):
+            fail("Private or loopback repository hosts are disallowed")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                fail("Private or loopback IP repository hosts are disallowed")
+        except ValueError:
+            pass
+        if not parsed.path or parsed.path == "/":
+            fail("Repository URL must include an owner and repository path")
+        return u
+
+    if u.lower().startswith("https://"):
+        parsed = urllib.parse.urlparse(u)
+        if not parsed.hostname or not parsed.path or parsed.path == "/":
+            fail("Invalid HTTPS repository URL")
+        return u
+    if re.match(r"^git@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+$", u):
+        return u
+    if re.match(r"^ssh://(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+(?::[0-9]+)?/[A-Za-z0-9._/-]+$", u):
+        return u
+    fail("Invalid repository URL (expected https://..., git@host:org/repo.git, or ssh://...)")
+    return u
+
+
+def validate_dest_path(target_user: str, dest_path: str) -> str:
+    d = dest_path.strip().strip("/")
+    if not d or ".." in d or d.startswith("/") or "\\" in d or "|" in d:
+        fail(f"Invalid destination path '{dest_path}'")
+    parts = d.split("/")
+    if any(not p or p in (".", "..") for p in parts):
+        fail(f"Invalid destination path '{dest_path}'")
+    if parts[0] in ("conf", ".ssh", "backup", "tmp", "public_html"):
+        fail(f"Protected directory disallowed in destination path '{dest_path}'")
+
+    if len(parts) == 2 and parts[0] == "git":
+        if not SLUG_RE.match(parts[1]):
+            fail(f"Invalid repository folder name '{parts[1]}'")
+        return d
+
+    if len(parts) == 4 and parts[0] == "web" and parts[2] == "private":
+        domain = parts[1].lower()
+        slug = parts[3]
+        if not DOMAIN_RE.match(domain) or not SLUG_RE.match(slug):
+            fail(f"Invalid web private destination '{dest_path}'")
+        owned = get_user_domains(target_user)
+        if domain not in owned:
+            fail(f"Domain '{domain}' is not owned by user '{target_user}'")
+        return f"web/{parts[1]}/private/{slug}"
+
+    fail("Destination path must be 'git/<repo-name>' or 'web/<owned-domain>/private/<repo-name>'")
+    return d
+
+
+def paths_overlap(a: str, b: str) -> bool:
+    na = a.strip("/")
+    nb = b.strip("/")
+    return na == nb or na.startswith(nb + "/") or nb.startswith(na + "/")
+
+
+def _valid_cron_field(expr: str, lo: int, hi: int) -> bool:
+    if not CRON_FIELD_RE.match(expr):
+        return False
+    for tok in expr.split(","):
+        if not tok:
+            return False
+        base = tok
+        if "/" in tok:
+            parts = tok.split("/", 1)
+            base, step = parts[0], parts[1]
+            if not step.isdigit() or int(step) < 1:
+                return False
+        if base == "*":
+            continue
+        if "-" in base:
+            rng = base.split("-", 1)
+            if not rng[0].isdigit() or not rng[1].isdigit():
+                return False
+            a, b = int(rng[0]), int(rng[1])
+            if a > b or a < lo or b > hi:
+                return False
+        elif base.isdigit():
+            v = int(base)
+            if v < lo or v > hi:
+                return False
+        else:
+            return False
+    return True
+
+
+def is_valid_schedule(s: str, allow_inherit: bool = True) -> bool:
+    v = (s or "").strip().lower()
+    if allow_inherit and v == "inherit":
+        return True
+    if v in PRESET_SCHEDULES:
+        return True
+    if v.startswith("cron:"):
+        parts = v[5:].split("_")
+        if len(parts) != 5:
+            return False
+        bounds = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+        return all(_valid_cron_field(p, lo, hi) for p, (lo, hi) in zip(parts, bounds))
+    return False
+
+
+def resolve_effective_schedule(raw_sched: str, settings: dict) -> str:
+    s = (raw_sched or "inherit").strip().lower()
+    if s == "inherit" or not s:
+        return settings["default_schedule"]
+    return s if is_valid_schedule(s, allow_inherit=False) else settings["default_schedule"]
+
+
+def parse_conf_file(path: str, scope: str, forced_user: str | None = None) -> list[dict]:
+    items: list[dict] = []
+    if not os.path.isfile(path) or os.path.islink(path):
+        return items
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [re.sub(r"\s+", "", p) for p in line.split("|")]
+            if len(parts) < 4:
+                continue
+            user = forced_user if forced_user else parts[0]
+            repo = parts[1]
+            branch = parts[2]
+            dest = parts[3].strip("/")
+            ret_mode = parts[4] if len(parts) >= 5 and parts[4] else "overwrite"
+            ret_count_raw = parts[5] if len(parts) >= 6 and parts[5] else "1"
+            try:
+                ret_count = max(1, int(ret_count_raw))
+            except ValueError:
+                ret_count = 1
+            sched = parts[6].lower() if len(parts) >= 7 and parts[6] else "inherit"
+            if not is_valid_schedule(sched, allow_inherit=True):
+                sched = "inherit"
+            items.append({
+                "id": mirror_id(scope, user, dest),
+                "managed_by": scope,
+                "user": user,
+                "repo_url": repo,
+                "branch": branch,
+                "dest_path": dest,
+                "retention_mode": ret_mode,
+                "retention_count": ret_count,
+                "schedule": sched,
+            })
+    return items
+
+
+def format_conf_line(item: dict) -> str:
+    return "|".join([
+        item["user"],
+        item["repo_url"],
+        item["branch"],
+        item["dest_path"],
+        item.get("retention_mode", "overwrite"),
+        str(item.get("retention_count", 1)),
+        item.get("schedule", "inherit"),
+    ])
+
+
+def write_conf_file(path: str, items: list[dict], header: str) -> None:
+    parent = os.path.dirname(path) or "/etc"
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    lines = [header.rstrip(), ""] + [format_conf_line(i) for i in items]
+    content = ("\n".join(lines).rstrip() + "\n").encode("utf-8")
+    tmp_path = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        os.write(fd, content)
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, path)
+
+
+def load_all_mirrors(settings: dict) -> list[dict]:
+    all_items = parse_conf_file(CONFIG_FILE, "admin")
+    if settings["allow_user_mirrors"] and os.path.isdir(USER_CONF_DIR):
+        for fname in sorted(os.listdir(USER_CONF_DIR)):
+            if not fname.endswith(".conf"):
+                continue
+            uname = fname[:-5]
+            if not USER_RE.match(uname) or ".." in uname:
+                continue
+            fpath = os.path.join(USER_CONF_DIR, fname)
+            all_items.extend(parse_conf_file(fpath, "user", forced_user=uname))
+    return all_items
+
+
+def load_state() -> dict:
+    if not os.path.isfile(STATE_FILE) or os.path.islink(STATE_FILE):
+        return {"version": 1, "mirrors": {}}
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("mirrors"), dict):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "mirrors": {}}
+
+
+def mutate_state(fn) -> None:
+    state_dir = os.path.dirname(STATE_FILE) or "/var/lib/hestiacp-github-mirror"
+    os.makedirs(state_dir, mode=0o711, exist_ok=True)
+    lock_path = os.path.join(state_dir, ".state.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        data = load_state()
+        fn(data)
+        data["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tmp_path = os.path.join(state_dir, f".state.tmp.{os.getpid()}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_path, flags, 0o640)
+        try:
+            os.write(fd, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o640)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, STATE_FILE)
+
+
+def probe_disk_fallback(user: str, dest_path: str) -> dict:
+    target = os.path.join(HOME_ROOT, user, dest_path)
+    if not os.path.isdir(target) or os.path.islink(target):
+        return {}
+    info: dict = {}
+    try:
+        du = subprocess.run(["du", "-sb", target], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
+        if du.returncode == 0 and du.stdout.strip():
+            info["disk_bytes"] = int(du.stdout.strip().split()[0])
+    except Exception:
+        pass
+    if os.path.isdir(os.path.join(target, ".git")):
+        try:
+            g = subprocess.run(
+                ["git", "-c", f"safe.directory={target}", "-C", target, "log", "-1", "--no-show-signature", "--date=format:%Y-%m-%d %H:%M", "--format=%h|%cd|%s"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+            )
+            if g.returncode == 0 and "|" in g.stdout:
+                parts = g.stdout.strip().split("|", 2)
+                info["last_commit_sha"] = parts[0]
+                info["last_commit_date"] = parts[1]
+                info["last_commit_msg"] = parts[2][:140]
+                info["status"] = "OK"
+        except Exception:
+            pass
+    return info
+
+
+def extract_github_slug(url: str) -> str:
+    m = (
+        re.match(r"^https?://(?:[^/@]+@)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", url, re.IGNORECASE)
+        or re.match(r"^git@github\.com:([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?$", url, re.IGNORECASE)
+        or re.match(r"^ssh://(?:[^/@]+@)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", url, re.IGNORECASE)
+    )
+    if not m:
+        return ""
+    return f"{m.group(1)}/{m.group(2)}".lower()
+
+
+def cmd_list(args: list[str]) -> None:
+    actor_arg = None
+    view_user = "all"
+    i = 0
+    while i < len(args):
+        if args[i] == "--json":
+            i += 1
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        elif args[i] == "--view-user" and i + 1 < len(args):
+            view_user = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for list: {args[i]}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    settings = load_settings()
+    state = load_state().get("mirrors", {})
+    raw_mirrors = load_all_mirrors(settings)
+
+    if not is_admin:
+        view_user = actor
+        filtered = [m for m in raw_mirrors if m["user"] == actor]
+    elif view_user and view_user != "all":
+        filtered = [m for m in raw_mirrors if m["user"] == view_user]
+    else:
+        filtered = raw_mirrors
+
+    user_own_count = sum(1 for m in raw_mirrors if m["managed_by"] == "user" and m["user"] == actor)
+
+    mirrors_out = []
+    summary = {"total": 0, "ok": 0, "warning": 0, "error": 0, "syncing": 0, "pending": 0, "disk_bytes": 0, "user_own_count": user_own_count}
+
+    for m in filtered:
+        st = state.get(m["id"], {})
+        fallback = {} if st else probe_disk_fallback(m["user"], m["dest_path"])
+        status = st.get("status") or fallback.get("status") or "PENDING"
+        disk_bytes = int(st.get("disk_bytes") or fallback.get("disk_bytes") or 0)
+        eff_sched = resolve_effective_schedule(m["schedule"], settings)
+        can_manage = is_admin or (m["managed_by"] == "user" and m["user"] == actor and settings["allow_user_mirrors"])
+        can_sync = is_admin or can_manage
+
+        entry = {
+            "id": m["id"],
+            "managed_by": m["managed_by"],
+            "user": m["user"],
+            "repo_url": sanitize_repo_url(m["repo_url"]),
+            "slug": extract_github_slug(m["repo_url"]),
+            "branch": m["branch"],
+            "dest_path": m["dest_path"],
+            "retention_mode": m["retention_mode"],
+            "retention_count": m["retention_count"],
+            "schedule": m["schedule"],
+            "effective_schedule": eff_sched,
+            "status": status,
+            "last_run_at": st.get("last_run_at", ""),
+            "last_run_epoch": int(st.get("last_run_epoch") or 0),
+            "last_success_at": st.get("last_success_at", ""),
+            "last_commit_sha": st.get("last_commit_sha") or fallback.get("last_commit_sha", ""),
+            "last_commit_date": st.get("last_commit_date") or fallback.get("last_commit_date", ""),
+            "last_commit_msg": st.get("last_commit_msg") or fallback.get("last_commit_msg", ""),
+            "disk_bytes": disk_bytes,
+            "duration_sec": int(st.get("duration_sec") or 0),
+            "last_error": st.get("last_error", ""),
+            "warnings": st.get("warnings") if isinstance(st.get("warnings"), list) else [],
+            "can_edit": can_manage,
+            "can_delete": can_manage,
+            "can_sync": can_sync,
+        }
+        mirrors_out.append(entry)
+        summary["total"] += 1
+        summary["disk_bytes"] += disk_bytes
+        if status == "OK":
+            summary["ok"] += 1
+        elif status == "WARNING":
+            summary["warning"] += 1
+        elif status == "ERROR":
+            summary["error"] += 1
+        elif status == "SYNCING":
+            summary["syncing"] += 1
+        else:
+            summary["pending"] += 1
+
+    mirrors_out.sort(key=lambda x: (x["user"].lower(), 0 if x["managed_by"] == "admin" else 1, x["repo_url"].lower()))
+
+    vault_info: dict = {}
+    if is_admin:
+        admin_status = vault.slot_status("admin", vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE)
+        vault_info["admin"] = admin_status
+        vault_info["active"] = admin_status
+        if view_user and view_user != "all" and USER_RE.match(view_user):
+            vault_info["user"] = vault.slot_status("user", view_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file="")
+    else:
+        user_status = vault.slot_status("user", actor, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file="")
+        vault_info["user"] = user_status
+        vault_info["active"] = user_status
+
+    print(json.dumps({
+        "actor": actor,
+        "is_admin": is_admin,
+        "view_user": view_user,
+        "settings": settings,
+        "vault": vault_info,
+        "mirrors": mirrors_out,
+        "summary": summary,
+    }, indent=2))
+
+
+def validate_api_base() -> str:
+    parsed = urllib.parse.urlparse(GITHUB_API_BASE)
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")):
+        fail("Unsupported GITHUB_API_BASE scheme")
+    return GITHUB_API_BASE
+
+
+def github_api_get(path: str, token: str) -> tuple[int, object, dict]:
+    base = validate_api_base()
+    url = f"{base}{path}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "hestiacp-toolkit-github-mirror-ctl",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, json.loads(resp.read().decode("utf-8", errors="replace")), hdrs
+    except urllib.error.HTTPError as err:
+        hdrs = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+        return err.code, None, hdrs
+
+
+def calc_days_left(exp_raw: str) -> int | None:
+    if not exp_raw:
+        return None
+    exp_dt = None
+    for fmt in ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M:%S %z", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            dt = datetime.datetime.strptime(exp_raw, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            exp_dt = dt.astimezone(datetime.timezone.utc)
+            break
+        except ValueError:
+            continue
+    if exp_dt is None:
+        try:
+            iso_val = exp_raw[:-1] + "+00:00" if exp_raw.endswith("Z") else exp_raw
+            dt = datetime.datetime.fromisoformat(iso_val)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            exp_dt = dt.astimezone(datetime.timezone.utc)
+        except ValueError:
+            return None
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    return math.floor((exp_dt - now_utc).total_seconds() / 86400)
+
+
+def cmd_repos(args: list[str]) -> None:
+    actor_arg = None
+    refresh = False
+    i = 0
+    while i < len(args):
+        if args[i] == "--json":
+            i += 1
+        elif args[i] == "--refresh":
+            refresh = True
+            i += 1
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for repos: {args[i]}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    settings = load_settings()
+    if not is_admin and not settings["allow_user_mirrors"]:
+        fail("User self-service mirrors are disabled by administrator")
+
+    scope = "admin" if is_admin else "user"
+    slot_user = None if is_admin else actor
+    slot_name = "admin" if is_admin else f"user-{actor}"
+
+    try:
+        slot = vault.read_slot(scope, slot_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if is_admin else "")
+    except Exception as exc:
+        print(json.dumps({"configured": False, "repos": [], "error": str(exc)}))
+        return
+
+    pat = slot.get("pat") or ""
+    if not pat:
+        print(json.dumps({"configured": False, "repos": [], "error": "No GitHub PAT configured in vault"}))
+        return
+
+    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+    cache_path = os.path.join(CACHE_DIR, f"repos-{slot_name}.json")
+    repos_list = None
+    cached_at = ""
+
+    if not refresh and os.path.isfile(cache_path) and not os.path.islink(cache_path):
+        try:
+            age = time.time() - os.path.getmtime(cache_path)
+            if age <= 60:
+                with open(cache_path, "r", encoding="utf-8") as fh:
+                    c_data = json.load(fh)
+                if isinstance(c_data, dict) and isinstance(c_data.get("repos"), list):
+                    repos_list = c_data["repos"]
+                    cached_at = c_data.get("fetched_at", "")
+        except Exception:
+            repos_list = None
+
+    if repos_list is None:
+        seen: dict[str, dict] = {}
+        orgs_seen: set[str] = set()
+        exp_header = ""
+
+        for page in range(1, 6):
+            status, data, hdrs = github_api_get(f"/user/repos?per_page=100&affiliation=owner,collaborator,organization_member&sort=updated&page={page}", pat)
+            if hdrs.get("github-authentication-token-expiration") and not exp_header:
+                exp_header = hdrs["github-authentication-token-expiration"]
+            if status == 401:
+                print(json.dumps({"configured": True, "repos": [], "error": "GitHub authentication failed (HTTP 401): check or renew your PAT"}))
+                return
+            if status != 200 or not isinstance(data, list):
+                break
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("full_name") or ""
+                if not fn:
+                    continue
+                owner_obj = item.get("owner") or {}
+                if owner_obj.get("type") == "Organization" and owner_obj.get("login"):
+                    orgs_seen.add(owner_obj["login"])
+                seen[fn.lower()] = {
+                    "full_name": fn,
+                    "name": item.get("name") or fn.split("/")[-1],
+                    "owner": owner_obj.get("login") or fn.split("/")[0],
+                    "clone_url": item.get("clone_url") or f"https://github.com/{fn}.git",
+                    "default_branch": item.get("default_branch") or "main",
+                    "private": bool(item.get("private")),
+                    "archived": bool(item.get("archived")),
+                    "fork": bool(item.get("fork")),
+                    "disabled": bool(item.get("disabled")),
+                    "pushed_at": item.get("pushed_at") or "",
+                    "description": (item.get("description") or "")[:160],
+                }
+            if len(data) < 100:
+                break
+
+        for org in sorted(orgs_seen):
+            for page in range(1, 4):
+                status, data, hdrs = github_api_get(f"/orgs/{urllib.parse.quote(org, safe='')}/repos?per_page=100&type=all&page={page}", pat)
+                if hdrs.get("github-authentication-token-expiration") and not exp_header:
+                    exp_header = hdrs["github-authentication-token-expiration"]
+                if status != 200 or not isinstance(data, list):
+                    break
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    fn = item.get("full_name") or ""
+                    if not fn or fn.lower() in seen:
+                        continue
+                    owner_obj = item.get("owner") or {}
+                    seen[fn.lower()] = {
+                        "full_name": fn,
+                        "name": item.get("name") or fn.split("/")[-1],
+                        "owner": owner_obj.get("login") or org,
+                        "clone_url": item.get("clone_url") or f"https://github.com/{fn}.git",
+                        "default_branch": item.get("default_branch") or "main",
+                        "private": bool(item.get("private")),
+                        "archived": bool(item.get("archived")),
+                        "fork": bool(item.get("fork")),
+                        "disabled": bool(item.get("disabled")),
+                        "pushed_at": item.get("pushed_at") or "",
+                        "description": (item.get("description") or "")[:160],
+                    }
+                if len(data) < 100:
+                    break
+
+        if not seen and not orgs_seen:
+            # Fine-grained PATs scoped only to org repos may return 200 [] on /user/repos unless orgs are known from conf
+            conf_items = parse_conf_file(CONFIG_FILE, "admin") if is_admin else parse_conf_file(os.path.join(USER_CONF_DIR, f"{actor}.conf"), "user", actor)
+            for ci in conf_items:
+                slug = extract_github_slug(ci["repo_url"])
+                if "/" in slug:
+                    orgs_seen.add(slug.split("/")[0])
+            for org in sorted(orgs_seen):
+                status, data, hdrs = github_api_get(f"/orgs/{urllib.parse.quote(org, safe='')}/repos?per_page=100&type=all", pat)
+                if status == 200 and isinstance(data, list):
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        fn = item.get("full_name") or ""
+                        if not fn:
+                            continue
+                        owner_obj = item.get("owner") or {}
+                        seen[fn.lower()] = {
+                            "full_name": fn,
+                            "name": item.get("name") or fn.split("/")[-1],
+                            "owner": owner_obj.get("login") or org,
+                            "clone_url": item.get("clone_url") or f"https://github.com/{fn}.git",
+                            "default_branch": item.get("default_branch") or "main",
+                            "private": bool(item.get("private")),
+                            "archived": bool(item.get("archived")),
+                            "fork": bool(item.get("fork")),
+                            "disabled": bool(item.get("disabled")),
+                            "pushed_at": item.get("pushed_at") or "",
+                            "description": (item.get("description") or "")[:160],
+                        }
+
+        repos_list = sorted(seen.values(), key=lambda r: r["full_name"].lower())
+        cached_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tmp_c = os.path.join(CACHE_DIR, f".cache.tmp.{os.getpid()}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_c, flags, 0o600)
+        try:
+            os.write(fd, json.dumps({"fetched_at": cached_at, "repos": repos_list}).encode("utf-8"))
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        os.replace(tmp_c, cache_path)
+
+    all_mirrors = load_all_mirrors(settings)
+    visible_mirrors = all_mirrors if is_admin else [m for m in all_mirrors if m["user"] == actor]
+    mirrored_map: dict[str, list[str]] = {}
+    for m in visible_mirrors:
+        s = extract_github_slug(m["repo_url"])
+        if s:
+            mirrored_map.setdefault(s, [])
+            if m["user"] not in mirrored_map[s]:
+                mirrored_map[s].append(m["user"])
+
+    annotated = []
+    for r in repos_list:
+        rc = dict(r)
+        users_m = mirrored_map.get(rc["full_name"].lower(), [])
+        rc["already_mirrored"] = len(users_m) > 0
+        rc["mirrored_users"] = users_m
+        annotated.append(rc)
+
+    print(json.dumps({"configured": True, "fetched_at": cached_at, "repos": annotated, "error": ""}))
+
+
+def with_conf_lock(fn):
+    os.makedirs(USER_CONF_DIR, mode=0o700, exist_ok=True)
+    lock_dir = os.path.dirname(USER_CONF_DIR) or "/etc"
+    lock_path = os.path.join(lock_dir, ".conf.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        return fn()
+
+
+def cmd_add(args: list[str]) -> None:
+    opts = {"retention": "overwrite", "retention-count": "1", "schedule": "inherit"}
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--user", "--repo", "--branch", "--dest", "--retention", "--retention-count", "--schedule") and i + 1 < len(args):
+            opts[k[2:]] = args[i + 1]
+            i += 2
+        elif k == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown or incomplete option for add: {k}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    settings = load_settings()
+
+    target_user = opts.get("user", "").strip()
+    if not is_admin:
+        if not settings["allow_user_mirrors"]:
+            fail("User self-service mirrors are disabled by administrator")
+        if target_user and target_user != actor:
+            fail("Permission denied: non-admin users can only add mirrors to their own account")
+        target_user = actor
+
+    if not target_user or not user_exists(target_user):
+        fail(f"Target HestiaCP user '{target_user}' does not exist")
+
+    repo_url = validate_repo_url(opts.get("repo", ""), is_admin_scope=is_admin)
+    branch = validate_branch(opts.get("branch", "main"))
+    dest_path = validate_dest_path(target_user, opts.get("dest", ""))
+    retention_mode = opts.get("retention", "overwrite").strip().lower()
+    if retention_mode not in VALID_RETENTIONS:
+        fail(f"Invalid retention mode '{retention_mode}'")
+    try:
+        ret_count = int(opts.get("retention-count", "1"))
+        if ret_count < 1 or ret_count > 365:
+            raise ValueError()
+    except ValueError:
+        fail("Retention count must be an integer between 1 and 365")
+
+    schedule = opts.get("schedule", "inherit").strip().lower()
+    if not is_valid_schedule(schedule, allow_inherit=True):
+        fail(f"Invalid schedule '{schedule}'")
+    if not is_admin and schedule != "inherit" and schedule not in settings["user_allowed_schedules"]:
+        fail(f"Schedule '{schedule}' is not allowed for user mirrors (allowed: {', '.join(settings['user_allowed_schedules'])})")
+
+    scope = "admin" if is_admin else "user"
+
+    def _do():
+        admin_items = parse_conf_file(CONFIG_FILE, "admin")
+        user_conf_path = os.path.join(USER_CONF_DIR, f"{target_user}.conf")
+        user_items = parse_conf_file(user_conf_path, "user", forced_user=target_user)
+
+        for existing in admin_items + user_items:
+            if existing["user"] == target_user and paths_overlap(existing["dest_path"], dest_path):
+                fail(f"Destination '{dest_path}' collides with existing {existing['managed_by']}-managed mirror '{existing['dest_path']}'")
+
+        if not is_admin and len(user_items) >= settings["max_user_mirrors"]:
+            fail(f"User mirror limit reached ({settings['max_user_mirrors']})")
+
+        new_item = {
+            "id": mirror_id(scope, target_user, dest_path),
+            "managed_by": scope,
+            "user": target_user,
+            "repo_url": repo_url,
+            "branch": branch,
+            "dest_path": dest_path,
+            "retention_mode": retention_mode,
+            "retention_count": ret_count,
+            "schedule": schedule,
+        }
+
+        if is_admin:
+            admin_items.append(new_item)
+            write_conf_file(CONFIG_FILE, admin_items, "# HestiaCP GitHub Mirror Configuration (Admin Managed)")
+        else:
+            user_items.append(new_item)
+            write_conf_file(user_conf_path, user_items, f"# HestiaCP GitHub Mirror User Configuration ({target_user})")
+
+        def _upd(st):
+            st["mirrors"][new_item["id"]] = {
+                "id": new_item["id"],
+                "managed_by": scope,
+                "user": target_user,
+                "repo_url": sanitize_repo_url(repo_url),
+                "branch": branch,
+                "dest_path": dest_path,
+                "retention_mode": retention_mode,
+                "retention_count": ret_count,
+                "schedule": schedule,
+                "effective_schedule": resolve_effective_schedule(schedule, settings),
+                "status": "PENDING",
+                "last_run_at": "",
+                "last_run_epoch": 0,
+                "last_success_at": "",
+                "last_commit_sha": "",
+                "last_commit_date": "",
+                "last_commit_msg": "",
+                "disk_bytes": 0,
+                "duration_sec": 0,
+                "last_error": "",
+                "warnings": [],
+            }
+        mutate_state(_upd)
+        return new_item
+
+    created = with_conf_lock(_do)
+    print(json.dumps({"status": "ok", "mirror": created}))
+
+
+def cmd_edit(args: list[str]) -> None:
+    opts = {}
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--id", "--repo", "--branch", "--dest", "--retention", "--retention-count", "--schedule") and i + 1 < len(args):
+            opts[k[2:]] = args[i + 1]
+            i += 2
+        elif k == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown or incomplete option for edit: {k}", 2)
+
+    mid = opts.get("id", "").strip()
+    if not mid:
+        fail("--id is required")
+    actor, is_admin = resolve_actor(actor_arg)
+    settings = load_settings()
+
+    def _do():
+        admin_items = parse_conf_file(CONFIG_FILE, "admin")
+        target = None
+        target_idx = -1
+        target_scope = ""
+        target_user_items = []
+        user_conf_path = ""
+
+        for idx, item in enumerate(admin_items):
+            if item["id"] == mid:
+                target = item
+                target_idx = idx
+                target_scope = "admin"
+                break
+
+        if target is None and os.path.isdir(USER_CONF_DIR):
+            for fname in sorted(os.listdir(USER_CONF_DIR)):
+                if not fname.endswith(".conf"):
+                    continue
+                uname = fname[:-5]
+                fpath = os.path.join(USER_CONF_DIR, fname)
+                uitems = parse_conf_file(fpath, "user", forced_user=uname)
+                for idx, item in enumerate(uitems):
+                    if item["id"] == mid:
+                        target = item
+                        target_idx = idx
+                        target_scope = "user"
+                        target_user_items = uitems
+                        user_conf_path = fpath
+                        break
+                if target is not None:
+                    break
+
+        if target is None:
+            fail(f"Mirror '{mid}' not found")
+
+        if not is_admin:
+            if target_scope != "user" or target["user"] != actor:
+                fail("Permission denied: admin-managed mirrors cannot be modified by users")
+            if not settings["allow_user_mirrors"]:
+                fail("User self-service mirrors are disabled by administrator")
+
+        new_repo = validate_repo_url(opts["repo"], is_admin_scope=(target_scope == "admin")) if "repo" in opts else target["repo_url"]
+        new_branch = validate_branch(opts["branch"]) if "branch" in opts else target["branch"]
+        new_dest = validate_dest_path(target["user"], opts["dest"]) if "dest" in opts else target["dest_path"]
+        new_ret = opts.get("retention", target["retention_mode"]).strip().lower()
+        if new_ret not in VALID_RETENTIONS:
+            fail(f"Invalid retention mode '{new_ret}'")
+        try:
+            new_cnt = int(opts.get("retention-count", target["retention_count"]))
+            if new_cnt < 1 or new_cnt > 365:
+                raise ValueError()
+        except ValueError:
+            fail("Retention count must be an integer between 1 and 365")
+
+        new_sched = opts.get("schedule", target["schedule"]).strip().lower()
+        if not is_valid_schedule(new_sched, allow_inherit=True):
+            fail(f"Invalid schedule '{new_sched}'")
+        if not is_admin and new_sched != "inherit" and new_sched not in settings["user_allowed_schedules"]:
+            fail(f"Schedule '{new_sched}' is not allowed for user mirrors")
+
+        other_user_items = parse_conf_file(os.path.join(USER_CONF_DIR, f"{target['user']}.conf"), "user", forced_user=target["user"])
+        for other in admin_items + other_user_items:
+            if other["id"] == mid:
+                continue
+            if other["user"] == target["user"] and paths_overlap(other["dest_path"], new_dest):
+                fail(f"Destination '{new_dest}' collides with existing mirror '{other['dest_path']}'")
+
+        new_id = mirror_id(target_scope, target["user"], new_dest)
+        updated = {
+            "id": new_id,
+            "managed_by": target_scope,
+            "user": target["user"],
+            "repo_url": new_repo,
+            "branch": new_branch,
+            "dest_path": new_dest,
+            "retention_mode": new_ret,
+            "retention_count": new_cnt,
+            "schedule": new_sched,
+        }
+
+        if target_scope == "admin":
+            admin_items[target_idx] = updated
+            write_conf_file(CONFIG_FILE, admin_items, "# HestiaCP GitHub Mirror Configuration (Admin Managed)")
+        else:
+            target_user_items[target_idx] = updated
+            write_conf_file(user_conf_path, target_user_items, f"# HestiaCP GitHub Mirror User Configuration ({target['user']})")
+
+        def _upd(st):
+            prev = st["mirrors"].pop(mid, {})
+            prev.update({
+                "id": new_id,
+                "managed_by": target_scope,
+                "user": target["user"],
+                "repo_url": sanitize_repo_url(new_repo),
+                "branch": new_branch,
+                "dest_path": new_dest,
+                "retention_mode": new_ret,
+                "retention_count": new_cnt,
+                "schedule": new_sched,
+                "effective_schedule": resolve_effective_schedule(new_sched, settings),
+            })
+            st["mirrors"][new_id] = prev
+        mutate_state(_upd)
+        return updated
+
+    updated = with_conf_lock(_do)
+    print(json.dumps({"status": "ok", "mirror": updated}))
+
+
+def safe_purge_mirror_dir(user: str, dest_path: str) -> None:
+    validate_dest_path(user, dest_path)
+    user_home = os.path.join(HOME_ROOT, user)
+    if not os.path.isdir(user_home) or os.path.islink(user_home):
+        return
+    cur = user_home
+    parts = [p for p in dest_path.split("/") if p]
+    for part in parts:
+        nxt = os.path.join(cur, part)
+        if os.path.islink(nxt):
+            fail(f"Refusing to purge symlink path: {nxt}")
+        cur = nxt
+    if os.path.isdir(cur):
+        shutil.rmtree(cur)
+
+
+def cmd_delete(args: list[str]) -> None:
+    mid = ""
+    purge = False
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--id" and i + 1 < len(args):
+            mid = args[i + 1]
+            i += 2
+        elif args[i] == "--purge-files":
+            purge = True
+            i += 1
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for delete: {args[i]}", 2)
+
+    if not mid:
+        fail("--id is required")
+    actor, is_admin = resolve_actor(actor_arg)
+
+    def _do():
+        admin_items = parse_conf_file(CONFIG_FILE, "admin")
+        for idx, item in enumerate(admin_items):
+            if item["id"] == mid:
+                if not is_admin:
+                    fail("Permission denied: admin-managed mirrors cannot be deleted by users")
+                removed = admin_items.pop(idx)
+                write_conf_file(CONFIG_FILE, admin_items, "# HestiaCP GitHub Mirror Configuration (Admin Managed)")
+                mutate_state(lambda st: st["mirrors"].pop(mid, None))
+                if purge:
+                    safe_purge_mirror_dir(removed["user"], removed["dest_path"])
+                return removed
+
+        if os.path.isdir(USER_CONF_DIR):
+            for fname in sorted(os.listdir(USER_CONF_DIR)):
+                if not fname.endswith(".conf"):
+                    continue
+                uname = fname[:-5]
+                fpath = os.path.join(USER_CONF_DIR, fname)
+                uitems = parse_conf_file(fpath, "user", forced_user=uname)
+                for idx, item in enumerate(uitems):
+                    if item["id"] == mid:
+                        if not is_admin and item["user"] != actor:
+                            fail("Permission denied: cannot delete another user's mirror")
+                        removed = uitems.pop(idx)
+                        write_conf_file(fpath, uitems, f"# HestiaCP GitHub Mirror User Configuration ({uname})")
+                        mutate_state(lambda st: st["mirrors"].pop(mid, None))
+                        if purge:
+                            safe_purge_mirror_dir(removed["user"], removed["dest_path"])
+                        return removed
+
+        fail(f"Mirror '{mid}' not found")
+
+    removed = with_conf_lock(_do)
+    print(json.dumps({"status": "ok", "deleted": removed}))
+
+
+def cmd_sync(args: list[str]) -> None:
+    mid = ""
+    sync_all = False
+    async_mode = False
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--id" and i + 1 < len(args):
+            mid = args[i + 1]
+            i += 2
+        elif args[i] == "--all":
+            sync_all = True
+            i += 1
+        elif args[i] == "--async":
+            async_mode = True
+            i += 1
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for sync: {args[i]}", 2)
+
+    if not mid and not sync_all:
+        fail("Specify --id <id> or --all")
+
+    actor, is_admin = resolve_actor(actor_arg)
+    settings = load_settings()
+    all_mirrors = load_all_mirrors(settings)
+
+    cmd = [MIRROR_BIN]
+    targets = []
+    if mid:
+        match = next((m for m in all_mirrors if m["id"] == mid), None)
+        if match is None:
+            fail(f"Mirror '{mid}' not found")
+        if not is_admin:
+            if not settings["allow_user_mirrors"]:
+                fail("User self-service mirrors are disabled by administrator")
+            if match["managed_by"] != "user" or match["user"] != actor:
+                fail("Permission denied: users can only sync their own user-managed mirrors")
+        scope_flag = match["managed_by"] if match["managed_by"] == "admin" else f"user:{match['user']}"
+        cmd.extend(["--mirror-id", mid, "--scope", scope_flag])
+        targets = [match]
+    else:
+        if is_admin:
+            cmd.extend(["--scope", "all"])
+            targets = all_mirrors
+        else:
+            if not settings["allow_user_mirrors"]:
+                fail("User self-service mirrors are disabled by administrator")
+            cmd.extend(["--scope", f"user:{actor}"])
+            targets = [m for m in all_mirrors if m["managed_by"] == "user" and m["user"] == actor]
+
+    if async_mode:
+        def _mark_syncing(st):
+            for t in targets:
+                prev = st["mirrors"].get(t["id"]) or {
+                    "id": t["id"],
+                    "managed_by": t["managed_by"],
+                    "user": t["user"],
+                    "repo_url": sanitize_repo_url(t["repo_url"]),
+                    "branch": t["branch"],
+                    "dest_path": t["dest_path"],
+                    "retention_mode": t["retention_mode"],
+                    "retention_count": t["retention_count"],
+                    "schedule": t["schedule"],
+                    "effective_schedule": resolve_effective_schedule(t["schedule"], settings),
+                }
+                prev["status"] = "SYNCING"
+                st["mirrors"][t["id"]] = prev
+        mutate_state(_mark_syncing)
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+        print(json.dumps({"status": "started", "async": True, "count": len(targets)}))
+        return
+
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    print(json.dumps({"status": "ok" if proc.returncode == 0 else "error", "exit_code": proc.returncode, "output": proc.stdout[-4000:]}))
+    if proc.returncode != 0:
+        sys.exit(proc.returncode)
+
+
+def cmd_audit(args: list[str]) -> None:
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--json":
+            i += 1
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for audit: {args[i]}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    scope = "all" if is_admin else f"user:{actor}"
+    proc = subprocess.run([MIRROR_BIN, "--audit", "--scope", scope], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    if proc.returncode not in (0, 2):
+        fail(proc.stderr.strip() or proc.stdout.strip() or f"Audit failed (exit {proc.returncode})")
+    warnings = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("WARNING: "):
+            warnings.append(line[len("WARNING: "):])
+    print(json.dumps({"status": "warning" if warnings else "ok", "warnings": warnings}))
+
+
+def cmd_logs(args: list[str]) -> None:
+    mid = ""
+    lines_limit = 150
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--id" and i + 1 < len(args):
+            mid = args[i + 1]
+            i += 2
+        elif args[i] == "--lines" and i + 1 < len(args):
+            try:
+                lines_limit = max(1, min(1000, int(args[i + 1])))
+            except ValueError:
+                fail("Invalid --lines value")
+            i += 2
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for logs: {args[i]}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    if not os.path.isfile(LOG_FILE) or os.path.islink(LOG_FILE):
+        print(json.dumps({"lines": []}))
+        return
+
+    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as fh:
+        raw_lines = fh.readlines()
+
+    out_lines = []
+    user_tag = f"[user={actor}]"
+    id_tag = f"[id={mid}]" if mid else ""
+    for ln in raw_lines:
+        clean = sanitize_repo_url(ln.rstrip("\r\n"))
+        if not is_admin and user_tag not in clean:
+            continue
+        if id_tag and id_tag not in clean:
+            continue
+        out_lines.append(clean)
+
+    print(json.dumps({"lines": out_lines[-lines_limit:]}))
+
+
+def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
+    scope = ""
+    label = ""
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--scope" and i + 1 < len(args):
+            scope = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--label" and i + 1 < len(args):
+            label = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option: {args[i]}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    settings = load_settings()
+
+    if not scope:
+        scope = "admin" if is_admin else "user"
+    if scope == "admin" and not is_admin:
+        fail("Permission denied: only admin can set the admin credential")
+    if scope == "user" and not is_admin and not settings["allow_user_mirrors"]:
+        fail("User self-service mirrors are disabled by administrator")
+    if is_ssh and scope != "admin":
+        fail("SSH deploy keys are supported for admin scope only")
+
+    raw_secret = sys.stdin.read()
+    slot_user = None if scope == "admin" else actor
+
+    if is_ssh:
+        key_text = raw_secret.strip()
+        if "PRIVATE KEY" not in key_text or len(key_text) < 64:
+            fail("Invalid SSH private key format")
+        st = vault.write_slot(scope, slot_user, ssh_key=key_text, label=label or "Admin Deploy Key", vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+    else:
+        pat = raw_secret.splitlines()[0].strip() if raw_secret.strip() else ""
+        if not pat or any(c.isspace() for c in pat) or len(pat) > 512:
+            fail("Invalid GitHub token format (must be a single non-empty token without whitespace)")
+        st = vault.write_slot(scope, slot_user, pat=pat, label=label or ("Admin PAT" if scope == "admin" else f"{actor} PAT"), vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+
+    cache_file = os.path.join(CACHE_DIR, f"repos-{'admin' if scope == 'admin' else 'user-' + actor}.json")
+    if os.path.exists(cache_file):
+        try:
+            os.unlink(cache_file)
+        except OSError:
+            pass
+    print(json.dumps({"status": "ok", "vault": st}))
+
+
+def cmd_token_test(args: list[str]) -> None:
+    scope = ""
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--scope" and i + 1 < len(args):
+            scope = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for token-test: {args[i]}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    if not scope:
+        scope = "admin" if is_admin else "user"
+    if scope == "admin" and not is_admin:
+        fail("Permission denied: only admin can test the admin token")
+
+    slot_user = None if scope == "admin" else actor
+    slot = vault.read_slot(scope, slot_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+    st_meta = vault.slot_status(scope, slot_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+    pat = slot.get("pat") or ""
+    if not pat:
+        print(json.dumps({**st_meta, "valid": False, "login": "", "days_left": None, "error": "No PAT configured"}))
+        return
+
+    status, data, hdrs = github_api_get("/user", pat)
+    exp_raw = hdrs.get("github-authentication-token-expiration") or ""
+    days_left = calc_days_left(exp_raw)
+    login = data.get("login", "") if isinstance(data, dict) else ""
+
+    if status == 200:
+        if st_meta.get("encrypted"):
+            vault.update_slot_metadata(scope, slot_user, expires_at=exp_raw, github_login=login, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+        print(json.dumps({**st_meta, "valid": True, "login": login, "expires_at": exp_raw, "days_left": days_left, "error": ""}))
+        return
+
+    err_msg = f"GitHub API returned HTTP {status}"
+    if status == 401:
+        err_msg = "Authentication failed (HTTP 401): token invalid or expired"
+    elif status == 403:
+        err_msg = "GitHub API returned HTTP 403 (check fine-grained PAT scope or rate limit)"
+    print(json.dumps({**st_meta, "valid": False, "login": login, "expires_at": exp_raw, "days_left": days_left, "error": err_msg}))
+
+
+def cmd_token_clear(args: list[str]) -> None:
+    scope = ""
+    field = "all"
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--scope" and i + 1 < len(args):
+            scope = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--field" and i + 1 < len(args):
+            field = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for token-clear: {args[i]}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    if not scope:
+        scope = "admin" if is_admin else "user"
+    if scope == "admin" and not is_admin:
+        fail("Permission denied")
+
+    slot_user = None if scope == "admin" else actor
+    st = vault.clear_slot(scope, slot_user, field=field, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+    cache_file = os.path.join(CACHE_DIR, f"repos-{'admin' if scope == 'admin' else 'user-' + actor}.json")
+    if os.path.exists(cache_file):
+        try:
+            os.unlink(cache_file)
+        except OSError:
+            pass
+    print(json.dumps({"status": "ok", "vault": st}))
+
+
+def cmd_vault_migrate(args: list[str]) -> None:
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for vault-migrate: {args[i]}", 2)
+    _, is_admin = resolve_actor(actor_arg)
+    if not is_admin:
+        fail("Permission denied: admin only")
+    res = vault.migrate_legacy_admin_token(vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE)
+    print(json.dumps(res))
+
+
+def cmd_settings(args: list[str], write_mode: bool) -> None:
+    actor_arg = None
+    updates = {}
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        elif write_mode and k in (
+            "--notify-on-success", "--notify-on-warnings", "--github-api-audit",
+            "--audit-unmirrored", "--audit-ignore-repos", "--token-expiry-warn-days",
+            "--default-schedule", "--allow-user-mirrors", "--max-user-mirrors",
+            "--user-allowed-schedules"
+        ) and i + 1 < len(args):
+            updates[k[2:]] = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for settings: {k}", 2)
+
+    _, is_admin = resolve_actor(actor_arg)
+    if not is_admin:
+        fail("Permission denied: admin only")
+
+    cfg = load_settings()
+    if write_mode:
+        if "notify-on-success" in updates:
+            cfg["notify_on_success"] = updates["notify-on-success"].lower() == "true"
+        if "notify-on-warnings" in updates:
+            cfg["notify_on_warnings"] = updates["notify-on-warnings"].lower() == "true"
+        if "github-api-audit" in updates:
+            cfg["github_api_audit"] = updates["github-api-audit"].lower() == "true"
+        if "audit-unmirrored" in updates:
+            cfg["audit_unmirrored_org_repos"] = updates["audit-unmirrored"].lower() == "true"
+        if "audit-ignore-repos" in updates:
+            cfg["audit_ignore_repos"] = re.sub(r'["\'`$\\\r\n]', "", updates["audit-ignore-repos"]).strip()
+        if "token-expiry-warn-days" in updates:
+            try:
+                d = int(updates["token-expiry-warn-days"])
+                if d < 0 or d > 365:
+                    raise ValueError()
+                cfg["token_expiry_warn_days"] = d
+            except ValueError:
+                fail("token-expiry-warn-days must be between 0 and 365")
+        if "default-schedule" in updates:
+            ds = updates["default-schedule"].strip().lower()
+            if not is_valid_schedule(ds, allow_inherit=False):
+                fail("Invalid default schedule")
+            cfg["default_schedule"] = ds
+        if "allow-user-mirrors" in updates:
+            cfg["allow_user_mirrors"] = updates["allow-user-mirrors"].lower() == "true"
+        if "max-user-mirrors" in updates:
+            try:
+                m = int(updates["max-user-mirrors"])
+                if m < 1 or m > 100:
+                    raise ValueError()
+                cfg["max_user_mirrors"] = m
+            except ValueError:
+                fail("max-user-mirrors must be between 1 and 100")
+        if "user-allowed-schedules" in updates:
+            scheds = [s.strip().lower() for s in updates["user-allowed-schedules"].split(",") if s.strip().lower() in ("daily", "12h", "6h", "weekly", "manual")]
+            if not scheds:
+                fail("user-allowed-schedules must include at least one valid schedule")
+            cfg["user_allowed_schedules"] = scheds
+        save_settings(cfg)
+    print(json.dumps({"status": "ok", "settings": cfg}, indent=2))
+
+
+def cmd_export(args: list[str]) -> None:
+    mid = ""
+    actor_arg = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--id" and i + 1 < len(args):
+            mid = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        else:
+            fail(f"Unknown option for export: {args[i]}", 2)
+
+    if not mid:
+        fail("Missing --id <id>")
+
+    actor, is_admin = resolve_actor(actor_arg)
+    settings = load_settings()
+    all_mirrors = load_all_mirrors(settings)
+    match = next((m for m in all_mirrors if m["id"] == mid), None)
+    if match is None:
+        fail(f"Mirror '{mid}' not found")
+    if not is_admin and match["user"] != actor:
+        fail("Permission denied: cannot download another user's mirror")
+
+    home_root = os.path.realpath(f"/home/{match['user']}")
+    full_dir = os.path.join(home_root, match["dest_path"])
+    if os.path.islink(full_dir) or not os.path.isdir(full_dir):
+        fail("Mirror directory does not exist on disk yet; run Sync first")
+    real_dir = os.path.realpath(full_dir)
+    if real_dir != home_root and not real_dir.startswith(home_root + os.sep):
+        fail("Invalid mirror directory path")
+
+    parent = os.path.dirname(real_dir)
+    base = os.path.basename(real_dir)
+    os.execvp("tar", ["tar", "--one-file-system", "-C", parent, "-czf", "-", "--", base])
+
+
+def usage() -> None:
+    print(
+        "Usage: v-github-mirror-ctl <subcommand> [options]\n"
+        "Subcommands:\n"
+        "  list --json [--actor USER] [--view-user USER|all]\n"
+        "  repos --json [--refresh] [--actor USER]\n"
+        "  add --user USER --repo URL --branch BR --dest PATH [--retention MODE] [--retention-count N] [--schedule SCHED] [--actor USER]\n"
+        "  edit --id ID [--repo URL] [--branch BR] [--dest PATH] [--retention MODE] [--retention-count N] [--schedule SCHED] [--actor USER]\n"
+        "  delete --id ID [--purge-files] [--actor USER]\n"
+        "  sync [--id ID | --all] [--async] [--actor USER]\n"
+        "  export --id ID [--actor USER]\n"
+        "  audit --json [--actor USER]\n"
+        "  logs [--id ID] [--lines N] [--actor USER]\n"
+        "  token-set --scope admin|user [--label TEXT] [--actor USER]  (reads PAT from stdin)\n"
+        "  ssh-key-set --scope admin [--label TEXT] [--actor USER]      (reads key from stdin)\n"
+        "  token-test --scope admin|user [--actor USER]\n"
+        "  token-clear --scope admin|user [--field pat|ssh_key|all] [--actor USER]\n"
+        "  vault-migrate [--actor USER]\n"
+        "  settings-get [--actor USER]\n"
+        "  settings-set [options] [--actor USER]\n"
+    )
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] in ("--help", "-h"):
+        usage()
+        sys.exit(0)
+
+    require_root_or_test()
+    sub = sys.argv[1]
+    rest = sys.argv[2:]
+
+    if sub == "list":
+        cmd_list(rest)
+    elif sub == "repos":
+        cmd_repos(rest)
+    elif sub == "add":
+        cmd_add(rest)
+    elif sub == "edit":
+        cmd_edit(rest)
+    elif sub == "delete":
+        cmd_delete(rest)
+    elif sub == "sync":
+        cmd_sync(rest)
+    elif sub == "export":
+        cmd_export(rest)
+    elif sub == "audit":
+        cmd_audit(rest)
+    elif sub == "logs":
+        cmd_logs(rest)
+    elif sub == "token-set":
+        cmd_token_set(rest, is_ssh=False)
+    elif sub == "ssh-key-set":
+        cmd_token_set(rest, is_ssh=True)
+    elif sub == "token-test":
+        cmd_token_test(rest)
+    elif sub == "token-clear":
+        cmd_token_clear(rest)
+    elif sub == "vault-migrate":
+        cmd_vault_migrate(rest)
+    elif sub == "settings-get":
+        cmd_settings(rest, write_mode=False)
+    elif sub == "settings-set":
+        cmd_settings(rest, write_mode=True)
+    else:
+        fail(f"Unknown subcommand: {sub}", 2)
+
+
+if __name__ == "__main__":
+    main()
+PYEOF

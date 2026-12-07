@@ -10,7 +10,8 @@
 	'use strict';
 
 	const DEFAULT_PAGE_SIZE = 25;
-	const PAGE_SIZE_OPTIONS = [25, 50, 100, 0];
+	const PAGE_SIZE_OPTIONS = [10, 25, 50, 100, 0];
+	const STORAGE_KEY = 'hestia_backup_page_size';
 
 	function initBackupListEnhancements() {
 		if (!window.location.pathname.startsWith('/list/backup/')) {
@@ -70,6 +71,14 @@
 		const unitLabel = initialCountText.replace(/^\s*\d[\d\s.,]*\s*/, '').trim();
 
 		let pageSize = DEFAULT_PAGE_SIZE;
+		try {
+			const savedSize = Number.parseInt(window.localStorage.getItem(STORAGE_KEY) || '', 10);
+			if (PAGE_SIZE_OPTIONS.includes(savedSize)) {
+				pageSize = savedSize;
+			}
+		} catch (_err) {
+			// Ignore localStorage restrictions
+		}
 		let currentPage = 1;
 
 		// Empty-state row for zero search matches.
@@ -106,6 +115,10 @@
 
 			sizeSelect = document.createElement('select');
 			sizeSelect.className = 'form-select';
+			sizeSelect.style.width = 'auto';
+			sizeSelect.style.minWidth = '72px';
+			sizeSelect.style.padding = '4px 28px 4px 10px';
+			sizeSelect.style.fontSize = '0.8rem';
 			sizeSelect.setAttribute('aria-label', labels.perPage);
 			sizeSelect.title = labels.perPage;
 			PAGE_SIZE_OPTIONS.forEach((size) => {
@@ -118,9 +131,15 @@
 				sizeSelect.appendChild(opt);
 			});
 
+			const sizeLabel = document.createElement('span');
+			sizeLabel.className = 'hint';
+			sizeLabel.textContent = labels.perPage + ':';
+
 			prevBtn = document.createElement('button');
 			prevBtn.type = 'button';
 			prevBtn.className = 'button button-secondary';
+			prevBtn.style.minWidth = '30px';
+			prevBtn.style.padding = '3px 10px';
 			prevBtn.setAttribute('aria-label', labels.prev);
 			prevBtn.title = labels.prev;
 			prevBtn.textContent = '‹';
@@ -131,10 +150,13 @@
 			nextBtn = document.createElement('button');
 			nextBtn.type = 'button';
 			nextBtn.className = 'button button-secondary';
+			nextBtn.style.minWidth = '30px';
+			nextBtn.style.padding = '3px 10px';
 			nextBtn.setAttribute('aria-label', labels.next);
 			nextBtn.title = labels.next;
 			nextBtn.textContent = '›';
 
+			pager.appendChild(sizeLabel);
 			pager.appendChild(sizeSelect);
 			pager.appendChild(prevBtn);
 			pager.appendChild(pageInfo);
@@ -220,7 +242,7 @@
 			}
 
 			if (pager) {
-				const shouldShowPager = allUnits.length > DEFAULT_PAGE_SIZE;
+				const shouldShowPager = allUnits.length > 0;
 				pager.style.display = shouldShowPager ? 'inline-flex' : 'none';
 				pageInfo.textContent = `${labels.page} ${currentPage} / ${totalPages}`;
 				prevBtn.disabled = currentPage <= 1;
@@ -264,6 +286,11 @@
 			sizeSelect.addEventListener('change', () => {
 				const parsed = Number.parseInt(sizeSelect.value, 10);
 				pageSize = Number.isNaN(parsed) ? DEFAULT_PAGE_SIZE : parsed;
+				try {
+					window.localStorage.setItem(STORAGE_KEY, String(pageSize));
+				} catch (_err) {
+					// Ignore localStorage restrictions
+				}
 				currentPage = 1;
 				render();
 			});

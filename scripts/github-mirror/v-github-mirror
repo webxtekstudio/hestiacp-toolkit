@@ -6,13 +6,37 @@ set -o pipefail
 # Integrates with HestiaCP for logging and email notifications.
 
 # Configuration
-CONFIG_FILE="/etc/hestiacp-github-mirror.conf"
-LOG_FILE="/var/log/hestia/github-mirror.log"
+CONFIG_FILE="${CONFIG_FILE:-/etc/hestiacp-github-mirror.conf}"
+SETTINGS_FILE="${SETTINGS_FILE:-/etc/hestiacp-github-mirror.settings}"
+LOG_FILE="${LOG_FILE:-/var/log/hestia/github-mirror.log}"
+STAGE_BASE="${STAGE_BASE:-/var/lib/hestiacp-github-mirror}"
+TOKEN_FILE="${TOKEN_FILE:-/etc/hestiacp-github-mirror.token}"
+USER_CONF_DIR="${USER_CONF_DIR:-/etc/hestiacp-github-mirror.d/users}"
+VAULT_DIR="${VAULT_DIR:-/etc/hestiacp-github-mirror.d/vault}"
+VAULT_KEY_FILE="${VAULT_KEY_FILE:-/etc/hestiacp-github-mirror.d/.vault.key}"
+VAULT_LIB="${VAULT_LIB:-/usr/local/hestia/bin/v-github-mirror.d/vault.py}"
+STATE_FILE="${STATE_FILE:-/var/lib/hestiacp-github-mirror/state.json}"
 
 # Email Notification Settings
 # Set to "true" to receive emails on success AND failure.
 # Set to "false" to receive emails ONLY when failures occur.
 NOTIFY_ON_SUCCESS="false"
+
+# Send email alerts when GitHub API drift warnings are detected
+# (renamed/transferred repos, archived repos, unmirrored org repos, expiring PAT)
+NOTIFY_ON_WARNINGS="true"
+
+# GitHub API Drift & Token Expiry Audit (requires read-only PAT in vault or token file)
+GITHUB_API_AUDIT="true"
+AUDIT_UNMIRRORED_ORG_REPOS="true"
+AUDIT_IGNORE_REPOS=""
+TOKEN_EXPIRY_WARN_DAYS=14
+
+# Hybrid Scheduling & Self-Service Settings
+DEFAULT_SCHEDULE="daily"
+ALLOW_USER_MIRRORS="true"
+MAX_USER_MIRRORS=10
+USER_ALLOWED_SCHEDULES="daily,weekly,manual"
 
 # ==============================================================================
 # BACKUP RETENTION SETTINGS
@@ -35,14 +59,80 @@ MONTHLY_BACKUPS_COUNT=3
 # ==============================================================================
 # LOAD EXTERNAL SETTINGS
 # ==============================================================================
-if [ -f "/etc/hestiacp-github-mirror.settings" ]; then
-    source /etc/hestiacp-github-mirror.settings
+if [ -f "$SETTINGS_FILE" ]; then
+    source "$SETTINGS_FILE"
 fi
 # ==============================================================================
 
-if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-    echo "Usage: v-github-mirror [--test-email | --force-notification | --help]"
-    exit 0
+_gm_usage() {
+    echo "Usage: v-github-mirror [--test-email | --force-notification | --audit | --scheduled | --mirror-id <id>] [--scope <all|admin|user:NAME>] [--help]"
+}
+
+OPT_TEST_EMAIL="false"
+OPT_FORCE_NOTIFY="false"
+OPT_AUDIT_ONLY="false"
+OPT_SCHEDULED_ONLY="false"
+OPT_MIRROR_ID=""
+OPT_SCOPE="all"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h)
+            _gm_usage
+            exit 0
+            ;;
+        --test-email)
+            OPT_TEST_EMAIL="true"
+            shift
+            ;;
+        --force-notification)
+            OPT_FORCE_NOTIFY="true"
+            shift
+            ;;
+        --audit)
+            OPT_AUDIT_ONLY="true"
+            shift
+            ;;
+        --scheduled)
+            OPT_SCHEDULED_ONLY="true"
+            shift
+            ;;
+        --mirror-id)
+            [ "$#" -ge 2 ] || { echo "ERROR: --mirror-id requires an argument" >&2; _gm_usage >&2; exit 2; }
+            OPT_MIRROR_ID="$2"
+            shift 2
+            ;;
+        --scope)
+            [ "$#" -ge 2 ] || { echo "ERROR: --scope requires an argument" >&2; _gm_usage >&2; exit 2; }
+            OPT_SCOPE="$2"
+            shift 2
+            ;;
+        *)
+            echo "ERROR: Unknown option: $1" >&2
+            _gm_usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$OPT_SCOPE" in
+    all|admin) ;;
+    user:*)
+        _scope_u="${OPT_SCOPE#user:}"
+        if [[ ! "$_scope_u" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$_scope_u" == *".."* ]]; then
+            echo "ERROR: Invalid --scope username: $_scope_u" >&2
+            exit 2
+        fi
+        ;;
+    *)
+        echo "ERROR: Invalid --scope '$OPT_SCOPE' (expected all, admin, or user:<name>)" >&2
+        exit 2
+        ;;
+esac
+
+if [ -n "$OPT_MIRROR_ID" ] && [[ ! "$OPT_MIRROR_ID" =~ ^[A-Za-z0-9_-]{4,32}$ ]]; then
+    echo "ERROR: Invalid --mirror-id '$OPT_MIRROR_ID'" >&2
+    exit 2
 fi
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
@@ -94,13 +184,11 @@ if [ -z "$ADMIN_EMAIL" ] || [[ "$ADMIN_EMAIL" == -* ]]; then
     ADMIN_EMAIL="root"
 fi
 
-STAGE_BASE="/var/lib/hestiacp-github-mirror"
-TOKEN_FILE="/etc/hestiacp-github-mirror.token"
 GIT_NET_SSH="ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
 FATAL_HANDLED="false"
 
 _cleanup_mirror_stage() {
-    rm -rf "$STAGE_BASE"/stage.$$.* 2>/dev/null || true
+    rm -rf "$STAGE_BASE"/stage.$$.* "$STAGE_BASE"/ssh.$$.* 2>/dev/null || true
 }
 
 # Email notification on unexpected fatal crash (trap)
@@ -134,6 +222,7 @@ trap 'exit 143' TERM ABRT
 
 # Arrays to track status
 REPOS_SUCCESS=()
+REPOS_WARNINGS=()
 REPOS_FAILED=()
 
 log() {
@@ -169,12 +258,17 @@ convert_space() {
 }
 
 html_escape() {
-    local s="$1"
+    local s="$1" _restore_patsub=0
+    if shopt -q patsub_replacement 2>/dev/null; then
+        shopt -u patsub_replacement
+        _restore_patsub=1
+    fi
     s="${s//&/&amp;}"
     s="${s//</&lt;}"
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
+    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
     printf '%s' "$s"
 }
 
@@ -196,6 +290,10 @@ send_html_email() {
         local subject="GitHub Mirror Report - $raw_hostname - SUCCESS"
         local status_color="#4CAF50"
         local status_text="[OK] SUCCESS"
+    elif [ "$status" = "WARNING" ]; then
+        local subject="GitHub Mirror Report - $raw_hostname - WARNING"
+        local status_color="#FF9800"
+        local status_text="[WARN] COMPLETED WITH WARNINGS"
     else
         local subject="GitHub Mirror Report - $raw_hostname - FAILED"
         local status_color="#F44336"
@@ -203,6 +301,7 @@ send_html_email() {
     fi
     
     local success_count=${#REPOS_SUCCESS[@]}
+    local warning_count=${#REPOS_WARNINGS[@]}
     local failed_count=${#REPOS_FAILED[@]}
     
     local success_list=""
@@ -213,12 +312,24 @@ send_html_email() {
     done
     [ -z "$success_list" ] && success_list="<tr><td style=\"padding:6px 12px; color:#A0A0A0;\">None</td></tr>"
     
+    local warning_list=""
+    for repo in "${REPOS_WARNINGS[@]}"; do
+        escaped_repo=$(html_escape "$repo")
+        warning_list="${warning_list}<tr><td style=\"padding:6px 12px; border-bottom:1px solid #555;\"><span style=\"color:#FF9800; font-weight:bold;\">[WARN]</span> <span style=\"color:#E0E0E0;\">${escaped_repo}</span></td></tr>"
+    done
+    [ -z "$warning_list" ] && warning_list="<tr><td style=\"padding:6px 12px; color:#A0A0A0;\">None</td></tr>"
+    
     local failed_list=""
     for repo in "${REPOS_FAILED[@]}"; do
         escaped_repo=$(html_escape "$repo")
         failed_list="${failed_list}<tr><td style=\"padding:6px 12px; border-bottom:1px solid #555;\"><span style=\"color:#F44336; font-weight:bold;\">[FAIL]</span> <span style=\"color:#E0E0E0;\">${escaped_repo}</span></td></tr>"
     done
     [ -z "$failed_list" ] && failed_list="<tr><td style=\"padding:6px 12px; color:#A0A0A0;\">None</td></tr>"
+    
+    local warnings_open=""
+    [ "$warning_count" -gt 0 ] && warnings_open="open"
+    local failed_open=""
+    [ "$failed_count" -gt 0 ] && failed_open="open"
     
     local html_body="<!DOCTYPE html>
 <html lang=\"en\">
@@ -235,21 +346,32 @@ send_html_email() {
   <div style=\"padding:20px;\">
     <table cellspacing=\"0\" cellpadding=\"0\" style=\"width:100%; border-collapse:collapse; margin-bottom:16px; background:#2C2C2C; border:1px solid #555;\">
       <tr>
-        <td style=\"padding:10px; border-right:1px solid #555; text-align:center; width:50%;\">
+        <td style=\"padding:10px; border-right:1px solid #555; text-align:center; width:34%;\">
           <div style=\"font-size:11px; color:#A0A0A0; margin-bottom:4px;\">Status</div>
           <div style=\"font-size:14px; color:${status_color}; font-weight:bold;\">${status_text}</div>
         </td>
-        <td style=\"padding:10px; text-align:center; width:50%;\">
+        <td style=\"padding:10px; border-right:1px solid #555; text-align:center; width:33%;\">
           <div style=\"font-size:11px; color:#A0A0A0; margin-bottom:4px;\">Total Repos</div>
           <div style=\"font-size:14px; color:#E0E0E0; font-weight:bold;\">$((success_count + failed_count))</div>
+        </td>
+        <td style=\"padding:10px; text-align:center; width:33%;\">
+          <div style=\"font-size:11px; color:#A0A0A0; margin-bottom:4px;\">Warnings</div>
+          <div style=\"font-size:14px; color:#FF9800; font-weight:bold;\">${warning_count}</div>
         </td>
       </tr>
     </table>
     
-    <details open style=\"margin-bottom:10px;\">
+    <details ${failed_open} style=\"margin-bottom:10px;\">
       <summary style=\"cursor:pointer; padding:10px; background:#2C2C2C; border:1px solid #555; border-radius:4px; font-weight:bold; color:#FFFFFF;\">Failed Repositories (${failed_count})</summary>
       <table cellspacing=\"0\" cellpadding=\"0\" style=\"width:100%; border-collapse:collapse; font-size:13px; background:#2C2C2C; border:1px solid #555; margin-top:4px;\">
         ${failed_list}
+      </table>
+    </details>
+    
+    <details ${warnings_open} style=\"margin-bottom:10px;\">
+      <summary style=\"cursor:pointer; padding:10px; background:#2C2C2C; border:1px solid #555; border-radius:4px; font-weight:bold; color:#FFFFFF;\">Warnings &amp; Drift (${warning_count})</summary>
+      <table cellspacing=\"0\" cellpadding=\"0\" style=\"width:100%; border-collapse:collapse; font-size:13px; background:#2C2C2C; border:1px solid #555; margin-top:4px;\">
+        ${warning_list}
       </table>
     </details>
     
@@ -295,6 +417,27 @@ sanitize_repo_url() {
     printf '%s' "$1" | sed -E 's#(https?://)[^/@]+@#\1***@#'
 }
 
+_summarize_git_err() {
+    local raw="$1"
+    [ -z "$raw" ] && return 0
+
+    local sanitized line
+    sanitized=$(printf '%s\n' "$raw" | sed -E \
+        -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' \
+        -e 's#(Authorization:[[:space:]]*(Basic|Bearer)[[:space:]]+)[^[:space:]]+#\1***#Ig')
+
+    line=$(printf '%s\n' "$sanitized" | grep -iE '(fatal:|error:|authentication|permission|denied|not found|could not read|requested url returned error|401|403|404)' | head -n 1 || true)
+    if [ -z "$line" ]; then
+        line=$(printf '%s\n' "$sanitized" | awk 'NF { last = $0 } END { print last }')
+    fi
+
+    line=$(printf '%s' "$line" | tr '\r\n\t' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
+    if [ "${#line}" -gt 220 ]; then
+        line="${line:0:217}..."
+    fi
+    printf '%s' "$line"
+}
+
 strip_https_userinfo() {
     printf '%s' "$1" | sed -E 's#(https?://)[^/@]+@#\1#'
 }
@@ -320,6 +463,142 @@ REMOTE_REF=""
 REMOTE_HEAD=""
 LAST_GIT_ERR=""
 
+_mirror_id() {
+    local scope="$1"
+    local user="$2"
+    local dest_path="$3"
+    local payload="${scope}|${user}|${dest_path}"
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$payload" | sha256sum | awk '{print substr($1, 1, 12)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$payload" | shasum -a 256 | awk '{print substr($1, 1, 12)}'
+    else
+        printf '%s' "$payload" | openssl dgst -sha256 | awk '{print substr($NF, 1, 12)}'
+    fi
+}
+
+_resolve_schedule() {
+    local raw
+    raw=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    if [ -z "$raw" ] || [ "$raw" = "inherit" ]; then
+        raw=$(printf '%s' "${DEFAULT_SCHEDULE:-daily}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    fi
+    case "$raw" in
+        daily|12h|6h|weekly|manual) printf '%s' "$raw" ;;
+        cron:*)
+            if [[ "$raw" =~ ^cron:[0-9*,/-]{1,20}_[0-9*,/-]{1,20}_[0-9*,/-]{1,20}_[0-9*,/-]{1,20}_[0-9*,/-]{1,20}$ ]]; then
+                printf '%s' "$raw"
+            else
+                printf 'daily'
+            fi
+            ;;
+        *) printf 'daily' ;;
+    esac
+}
+
+_is_mirror_due() {
+    local sched="$1"
+    local last_epoch="${2:-0}"
+    local now_epoch="${3:-$(date +%s)}"
+
+    [ "$sched" = "manual" ] && return 1
+    [[ "$last_epoch" =~ ^[0-9]+$ ]] || last_epoch=0
+    [ "$last_epoch" -le 0 ] && return 0
+
+    local elapsed=$((now_epoch - last_epoch))
+    case "$sched" in
+        cron:*)
+            if command -v python3 >/dev/null 2>&1; then
+                python3 - "$sched" "$last_epoch" "$now_epoch" << 'CRONEOF'
+import datetime, sys
+sched, last_ep, now_ep = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+if now_ep <= last_ep:
+    sys.exit(1)
+parts = sched[5:].split("_")
+if len(parts) != 5:
+    sys.exit(0 if (now_ep - last_ep) >= 79200 else 1)
+
+def expand(expr, lo, hi, is_dow=False):
+    vals = set()
+    for tok in expr.split(","):
+        step = 1
+        base = tok
+        if "/" in tok:
+            sub = tok.split("/", 1)
+            base, step_s = sub[0], sub[1]
+            if not step_s.isdigit() or int(step_s) < 1:
+                return None
+            step = int(step_s)
+        if base == "*":
+            a, b = lo, hi
+        elif "-" in base:
+            rng = base.split("-", 1)
+            if not rng[0].isdigit() or not rng[1].isdigit():
+                return None
+            a, b = int(rng[0]), int(rng[1])
+            if a > b or a < lo or b > hi:
+                return None
+        elif base.isdigit():
+            v = int(base)
+            if v < lo or v > hi:
+                return None
+            a, b = v, v
+        else:
+            return None
+        for x in range(a, b + 1, step):
+            vals.add(0 if (is_dow and x == 7) else x)
+    return vals
+
+m_s = expand(parts[0], 0, 59)
+h_s = expand(parts[1], 0, 23)
+d_s = expand(parts[2], 1, 31)
+mo_s = expand(parts[3], 1, 12)
+w_s = expand(parts[4], 0, 7, True)
+if None in (m_s, h_s, d_s, mo_s, w_s):
+    sys.exit(0 if (now_ep - last_ep) >= 79200 else 1)
+
+dom_r = parts[2] != "*"
+dow_r = parts[4] != "*"
+cur = (now_ep // 60) * 60
+floor_ep = max(last_ep + 1, cur - 7 * 86400)
+t = cur
+while t >= floor_ep:
+    dt = datetime.datetime.fromtimestamp(t)
+    if dt.minute in m_s and dt.hour in h_s and dt.month in mo_s:
+        d_ok = dt.day in d_s
+        w_ok = ((dt.weekday() + 1) % 7) in w_s
+        day_ok = (d_ok or w_ok) if (dom_r and dow_r) else (d_ok and w_ok)
+        if day_ok:
+            sys.exit(0)
+    t -= 60
+sys.exit(1)
+CRONEOF
+                return $?
+            fi
+            [ "$elapsed" -ge 79200 ]
+            ;;
+        6h) [ "$elapsed" -ge 19800 ] ;;
+        12h) [ "$elapsed" -ge 39600 ] ;;
+        daily) [ "$elapsed" -ge 79200 ] ;;
+        weekly) [ "$elapsed" -ge 597600 ] ;;
+        *) [ "$elapsed" -ge 79200 ] ;;
+    esac
+}
+
+_resolve_vault_lib() {
+    if [ -n "${VAULT_LIB:-}" ] && [ -f "$VAULT_LIB" ]; then
+        printf '%s' "$VAULT_LIB"
+        return 0
+    fi
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+    if [ -n "$script_dir" ] && [ -f "$script_dir/lib/vault.py" ]; then
+        printf '%s' "$script_dir/lib/vault.py"
+        return 0
+    fi
+    return 1
+}
+
 _load_readonly_token() {
     [ -f "$TOKEN_FILE" ] || return 1
     [ -L "$TOKEN_FILE" ] && return 1
@@ -337,13 +616,307 @@ _load_readonly_token() {
     printf '%s' "$tok"
 }
 
+_load_scope_token() {
+    local scope="${1:-admin}"
+    local target_user="${2:-}"
+    local vlib tok=""
+
+    if [ "$scope" = "user" ]; then
+        if [[ ! "$target_user" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$target_user" == *".."* ]]; then
+            return 1
+        fi
+    fi
+
+    if [ "$scope" = "admin" ]; then
+        if [ -f "$VAULT_DIR/admin.enc" ] && command -v python3 >/dev/null 2>&1 && vlib=$(_resolve_vault_lib); then
+            tok=$(python3 - "$vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" << 'PYEOF' 9>&- 2>/dev/null
+import importlib.util, sys
+vlib, vdir, kfile = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("gm_vault", vlib)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+slot = mod.read_slot("admin", None, vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+pat = slot.get("pat") or ""
+if pat:
+    sys.stdout.write(pat)
+PYEOF
+            ) || tok=""
+            if [ -n "$tok" ]; then
+                printf '%s' "$tok"
+                return 0
+            fi
+        fi
+        _load_readonly_token
+        return $?
+    fi
+
+    if [ -f "$VAULT_DIR/user-$target_user.enc" ] && command -v python3 >/dev/null 2>&1 && vlib=$(_resolve_vault_lib); then
+        tok=$(python3 - "$vlib" "$target_user" "$VAULT_DIR" "$VAULT_KEY_FILE" << 'PYEOF' 9>&- 2>/dev/null
+import importlib.util, sys
+vlib, user, vdir, kfile = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("gm_vault", vlib)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+slot = mod.read_slot("user", user, vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+pat = slot.get("pat") or ""
+if pat:
+    sys.stdout.write(pat)
+PYEOF
+        ) || tok=""
+        if [ -n "$tok" ]; then
+            printf '%s' "$tok"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+_prepare_admin_vault_ssh_key() {
+    local out_key_path="$1"
+    local vlib rc=1
+    command -v python3 >/dev/null 2>&1 || return 1
+    vlib=$(_resolve_vault_lib) || return 1
+    install -d -m 0711 -o root -g root "$STAGE_BASE" 2>/dev/null || return 1
+    python3 - "$vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" "$TOKEN_FILE" "$out_key_path" << 'PYEOF' 9>&- 2>/dev/null
+import importlib.util, os, sys
+vlib, vdir, kfile, legacy, out_path = sys.argv[1:6]
+spec = importlib.util.spec_from_file_location("gm_vault", vlib)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+slot = mod.read_slot("admin", None, vault_dir=vdir, master_key_file=kfile, legacy_token_file=legacy)
+ssh_key = slot.get("ssh_key") or ""
+if not ssh_key.strip():
+    sys.exit(1)
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+fd = os.open(out_path, flags, 0o600)
+try:
+    os.write(fd, (ssh_key.rstrip() + "\n").encode("utf-8"))
+    if os.geteuid() == 0:
+        os.fchown(fd, 0, 0)
+    os.fchmod(fd, 0o600)
+finally:
+    os.close(fd)
+PYEOF
+    rc=$?
+    return $rc
+}
+
+_state_get_last_run() {
+    local mirror_id="$1"
+    [ -f "$STATE_FILE" ] || { printf '0'; return 0; }
+    command -v python3 >/dev/null 2>&1 || { printf '0'; return 0; }
+    python3 - "$STATE_FILE" "$mirror_id" << 'PYEOF' 9>&- 2>/dev/null || printf '0'
+import json, sys
+sfile, mid = sys.argv[1:3]
+try:
+    with open(sfile, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    entry = (data.get("mirrors") or {}).get(mid) or {}
+    val = int(entry.get("last_run_epoch") or 0)
+    print(val if val > 0 else 0)
+except Exception:
+    print(0)
+PYEOF
+}
+
+_state_update_mirror() {
+    local mirror_id="$1"
+    local scope="$2"
+    local user="$3"
+    local safe_repo="$4"
+    local branch="$5"
+    local dest_path="$6"
+    local retention_mode="$7"
+    local retention_count="$8"
+    local raw_sched="$9"
+    local eff_sched="${10}"
+    local status="${11}"
+    local commit_sha="${12}"
+    local commit_date="${13}"
+    local commit_msg="${14}"
+    local disk_bytes="${15}"
+    local duration_sec="${16}"
+    local last_error="${17}"
+
+    command -v python3 >/dev/null 2>&1 || return 0
+    install -d -m 0711 -o root -g root "$(dirname "$STATE_FILE")" 2>/dev/null || return 0
+    python3 - "$STATE_FILE" "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_sched" "$eff_sched" "$status" "$commit_sha" "$commit_date" "$commit_msg" "$disk_bytes" "$duration_sec" "$last_error" << 'PYEOF' 9>&- 2>/dev/null || true
+import datetime, fcntl, json, os, secrets, sys
+
+(
+    sfile, mid, scope, user, repo_url, branch, dest_path,
+    ret_mode, ret_count, raw_sched, eff_sched, status,
+    c_sha, c_date, c_msg, d_bytes, dur_sec, last_err
+) = sys.argv[1:19]
+
+state_dir = os.path.dirname(sfile)
+lock_path = os.path.join(state_dir, ".state.lock")
+now_dt = datetime.datetime.now(datetime.timezone.utc)
+now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+now_epoch = int(now_dt.timestamp())
+
+with open(lock_path, "a+", encoding="utf-8") as lfh:
+    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+    data = {"version": 1, "mirrors": {}}
+    if os.path.exists(sfile) and not os.path.islink(sfile):
+        try:
+            with open(sfile, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict) and isinstance(loaded.get("mirrors"), dict):
+                data = loaded
+        except Exception:
+            pass
+    prev = data["mirrors"].get(mid) or {}
+    last_success = prev.get("last_success_at") or ""
+    if status in ("OK", "WARNING"):
+        last_success = now_iso
+    warnings = prev.get("warnings") if isinstance(prev.get("warnings"), list) else []
+    if status == "SYNCING":
+        run_epoch = int(prev.get("last_run_epoch") or 0)
+        run_iso = prev.get("last_run_at") or ""
+    else:
+        run_epoch = now_epoch
+        run_iso = now_iso
+    try:
+        ret_count_i = int(ret_count)
+    except ValueError:
+        ret_count_i = 1
+    try:
+        disk_i = int(d_bytes)
+    except ValueError:
+        disk_i = int(prev.get("disk_bytes") or 0)
+    try:
+        dur_i = int(dur_sec)
+    except ValueError:
+        dur_i = 0
+
+    data["mirrors"][mid] = {
+        "id": mid,
+        "managed_by": scope,
+        "user": user,
+        "repo_url": repo_url,
+        "branch": branch,
+        "dest_path": dest_path,
+        "retention_mode": ret_mode,
+        "retention_count": ret_count_i,
+        "schedule": raw_sched,
+        "effective_schedule": eff_sched,
+        "status": status,
+        "last_run_at": run_iso,
+        "last_run_epoch": run_epoch,
+        "last_success_at": last_success,
+        "last_commit_sha": c_sha or prev.get("last_commit_sha") or "",
+        "last_commit_date": c_date or prev.get("last_commit_date") or "",
+        "last_commit_msg": c_msg or prev.get("last_commit_msg") or "",
+        "disk_bytes": disk_i,
+        "duration_sec": dur_i,
+        "last_error": last_err,
+        "warnings": warnings,
+    }
+    data["updated_at"] = now_iso
+
+    tmp_path = os.path.join(state_dir, f".state.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        os.write(fd, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o640)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, sfile)
+PYEOF
+}
+
+_state_record_drift() {
+    local drift_json_lines="$1"
+    command -v python3 >/dev/null 2>&1 || return 0
+    [ -f "$STATE_FILE" ] || return 0
+    printf '%s\n' "$drift_json_lines" | python3 - "$STATE_FILE" << 'PYEOF' 9>&- 2>/dev/null || true
+import fcntl, json, os, secrets, sys
+
+sfile = sys.argv[1]
+by_slug = {}
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    try:
+        item = json.loads(line)
+    except Exception:
+        continue
+    slug = (item.get("slug") or "").lower()
+    msg = item.get("msg") or ""
+    if slug and msg:
+        by_slug.setdefault(slug, []).append(msg)
+
+state_dir = os.path.dirname(sfile)
+lock_path = os.path.join(state_dir, ".state.lock")
+with open(lock_path, "a+", encoding="utf-8") as lfh:
+    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+    if not os.path.exists(sfile) or os.path.islink(sfile):
+        sys.exit(0)
+    with open(sfile, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    mirrors = data.get("mirrors") or {}
+    for mid, m in mirrors.items():
+        url = (m.get("repo_url") or "").lower()
+        matched = []
+        for slug, msgs in by_slug.items():
+            if f"/{slug}.git" in url or url.endswith(f"/{slug}") or f":{slug}.git" in url or url.endswith(f":{slug}"):
+                matched.extend(msgs)
+        m["warnings"] = matched
+        if m.get("status") in ("OK", "WARNING"):
+            m["status"] = "WARNING" if matched else "OK"
+    tmp_path = os.path.join(state_dir, f".state.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        os.write(fd, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o640)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, sfile)
+PYEOF
+}
+
 # Execute network git ONLY as isolated root (never as tenant user, never reading tenant files).
-# Supports either /root/.ssh deploy/user key or optional /etc/hestiacp-github-mirror.token (0600 root:root).
+# Supports vault PAT/SSH key, legacy /etc/hestiacp-github-mirror.token, or /root/.ssh deploy key for admin scope,
+# and strictly user-scoped vault PAT or anonymous HTTPS for user scope.
 _run_root_git_net() {
     local repo_url="$1"
-    shift
-    local tok auth_hdr https_url
-    if tok=$(_load_readonly_token); then
+    local scope="${2:-admin}"
+    local target_user="${3:-}"
+    shift 3 2>/dev/null || shift
+    local tok auth_hdr https_url vault_ssh rc
+
+    if [ "$scope" = "user" ]; then
+        if [[ ! "$repo_url" =~ ^https:// ]]; then
+            return 1
+        fi
+        https_url=$(strip_https_userinfo "$repo_url")
+        if tok=$(_load_scope_token "user" "$target_user"); then
+            auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_SSH_COMMAND=/bin/false \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="$auth_hdr" \
+            git "$@" "$https_url" 9>&-
+            return $?
+        fi
+        GIT_TERMINAL_PROMPT=0 \
+        GIT_SSH_COMMAND=/bin/false \
+        GIT_CONFIG_NOSYSTEM=1 \
+        git "$@" "$https_url" 9>&-
+        return $?
+    fi
+
+    if tok=$(_load_scope_token "admin" ""); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         https_url=$(strip_https_userinfo "$repo_url")
         if [[ "$https_url" =~ ^git@github\.com:(.+)$ ]]; then
@@ -356,6 +929,16 @@ _run_root_git_net() {
         GIT_CONFIG_VALUE_0="$auth_hdr" \
         git "$@" "$https_url" 9>&-
         return $?
+    fi
+
+    vault_ssh="$STAGE_BASE/ssh.$$.key"
+    if _prepare_admin_vault_ssh_key "$vault_ssh"; then
+        GIT_TERMINAL_PROMPT=0 \
+        GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+        git "$@" "$repo_url" 9>&-
+        rc=$?
+        rm -f "$vault_ssh" 2>/dev/null || true
+        return $rc
     fi
 
     GIT_TERMINAL_PROMPT=0 \
@@ -424,14 +1007,30 @@ _parse_ls_remote_output() {
 resolve_remote_ref() {
     local repo="$1"
     local branch="$2"
-    local out rc tok auth_hdr effective_repo
+    local scope="${3:-admin}"
+    local target_user="${4:-}"
+    local out rc tok auth_hdr effective_repo vault_ssh
 
     REMOTE_REF=""
     REMOTE_HEAD=""
     LAST_GIT_ERR=""
 
     effective_repo="$repo"
-    if tok=$(_load_readonly_token); then
+    if [ "$scope" = "user" ]; then
+        if [[ ! "$effective_repo" =~ ^https:// ]]; then
+            LAST_GIT_ERR="User-managed mirrors require HTTPS repository URLs"
+            return 1
+        fi
+        effective_repo=$(strip_https_userinfo "$effective_repo")
+        if tok=$(_load_scope_token "user" "$target_user"); then
+            auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git ls-remote "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git ls-remote "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+        fi
+    elif tok=$(_load_scope_token "admin" ""); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         effective_repo=$(strip_https_userinfo "$effective_repo")
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
@@ -440,8 +1039,15 @@ resolve_remote_ref() {
         out=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git ls-remote "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
         rc=$?
     else
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git ls-remote "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
-        rc=$?
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh"; then
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git ls-remote "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git ls-remote "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+        fi
     fi
 
     if [ "$rc" -eq 0 ]; then
@@ -687,41 +1293,69 @@ sync_overwrite_existing() {
     local branch="$5"
     local dest="$6"
     local dest_rel="$7"
-    local local_head stage_git out rc tok auth_hdr effective_repo
+    local scope="${8:-admin}"
+    local local_head stage_git out rc tok auth_hdr effective_repo vault_ssh
+
+    LAST_GIT_ERR=""
 
     if [ "$(stat -c '%u' "$dest/.git" 2>/dev/null)" = "0" ]; then
         _repair_legacy_root_repo_ownership "$user_home" "$dest_rel" "$user" || true
     fi
 
     # Always overwrite .git/config with a clean static config BEFORE running git in tenant dir
-    _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch" || return 1
+    if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
+        LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
+        return 1
+    fi
 
-    if ! resolve_remote_ref "$repo" "$branch"; then
+    if ! resolve_remote_ref "$repo" "$branch" "$scope" "$user"; then
         log_git_output "$LAST_GIT_ERR"
         return 1
     fi
 
     local_head=$(_run_user_git "$user" -C "$dest" rev-parse --verify HEAD 2>/dev/null || true)
     if [ -n "$REMOTE_HEAD" ] && [ "$REMOTE_HEAD" = "$local_head" ]; then
-        out=$(_run_user_git "$user" -C "$dest" reset --hard HEAD 2>&1) || { log_git_output "$out"; return 1; }
+        out=$(_run_user_git "$user" -C "$dest" reset --hard HEAD 2>&1) || {
+            LAST_GIT_ERR="$out"
+            log_git_output "$out"
+            return 1
+        }
         log_git_output "$out"
-        _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch" || return 1
+        if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
+            LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
+            return 1
+        fi
         return 0
     fi
 
     # Stage fetch into an isolated bare repo without objects/info/alternates so root git
     # never reads or follows tenant-controlled object stores, and tenant never touches credentials.
-    install -d -m 0711 -o root -g root "$STAGE_BASE" || return 1
+    install -d -m 0711 -o root -g root "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
     local stage_dir stage_cfg
-    stage_dir=$(mktemp -d "$STAGE_BASE/stage.$$.XXXXXX") || return 1
-    chown "root:$user_group" "$stage_dir" || { rm -rf "$stage_dir"; return 1; }
-    chmod 0750 "$stage_dir" || { rm -rf "$stage_dir"; return 1; }
+    stage_dir=$(mktemp -d "$STAGE_BASE/stage.$$.XXXXXX") || { LAST_GIT_ERR="Failed to create temporary staging directory"; return 1; }
+    chown "root:$user_group" "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory ownership"; rm -rf "$stage_dir"; return 1; }
+    chmod 0750 "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory permissions"; rm -rf "$stage_dir"; return 1; }
     stage_git="$stage_dir/repo.git"
     stage_cfg="$stage_dir/gitconfig"
-    git init --bare -q "$stage_git" || { rm -rf "$stage_dir"; return 1; }
+    git init --bare -q "$stage_git" || { LAST_GIT_ERR="Failed to initialize temporary bare staging repo"; rm -rf "$stage_dir"; return 1; }
 
     effective_repo="$repo"
-    if tok=$(_load_readonly_token); then
+    if [ "$scope" = "user" ]; then
+        if [[ ! "$effective_repo" =~ ^https:// ]]; then
+            LAST_GIT_ERR="User-managed mirrors require HTTPS repository URLs"
+            rm -rf "$stage_dir"
+            return 1
+        fi
+        effective_repo=$(strip_https_userinfo "$effective_repo")
+        if tok=$(_load_scope_token "user" "$user"); then
+            auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+        fi
+    elif tok=$(_load_scope_token "admin" ""); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         effective_repo=$(strip_https_userinfo "$effective_repo")
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
@@ -730,28 +1364,46 @@ sync_overwrite_existing() {
         out=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
         rc=$?
     else
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
-        rc=$?
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh"; then
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+        fi
     fi
     log_git_output "$out"
     if [ "$rc" -ne 0 ]; then
+        LAST_GIT_ERR="$out"
         rm -rf "$stage_dir"
         return 1
     fi
 
-    _scrub_stage_bare_repo "$stage_git" || { rm -rf "$stage_dir"; return 1; }
+    _scrub_stage_bare_repo "$stage_git" || { LAST_GIT_ERR="Failed to scrub staging bare repo metadata"; rm -rf "$stage_dir"; return 1; }
     chown -RP "root:$user_group" "$stage_git"
     chmod -R u=rwX,g=rX,o= "$stage_git"
-    _write_stage_gitconfig "$stage_cfg" "$stage_git" "$user_group" || { rm -rf "$stage_dir"; return 1; }
+    _write_stage_gitconfig "$stage_cfg" "$stage_git" "$user_group" || { LAST_GIT_ERR="Failed to write staging gitconfig"; rm -rf "$stage_dir"; return 1; }
     out=$(_run_user_local_fetch_or_clone "$user" "$stage_cfg" -C "$dest" fetch --no-tags "$stage_git" "+refs/mirror/target:refs/remotes/origin/$branch" 2>&1)
     rc=$?
     log_git_output "$out"
     rm -rf "$stage_dir"
-    [ "$rc" -eq 0 ] || return 1
+    if [ "$rc" -ne 0 ]; then
+        LAST_GIT_ERR="$out"
+        return 1
+    fi
 
-    out=$(_run_user_git "$user" -C "$dest" reset --hard "refs/remotes/origin/$branch" 2>&1) || { log_git_output "$out"; return 1; }
+    out=$(_run_user_git "$user" -C "$dest" reset --hard "refs/remotes/origin/$branch" 2>&1) || {
+        LAST_GIT_ERR="$out"
+        log_git_output "$out"
+        return 1
+    }
     log_git_output "$out"
-    _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch" || return 1
+    if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
+        LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
+        return 1
+    fi
     return 0
 }
 
@@ -764,20 +1416,37 @@ clone_repo_staged() {
     local target_dir="$6"
     local dest_rel="$7"
     local shallow_mode="$8"
+    local scope="${9:-admin}"
     local depth_args=()
-    local stage_dir stage_git stage_cfg out rc tok auth_hdr effective_repo
+    local stage_dir stage_git stage_cfg out rc tok auth_hdr effective_repo vault_ssh
 
+    LAST_GIT_ERR=""
     [ "$shallow_mode" = "shallow" ] && depth_args=(--depth 1)
 
-    install -d -m 0711 -o root -g root "$STAGE_BASE" || return 1
-    stage_dir=$(mktemp -d "$STAGE_BASE/stage.$$.XXXXXX") || return 1
-    chown "root:$user_group" "$stage_dir" || { rm -rf "$stage_dir"; return 1; }
-    chmod 0750 "$stage_dir" || { rm -rf "$stage_dir"; return 1; }
+    install -d -m 0711 -o root -g root "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
+    stage_dir=$(mktemp -d "$STAGE_BASE/stage.$$.XXXXXX") || { LAST_GIT_ERR="Failed to create temporary staging directory"; return 1; }
+    chown "root:$user_group" "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory ownership"; rm -rf "$stage_dir"; return 1; }
+    chmod 0750 "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory permissions"; rm -rf "$stage_dir"; return 1; }
     stage_git="$stage_dir/repo.git"
     stage_cfg="$stage_dir/gitconfig"
 
     effective_repo="$repo"
-    if tok=$(_load_readonly_token); then
+    if [ "$scope" = "user" ]; then
+        if [[ ! "$effective_repo" =~ ^https:// ]]; then
+            LAST_GIT_ERR="User-managed mirrors require HTTPS repository URLs"
+            rm -rf "$stage_dir"
+            return 1
+        fi
+        effective_repo=$(strip_https_userinfo "$effective_repo")
+        if tok=$(_load_scope_token "user" "$user"); then
+            auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$effective_repo" "$stage_git" 9>&- 2>&1)
+            rc=$?
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$effective_repo" "$stage_git" 9>&- 2>&1)
+            rc=$?
+        fi
+    elif tok=$(_load_scope_token "admin" ""); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         effective_repo=$(strip_https_userinfo "$effective_repo")
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
@@ -786,48 +1455,385 @@ clone_repo_staged() {
         out=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$effective_repo" "$stage_git" 9>&- 2>&1)
         rc=$?
     else
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$repo" "$stage_git" 9>&- 2>&1)
-        rc=$?
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh"; then
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$repo" "$stage_git" 9>&- 2>&1)
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$repo" "$stage_git" 9>&- 2>&1)
+            rc=$?
+        fi
     fi
 
     if [ "$rc" -ne 0 ]; then
+        LAST_GIT_ERR="$out"
         rm -rf "$stage_dir"
         log_git_output "$out"
         return 1
     fi
 
     log_git_output "$out"
-    _scrub_stage_bare_repo "$stage_git" || { rm -rf "$stage_dir"; return 1; }
+    _scrub_stage_bare_repo "$stage_git" || { LAST_GIT_ERR="Failed to scrub staging bare repo metadata"; rm -rf "$stage_dir"; return 1; }
     chown -RP "root:$user_group" "$stage_git"
     chmod -R u=rwX,g=rX,o= "$stage_git"
-    _write_stage_gitconfig "$stage_cfg" "$stage_git" "$user_group" || { rm -rf "$stage_dir"; return 1; }
+    _write_stage_gitconfig "$stage_cfg" "$stage_git" "$user_group" || { LAST_GIT_ERR="Failed to write staging gitconfig"; rm -rf "$stage_dir"; return 1; }
     out=$(_run_user_local_fetch_or_clone "$user" "$stage_cfg" clone --no-local -b "$branch" "$stage_git" "$target_dir" 2>&1)
     rc=$?
     log_git_output "$out"
     rm -rf "$stage_dir"
-    [ "$rc" -eq 0 ] || return 1
+    if [ "$rc" -ne 0 ]; then
+        LAST_GIT_ERR="$out"
+        return 1
+    fi
 
     if [ -n "$dest_rel" ]; then
-        _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch" || return 1
+        if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
+            LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
+            return 1
+        fi
     fi
     return 0
 }
 
-# Argument parsing
-# Check for test mode
-if [ "$1" == "--test-email" ]; then
+audit_github_drift() {
+    command -v python3 >/dev/null 2>&1 || return 0
+    local scope_arg="${1:-${OPT_SCOPE:-all}}"
+    local check_unmirrored warn_days audit_out line payload drift_lines=""
+    check_unmirrored=$(printf '%s' "${AUDIT_UNMIRRORED_ORG_REPOS:-true}" | tr '[:upper:]' '[:lower:]')
+    warn_days="${TOKEN_EXPIRY_WARN_DAYS:-14}"
+    [[ "$warn_days" =~ ^[0-9]+$ ]] || warn_days=14
+
+    _run_drift_for_conf() {
+        local cfile="$1"
+        local tok="$2"
+        local unmirrored_flag="$3"
+        [ -f "$cfile" ] || return 0
+        [ -n "$tok" ] || return 0
+
+        audit_out=$(printf '%s\n' "$tok" | python3 - "$cfile" "${GITHUB_API_BASE:-https://api.github.com}" "$unmirrored_flag" "${AUDIT_IGNORE_REPOS:-}" "$warn_days" << 'PYEOF' 9>&-
+import datetime
+import json
+import math
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+config_path, api_base, check_unmirrored, ignore_raw, warn_days_raw = sys.argv[1:6]
+token = sys.stdin.readline().strip()
+if not token:
+    sys.exit(0)
+
+api_base = api_base.rstrip("/")
+parsed_api = urllib.parse.urlparse(api_base)
+if parsed_api.scheme != "https" and not (
+    parsed_api.scheme == "http" and parsed_api.hostname in ("127.0.0.1", "localhost")
+):
+    print("INFO|Skipping GitHub API audit: unsupported GITHUB_API_BASE scheme")
+    sys.exit(0)
+
+try:
+    warn_days = int(warn_days_raw)
+except ValueError:
+    warn_days = 14
+
+ignore_set = set(item.strip().lower() for item in re.split(r"[\s,]+", ignore_raw.strip()) if item.strip())
+
+slug_re_https = re.compile(
+    r"^https?://(?:[^/@]+@)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+slug_re_ssh = re.compile(
+    r"^git@github\.com:([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?$",
+    re.IGNORECASE,
+)
+slug_re_ssh_url = re.compile(
+    r"^ssh://(?:[^/@]+@)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+
+configured_repos = []
+seen_slugs = set()
+
+try:
+    with open(config_path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("|")
+            if len(parts) < 2:
+                continue
+            repo_url = re.sub(r"\s+", "", parts[1])
+            m = (
+                slug_re_https.match(repo_url)
+                or slug_re_ssh.match(repo_url)
+                or slug_re_ssh_url.match(repo_url)
+            )
+            if not m:
+                continue
+            owner, repo = m.group(1), m.group(2)
+            key = f"{owner}/{repo}".lower()
+            if key not in seen_slugs:
+                seen_slugs.add(key)
+                configured_repos.append((owner, repo))
+except OSError as exc:
+    print(f"INFO|Could not read {config_path} for GitHub drift audit: {exc}")
+    sys.exit(0)
+
+if not configured_repos:
+    sys.exit(0)
+
+headers = dict([
+    ("Authorization", f"Bearer {token}"),
+    ("Accept", "application/vnd.github+json"),
+    ("X-GitHub-Api-Version", "2022-11-28"),
+    ("User-Agent", "hestiacp-toolkit-github-mirror"),
+])
+
+token_expiration = None
+
+def api_get(path):
+    global token_expiration
+    url = f"{api_base}{path}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            exp = resp.headers.get("github-authentication-token-expiration")
+            if exp and not token_expiration:
+                token_expiration = exp.strip()
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(body), resp.headers
+    except urllib.error.HTTPError as err:
+        exp = err.headers.get("github-authentication-token-expiration") if err.headers else None
+        if exp and not token_expiration:
+            token_expiration = exp.strip()
+        return err.code, None, err.headers
+
+def check_token_expiry(exp_raw):
+    if not exp_raw or warn_days <= 0:
+        return
+    exp_dt = None
+    for fmt in ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M:%S %z", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            dt = datetime.datetime.strptime(exp_raw, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            exp_dt = dt.astimezone(datetime.timezone.utc)
+            break
+        except ValueError:
+            continue
+    if exp_dt is None:
+        try:
+            iso_val = exp_raw[:-1] + "+00:00" if exp_raw.endswith("Z") else exp_raw
+            dt = datetime.datetime.fromisoformat(iso_val)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            exp_dt = dt.astimezone(datetime.timezone.utc)
+        except ValueError:
+            return
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    if exp_dt <= now_utc:
+        print(f"WARN|GitHub PAT has expired ({exp_raw})")
+    else:
+        days_left = math.floor((exp_dt - now_utc).total_seconds() / 86400)
+        if days_left <= warn_days:
+            print(f"WARN|GitHub PAT expires in {days_left} day(s) ({exp_raw})")
+
+resolved_slugs = set(seen_slugs)
+orgs = []
+seen_orgs = set()
+aborted = False
+
+for owner, repo in configured_repos:
+    slug = f"{owner}/{repo}"
+    if slug.lower() in ignore_set or repo.lower() in ignore_set:
+        continue
+    q_owner = urllib.parse.quote(owner, safe="")
+    q_repo = urllib.parse.quote(repo, safe="")
+    try:
+        status, data, err_headers = api_get(f"/repos/{q_owner}/{q_repo}")
+    except Exception as exc:
+        print(f"INFO|GitHub API check skipped for '{slug}': {exc}")
+        continue
+
+    if status == 401:
+        print("WARN|GitHub API authentication failed (HTTP 401): check or renew token")
+        aborted = True
+        break
+    if status == 403 and err_headers and err_headers.get("X-RateLimit-Remaining") == "0":
+        print("WARN|GitHub API rate limit exceeded (HTTP 403); remaining drift checks skipped")
+        aborted = True
+        break
+    if status in (403, 404):
+        msg = f"GitHub API cannot access '{slug}' (HTTP {status}): verify repository name or PAT permissions"
+        print(f"WARN|{msg}")
+        print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
+        continue
+    if status != 200 or not isinstance(data, dict):
+        print(f"INFO|GitHub API returned HTTP {status} for '{slug}'")
+        continue
+
+    full_name = data.get("full_name") or slug
+    resolved_slugs.add(full_name.lower())
+    if full_name.lower() != slug.lower():
+        msg = f"Renamed or transferred: configured '{slug}' now resolves to '{full_name}'"
+        print(f"WARN|{msg}")
+        print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
+    if data.get("archived") is True:
+        msg = f"Archived repository: '{slug}' is archived on GitHub"
+        print(f"WARN|{msg}")
+        print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
+    if data.get("disabled") is True:
+        msg = f"Disabled repository: '{slug}' is disabled on GitHub"
+        print(f"WARN|{msg}")
+        print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
+
+    owner_obj = data.get("owner") or {}
+    if owner_obj.get("type") == "Organization":
+        org_login = owner_obj.get("login") or owner
+        if org_login.lower() not in seen_orgs:
+            seen_orgs.add(org_login.lower())
+            orgs.append(org_login)
+
+if not aborted and check_unmirrored == "true" and orgs:
+    for org in orgs:
+        q_org = urllib.parse.quote(org, safe="")
+        for page in range(1, 21):
+            try:
+                status, items, err_headers = api_get(f"/orgs/{q_org}/repos?per_page=100&type=all&page={page}")
+            except Exception as exc:
+                print(f"INFO|GitHub API org listing skipped for '{org}': {exc}")
+                break
+            if status == 401:
+                print("WARN|GitHub API authentication failed (HTTP 401): check or renew token")
+                aborted = True
+                break
+            if status == 403 and err_headers and err_headers.get("X-RateLimit-Remaining") == "0":
+                print("WARN|GitHub API rate limit exceeded (HTTP 403); unmirrored repo check skipped")
+                aborted = True
+                break
+            if status != 200 or not isinstance(items, list):
+                print(f"INFO|GitHub API org listing returned HTTP {status} for '{org}'")
+                break
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("archived") or item.get("fork") or item.get("disabled"):
+                    continue
+                full_name = item.get("full_name") or ""
+                name = item.get("name") or ""
+                if not full_name:
+                    continue
+                if full_name.lower() in resolved_slugs:
+                    continue
+                if full_name.lower() in ignore_set or name.lower() in ignore_set:
+                    continue
+                def_branch = item.get("default_branch") or "main"
+                print(f"WARN|Unmirrored active org repository: '{full_name}' (default branch: '{def_branch}')")
+            if len(items) < 100:
+                break
+        if aborted:
+            break
+
+check_token_expiry(token_expiration)
+PYEOF
+        ) || return 0
+
+        [ -z "$audit_out" ] && return 0
+        while IFS= read -r line; do
+            case "$line" in
+                WARN\|*)
+                    payload="${line#WARN|}"
+                    REPOS_WARNINGS+=("$payload")
+                    log "WARNING: $payload"
+                    ;;
+                DRIFT\|*)
+                    drift_lines="${drift_lines}${line#DRIFT|}"$'\n'
+                    ;;
+                INFO\|*)
+                    log "INFO: ${line#INFO|}"
+                    ;;
+            esac
+        done <<< "$audit_out"
+    }
+
+    local tok=""
+    if [ "$scope_arg" = "all" ] || [ "$scope_arg" = "admin" ]; then
+        if tok=$(_load_scope_token "admin" ""); then
+            _run_drift_for_conf "$CONFIG_FILE" "$tok" "$check_unmirrored"
+        fi
+    fi
+
+    if [ "$scope_arg" = "all" ] || [[ "$scope_arg" == user:* ]]; then
+        local allow_u
+        allow_u=$(printf '%s' "${ALLOW_USER_MIRRORS:-true}" | tr '[:upper:]' '[:lower:]')
+        if [ "$allow_u" = "true" ] && [ -d "${USER_CONF_DIR:-}" ]; then
+            local uconf uname utok
+            for uconf in "$USER_CONF_DIR"/*.conf; do
+                [ -f "$uconf" ] && [ ! -L "$uconf" ] || continue
+                uname=$(basename "$uconf" .conf)
+                if [[ "$scope_arg" == user:* ]] && [ "$uname" != "${scope_arg#user:}" ]; then
+                    continue
+                fi
+                if utok=$(_load_scope_token "user" "$uname"); then
+                    _run_drift_for_conf "$uconf" "$utok" "false"
+                fi
+            done
+        fi
+    fi
+
+    if [ -n "$drift_lines" ] && declare -F _state_record_drift >/dev/null 2>&1; then
+        _state_record_drift "$drift_lines" || true
+    fi
+    return 0
+}
+
+# Argument handling
+if [ "$OPT_TEST_EMAIL" = "true" ]; then
     log "Running in TEST EMAIL mode..."
     REPOS_SUCCESS+=("TestUser/TestRepo1: Updated successfully")
+    REPOS_WARNINGS+=("Renamed or transferred: configured 'example-org/old-repo' now resolves to 'example-org/new-repo'")
     REPOS_FAILED+=("TestUser/TestRepo2: Authentication failed")
     send_html_email "FAILED" "$ADMIN_EMAIL"
     echo "Test email sent to $ADMIN_EMAIL"
+    FATAL_HANDLED="true"
     exit 0
 fi
 
-if [ "$1" == "--force-notification" ]; then
+if [ "$OPT_FORCE_NOTIFY" = "true" ]; then
     log "Running in FORCE NOTIFICATION mode..."
     NOTIFY_ON_SUCCESS="true"
+fi
 
+if [ "$OPT_AUDIT_ONLY" = "true" ]; then
+    if [ ! -f "$CONFIG_FILE" ]; then
+        msg="ERROR: Config file $CONFIG_FILE not found."
+        log "$msg"
+        FATAL_HANDLED="true"
+        exit 1
+    fi
+    if ! _load_scope_token "admin" "" >/dev/null && [ "$OPT_SCOPE" = "admin" -o "$OPT_SCOPE" = "all" ]; then
+        msg="ERROR: No read-only token found in vault ($VAULT_DIR) or $TOKEN_FILE."
+        log "$msg"
+        FATAL_HANDLED="true"
+        exit 1
+    fi
+    log "Running GitHub Drift & Token Audit (scope=$OPT_SCOPE)..."
+    audit_github_drift "$OPT_SCOPE"
+    if [ "${#REPOS_WARNINGS[@]}" -eq 0 ]; then
+        log "GitHub Audit finished. Status: OK (0 warnings)"
+        FATAL_HANDLED="true"
+        exit 0
+    else
+        log "GitHub Audit finished. Status: WARNING (${#REPOS_WARNINGS[@]} warning(s))"
+        FATAL_HANDLED="true"
+        exit 2
+    fi
 fi
 
 if [ ! -f "$CONFIG_FILE" ]; then
@@ -842,13 +1848,23 @@ fi
 [[ "$DAILY_BACKUPS_COUNT" =~ ^[0-9]+$ ]] || DAILY_BACKUPS_COUNT=7
 [[ "$WEEKLY_BACKUPS_COUNT" =~ ^[0-9]+$ ]] || WEEKLY_BACKUPS_COUNT=4
 [[ "$MONTHLY_BACKUPS_COUNT" =~ ^[0-9]+$ ]] || MONTHLY_BACKUPS_COUNT=3
+[[ "$MAX_USER_MIRRORS" =~ ^[1-9][0-9]*$ ]] || MAX_USER_MIRRORS=10
 
-log "Starting GitHub Mirror process..."
+ALLOW_USER_MIRRORS_LOWER=$(printf '%s' "$ALLOW_USER_MIRRORS" | tr '[:upper:]' '[:lower:]')
 
-# Read config file line by line
-# Format: USER|REPO_URL|BRANCH|DESTINATION_PATH|RETENTION_MODE|RETENTION_COUNT
-while IFS='|' read -r user repo branch dest_path retention_mode retention_count || [ -n "$user" ]; do
-    # Strip whitespace/CR first so CRLF or indented comment lines are skipped cleanly
+_paths_overlap() {
+    local a="${1%/}"
+    local b="${2%/}"
+    [ "$a" = "$b" ] && return 0
+    [[ "$a" == "$b/"* ]] && return 0
+    [[ "$b" == "$a/"* ]] && return 0
+    return 1
+}
+
+MIRROR_ENTRIES=()
+ADMIN_PATH_KEYS=()
+
+while IFS='|' read -r user repo branch dest_path retention_mode retention_count raw_schedule || [ -n "$user" ]; do
     user=$(printf '%s' "$user" | tr -d '[:space:]')
     [[ -z "$user" ]] && continue
     [[ "$user" =~ ^# ]] && continue
@@ -858,17 +1874,99 @@ while IFS='|' read -r user repo branch dest_path retention_mode retention_count 
     dest_path=$(printf '%s' "$dest_path" | tr -d '[:space:]')
     retention_mode=$(printf '%s' "$retention_mode" | tr -d '[:space:]')
     retention_count=$(printf '%s' "$retention_count" | tr -d '[:space:]')
+    raw_schedule=$(printf '%s' "${raw_schedule:-}" | tr -d '[:space:]')
+    [ -z "$raw_schedule" ] && raw_schedule="inherit"
+
+    MIRROR_ENTRIES+=("admin|${user}|${repo}|${branch}|${dest_path}|${retention_mode}|${retention_count}|${raw_schedule}")
+    ADMIN_PATH_KEYS+=("${user}|${dest_path%/}")
+done < "$CONFIG_FILE"
+
+if [ "$ALLOW_USER_MIRRORS_LOWER" = "true" ] && [ -d "$USER_CONF_DIR" ]; then
+    for uconf in "$USER_CONF_DIR"/*.conf; do
+        [ -f "$uconf" ] && [ ! -L "$uconf" ] || continue
+        conf_user=$(basename "$uconf" .conf)
+        if [[ ! "$conf_user" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$conf_user" == *".."* ]]; then
+            continue
+        fi
+        u_count=0
+        while IFS='|' read -r _line_user repo branch dest_path retention_mode retention_count raw_schedule || [ -n "$_line_user" ]; do
+            _line_user=$(printf '%s' "$_line_user" | tr -d '[:space:]')
+            [[ -z "$_line_user" ]] && continue
+            [[ "$_line_user" =~ ^# ]] && continue
+
+            repo=$(printf '%s' "$repo" | tr -d '[:space:]')
+            branch=$(printf '%s' "$branch" | tr -d '[:space:]')
+            dest_path=$(printf '%s' "$dest_path" | tr -d '[:space:]')
+            retention_mode=$(printf '%s' "$retention_mode" | tr -d '[:space:]')
+            retention_count=$(printf '%s' "$retention_count" | tr -d '[:space:]')
+            raw_schedule=$(printf '%s' "${raw_schedule:-}" | tr -d '[:space:]')
+            [ -z "$raw_schedule" ] && raw_schedule="inherit"
+
+            u_count=$((u_count + 1))
+            if [ "$u_count" -gt "$MAX_USER_MIRRORS" ]; then
+                log "[user=$conf_user][scope=user] WARNING: Exceeded MAX_USER_MIRRORS ($MAX_USER_MIRRORS); skipping $(sanitize_repo_url "$repo")"
+                continue
+            fi
+
+            collision="false"
+            for apath in "${ADMIN_PATH_KEYS[@]}"; do
+                a_user="${apath%%|*}"
+                a_dest="${apath#*|}"
+                if [ "$a_user" = "$conf_user" ] && _paths_overlap "$dest_path" "$a_dest"; then
+                    collision="true"
+                    break
+                fi
+            done
+            if [ "$collision" = "true" ]; then
+                log "[user=$conf_user][scope=user] WARNING: Destination '$dest_path' collides with admin-managed mirror; skipping $(sanitize_repo_url "$repo")"
+                continue
+            fi
+
+            MIRROR_ENTRIES+=("user|${conf_user}|${repo}|${branch}|${dest_path}|${retention_mode}|${retention_count}|${raw_schedule}")
+        done < "$uconf"
+    done
+fi
+
+log "Starting GitHub Mirror process (scope=$OPT_SCOPE scheduled=$OPT_SCHEDULED_ONLY)..."
+NOW_EPOCH=$(date +%s)
+RAN_COUNT=0
+
+for entry in "${MIRROR_ENTRIES[@]}"; do
+    IFS='|' read -r scope user repo branch dest_path retention_mode retention_count raw_schedule <<< "$entry"
 
     # Default values & strict integer validation
     retention_mode=${retention_mode:-"overwrite"}
     [[ "$retention_count" =~ ^[1-9][0-9]*$ ]] || retention_count=1
     safe_repo=$(sanitize_repo_url "$repo")
+    mirror_id=$(_mirror_id "$scope" "$user" "$dest_path")
+    eff_schedule=$(_resolve_schedule "$raw_schedule")
+
+    if [ "$OPT_SCOPE" = "admin" ] && [ "$scope" != "admin" ]; then
+        continue
+    elif [[ "$OPT_SCOPE" == user:* ]]; then
+        [ "$scope" = "user" ] && [ "$user" = "${OPT_SCOPE#user:}" ] || continue
+    fi
+
+    if [ -n "$OPT_MIRROR_ID" ] && [ "$mirror_id" != "$OPT_MIRROR_ID" ]; then
+        continue
+    fi
+
+    if [ "$OPT_SCHEDULED_ONLY" = "true" ] && [ -z "$OPT_MIRROR_ID" ]; then
+        last_epoch=$(_state_get_last_run "$mirror_id")
+        if ! _is_mirror_due "$eff_schedule" "$last_epoch" "$NOW_EPOCH"; then
+            continue
+        fi
+    fi
+
+    RAN_COUNT=$((RAN_COUNT + 1))
+    log_prefix="[user=$user][scope=$scope][id=$mirror_id]"
 
     # Validate User
     if ! id "$user" >/dev/null 2>&1; then
         msg="User $user does not exist. Skipping $safe_repo."
-        log "WARNING: $msg"
+        log "$log_prefix WARNING: $msg"
         REPOS_FAILED+=("$user/$safe_repo: $msg")
+        _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
         continue
     fi
 
@@ -876,91 +1974,131 @@ while IFS='|' read -r user repo branch dest_path retention_mode retention_count 
     case "$dest_path" in
         ""|*..*|/*)
             msg="Invalid destination path '$dest_path'. Must be relative to user home without '..'."
-            log "ERROR: $msg"
+            log "$log_prefix ERROR: $msg"
             REPOS_FAILED+=("$user/$safe_repo: $msg")
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
             continue
             ;;
         conf|conf/*|.ssh|.ssh/*|backup|backup/*|tmp|tmp/*)
             msg="Invalid destination path '$dest_path'. Protected HestiaCP user subdirectories (conf, .ssh, backup, tmp) are disallowed."
-            log "ERROR: $msg"
+            log "$log_prefix ERROR: $msg"
             REPOS_FAILED+=("$user/$safe_repo: $msg")
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
             continue
             ;;
     esac
+
+    if [ "$scope" = "user" ]; then
+        case "$dest_path" in
+            git/*|web/*/private/*) ;;
+            *)
+                msg="Invalid destination path '$dest_path' for user scope (must be git/<repo> or web/<domain>/private/<repo>)."
+                log "$log_prefix ERROR: $msg"
+                REPOS_FAILED+=("$user/$safe_repo: $msg")
+                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
+                continue
+                ;;
+        esac
+        if [[ "$dest_path" == *"public_html"* ]]; then
+            msg="Invalid destination path '$dest_path': public_html is disallowed."
+            log "$log_prefix ERROR: $msg"
+            REPOS_FAILED+=("$user/$safe_repo: $msg")
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
+            continue
+        fi
+    fi
 
     USER_HOME=$(getent passwd "$user" | cut -d: -f6)
     [ -z "$USER_HOME" ] && USER_HOME="/home/$user"
     user_group=$(id -gn "$user" 2>/dev/null || echo "$user")
     BASE_DEST_PATH="${USER_HOME%/}/$dest_path"
 
-    # HestiaCP sets /home/<user> to 0751 root:root for OpenSSH SFTP chroot safety,
-    # so the unprivileged user cannot create a new top-level directory (e.g. 'git/')
-    # directly inside /home/<user>. Pre-create the 1st-level directory safely with
-    # descriptor-pinned O_NOFOLLOW as 0700 <user>:<group> when missing.
     if ! _ensure_user_top_dir "$USER_HOME" "$dest_path" "$user"; then
         msg="Failed or unsafe top-level directory for '$dest_path' in $USER_HOME"
-        log "ERROR: $msg"
+        log "$log_prefix ERROR: $msg"
         REPOS_FAILED+=("$user/$safe_repo: $msg")
+        _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
         continue
     fi
 
-    # Ensure deeper destination parent directories exist as target user
     if [ ! -d "$(dirname "$BASE_DEST_PATH")" ]; then
-        log "Creating parent directory for $user: $(dirname "$BASE_DEST_PATH")"
+        log "$log_prefix Creating parent directory for $user: $(dirname "$BASE_DEST_PATH")"
         mkdir_err=$(runuser -u "$user" -- env -i PATH="/usr/bin:/bin" mkdir -p "$(dirname "$BASE_DEST_PATH")" 9>&- 2>&1)
         if [ $? -ne 0 ]; then
             log_git_output "$mkdir_err"
             msg="Failed to create parent directory $(dirname "$BASE_DEST_PATH")"
-            log "ERROR: $msg"
+            log "$log_prefix ERROR: $msg"
             REPOS_FAILED+=("$user/$safe_repo: $msg")
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
             continue
         fi
     fi
 
-    log "Processing $safe_repo for user $user (Mode: $retention_mode)..."
-
+    log "$log_prefix Processing $safe_repo for user $user (Mode: $retention_mode, Schedule: $eff_schedule)..."
+    _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "SYNCING" "" "" "" "0" "0" ""
+    start_ts=$(date +%s)
     error_msg=""
 
     if [ "$retention_mode" == "overwrite" ]; then
-        # === OVERWRITE MODE ===
         if [ -d "$BASE_DEST_PATH/.git" ]; then
-            if sync_overwrite_existing "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$BASE_DEST_PATH" "$dest_path"; then
-                log "SUCCESS: Updated $safe_repo."
-                last_commit=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" 2>/dev/null)
-                short_hash=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%h" 2>/dev/null)
+            if sync_overwrite_existing "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$BASE_DEST_PATH" "$dest_path" "$scope"; then
+                log "$log_prefix SUCCESS: Updated $safe_repo."
+                last_commit=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" 2>/dev/null || true)
+                short_hash=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%h" 2>/dev/null || true)
+                commit_msg=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%s" 2>/dev/null | head -c 140 || true)
+                disk_bytes=$(du -sb "$BASE_DEST_PATH" 2>/dev/null | awk '{print $1}' || echo 0)
+                dur_sec=$(( $(date +%s) - start_ts ))
                 REPOS_SUCCESS+=("$user/$safe_repo (Updated: $last_commit - $short_hash)")
+                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "OK" "$short_hash" "$last_commit" "$commit_msg" "${disk_bytes:-0}" "$dur_sec" ""
             else
+                err_detail=$(_summarize_git_err "$LAST_GIT_ERR")
                 error_msg="Failed to update $safe_repo"
-                log "ERROR: $error_msg"
+                [ -n "$err_detail" ] && error_msg="$error_msg ($err_detail)"
+                log "$log_prefix ERROR: $error_msg"
+                dur_sec=$(( $(date +%s) - start_ts ))
+                disk_bytes=$(du -sb "$BASE_DEST_PATH" 2>/dev/null | awk '{print $1}' || echo 0)
                 REPOS_FAILED+=("$user/$safe_repo: $error_msg")
+                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "${disk_bytes:-0}" "$dur_sec" "$error_msg"
             fi
         else
-            log "Cloning $safe_repo into $BASE_DEST_PATH..."
-            if clone_repo_staged "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$BASE_DEST_PATH" "$dest_path" "full"; then
-                log "SUCCESS: Cloned $safe_repo."
-                last_commit=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" 2>/dev/null)
-                short_hash=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%h" 2>/dev/null)
+            log "$log_prefix Cloning $safe_repo into $BASE_DEST_PATH..."
+            if clone_repo_staged "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$BASE_DEST_PATH" "$dest_path" "full" "$scope"; then
+                log "$log_prefix SUCCESS: Cloned $safe_repo."
+                last_commit=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" 2>/dev/null || true)
+                short_hash=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%h" 2>/dev/null || true)
+                commit_msg=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%s" 2>/dev/null | head -c 140 || true)
+                disk_bytes=$(du -sb "$BASE_DEST_PATH" 2>/dev/null | awk '{print $1}' || echo 0)
+                dur_sec=$(( $(date +%s) - start_ts ))
                 REPOS_SUCCESS+=("$user/$safe_repo (Cloned: $last_commit - $short_hash)")
+                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "OK" "$short_hash" "$last_commit" "$commit_msg" "${disk_bytes:-0}" "$dur_sec" ""
             else
+                err_detail=$(_summarize_git_err "$LAST_GIT_ERR")
                 error_msg="Failed to clone $safe_repo"
-                log "ERROR: $error_msg"
+                [ -n "$err_detail" ] && error_msg="$error_msg ($err_detail)"
+                log "$log_prefix ERROR: $error_msg"
+                dur_sec=$(( $(date +%s) - start_ts ))
                 REPOS_FAILED+=("$user/$safe_repo: $error_msg")
+                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "$dur_sec" "$error_msg"
             fi
         fi
 
     elif [ "$retention_mode" == "versioned" ] || [ "$retention_mode" == "backup" ]; then
-        # === BACKUP / VERSIONED MODE ===
         TIMESTAMP=$(date '+%Y%m%d_%H%M%S')
         VERSION_DIR="${BASE_DEST_PATH}_${TIMESTAMP}"
         VERSION_REL="${dest_path}_${TIMESTAMP}"
-        
-        log "Cloning new version into $VERSION_DIR..."
-        if clone_repo_staged "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$VERSION_DIR" "$VERSION_REL" "shallow"; then
-            log "SUCCESS: Cloned version $TIMESTAMP."
+
+        log "$log_prefix Cloning new version into $VERSION_DIR..."
+        if clone_repo_staged "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$VERSION_DIR" "$VERSION_REL" "shallow" "$scope"; then
+            log "$log_prefix SUCCESS: Cloned version $TIMESTAMP."
+            last_commit=$(_run_user_git "$user" -C "$VERSION_DIR" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" 2>/dev/null || true)
+            short_hash=$(_run_user_git "$user" -C "$VERSION_DIR" log -1 --no-show-signature --format="%h" 2>/dev/null || true)
+            commit_msg=$(_run_user_git "$user" -C "$VERSION_DIR" log -1 --no-show-signature --format="%s" 2>/dev/null | head -c 140 || true)
             runuser -u "$user" -- env -i PATH="/usr/bin:/bin" rm -rf "$VERSION_DIR/.git" 9>&-
+            disk_bytes=$(du -sb "$VERSION_DIR" 2>/dev/null | awk '{print $1}' || echo 0)
+            dur_sec=$(( $(date +%s) - start_ts ))
             REPOS_SUCCESS+=("$user/$safe_repo (Backup)")
-            
-            # Match ONLY exact <basename>_YYYYMMDD_HHMMSS directories (never unrelated prefix siblings)
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "OK" "$short_hash" "$last_commit" "$commit_msg" "${disk_bytes:-0}" "$dur_sec" ""
+
             dest_parent=$(dirname "${BASE_DEST_PATH}_x")
             dest_base=$(basename "$BASE_DEST_PATH")
             BACKUPS=()
@@ -974,11 +2112,8 @@ while IFS='|' read -r user repo branch dest_path retention_mode retention_count 
                 fi
             done < <(find "$dest_parent" -mindepth 1 -maxdepth 1 -type d -name "${dest_base}_*" -print0 2>/dev/null | sort -z)
 
-            # --- Retention Cleanup Logic ---
             if [ "$retention_mode" == "backup" ]; then
-                # SMART RETENTION (Daily/Weekly/Monthly — latest snapshot per bucket)
-                log "Running smart retention cleanup..."
-                
+                log "$log_prefix Running smart retention cleanup..."
                 CURRENT_DATE_SEC=$(date +%s)
                 eff_daily_enabled="$ENABLE_DAILY_BACKUPS"
                 eff_daily_count="$DAILY_BACKUPS_COUNT"
@@ -987,68 +2122,56 @@ while IFS='|' read -r user repo branch dest_path retention_mode retention_count 
                     if [ "$retention_count" -gt 1 ]; then
                         eff_daily_count="$retention_count"
                     fi
-                    log "No smart retention tier enabled in settings; defaulting to daily retention (${eff_daily_count} days)."
+                    log "$log_prefix No smart retention tier enabled in settings; defaulting to daily retention (${eff_daily_count} days)."
                 fi
-                
-                # Always keep the newly created backup snapshot
+
                 declare -A KEEP_LIST=()
                 declare -A SEEN_DAILY=()
                 declare -A SEEN_WEEKLY=()
                 declare -A SEEN_MONTHLY=()
                 KEEP_LIST["$VERSION_DIR"]=1
-                
-                # Iterate newest-to-oldest so each daily/weekly/monthly slot keeps only the freshest snapshot
+
                 for (( b_idx=${#BACKUPS[@]}-1; b_idx>=0; b_idx-- )); do
                     backup="${BACKUPS[$b_idx]}"
                     dirname=$(basename "$backup")
                     suffix="${dirname#"${dest_base}_"}"
                     date_str="${suffix%%_*}"
-                    
+
                     if [ -z "$date_str" ]; then continue; fi
-                    
-                    # Calculate age in days
                     backup_date_sec=$(date -d "$date_str" +%s 2>/dev/null)
                     if [ -z "$backup_date_sec" ]; then continue; fi
-                    
+
                     age_days=$(( (CURRENT_DATE_SEC - backup_date_sec) / 86400 ))
-                    day_of_week=$(date -d "$date_str" +%u) # 1=Monday, 7=Sunday
-                    day_of_month=$(date -d "$date_str" +%-d) # 1-31 (no leading zero)
+                    day_of_week=$(date -d "$date_str" +%u)
+                    day_of_month=$(date -d "$date_str" +%-d)
                     month_key="${date_str:0:6}"
-                    
-                    # DAILY RETENTION (1 snapshot per calendar day)
+
                     if [ "$eff_daily_enabled" == "true" ] && [ "$age_days" -lt "$eff_daily_count" ] && [ -z "${SEEN_DAILY["$date_str"]}" ]; then
                         SEEN_DAILY["$date_str"]=1
                         KEEP_LIST["$backup"]=1
-                        log "Keeping DAILY backup: $dirname (Age: $age_days days)"
+                        log "$log_prefix Keeping DAILY backup: $dirname (Age: $age_days days)"
                     fi
-                    
-                    # WEEKLY RETENTION (1 Sunday snapshot per calendar Sunday)
                     if [ "$ENABLE_WEEKLY_BACKUPS" == "true" ] && [ "$day_of_week" -eq 7 ] && [ "$age_days" -lt $((WEEKLY_BACKUPS_COUNT * 7)) ] && [ -z "${SEEN_WEEKLY["$date_str"]}" ]; then
                         SEEN_WEEKLY["$date_str"]=1
                         KEEP_LIST["$backup"]=1
-                        log "Keeping WEEKLY backup: $dirname (Sunday)"
+                        log "$log_prefix Keeping WEEKLY backup: $dirname (Sunday)"
                     fi
-                    
-                    # MONTHLY RETENTION (1 1st-of-month snapshot per month)
                     if [ "$ENABLE_MONTHLY_BACKUPS" == "true" ] && [ "$day_of_month" -eq 1 ] && [ "$age_days" -lt $((MONTHLY_BACKUPS_COUNT * 31)) ] && [ -z "${SEEN_MONTHLY["$month_key"]}" ]; then
                         SEEN_MONTHLY["$month_key"]=1
                         KEEP_LIST["$backup"]=1
-                        log "Keeping MONTHLY backup: $dirname (1st of Month)"
+                        log "$log_prefix Keeping MONTHLY backup: $dirname (1st of Month)"
                     fi
                 done
-                
-                # Cleanup phase
+
                 for backup in "${BACKUPS[@]}"; do
                     if [ -z "${KEEP_LIST["$backup"]}" ]; then
-                        log "Deleting old backup: $(basename "$backup")"
+                        log "$log_prefix Deleting old backup: $(basename "$backup")"
                         runuser -u "$user" -- env -i PATH="/usr/bin:/bin" rm -rf "$backup" 9>&-
                     fi
                 done
                 unset KEEP_LIST SEEN_DAILY SEEN_WEEKLY SEEN_MONTHLY
-                
             else
-                # SIMPLE RETENTION (Keep last N exact timestamped directories)
-                log "Cleaning up old versions (keeping last $retention_count)..."
+                log "$log_prefix Cleaning up old versions (keeping last $retention_count)..."
                 total_versions=${#BACKUPS[@]}
                 if [ "$total_versions" -gt "$retention_count" ]; then
                     prune_until=$((total_versions - retention_count))
@@ -1058,38 +2181,66 @@ while IFS='|' read -r user repo branch dest_path retention_mode retention_count 
                 fi
             fi
         else
+            err_detail=$(_summarize_git_err "$LAST_GIT_ERR")
             error_msg="Failed to clone version $TIMESTAMP"
-            log "ERROR: $error_msg"
+            [ -n "$err_detail" ] && error_msg="$error_msg ($err_detail)"
+            log "$log_prefix ERROR: $error_msg"
+            dur_sec=$(( $(date +%s) - start_ts ))
             REPOS_FAILED+=("$user/$safe_repo: $error_msg")
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "$dur_sec" "$error_msg"
         fi
     fi
 
-done < "$CONFIG_FILE"
+done
+
+if [ "$OPT_SCHEDULED_ONLY" = "true" ] && [ "$RAN_COUNT" -eq 0 ]; then
+    log "Scheduled check finished: 0 mirrors due."
+    FATAL_HANDLED="true"
+    exit 0
+fi
+
+[[ "$TOKEN_EXPIRY_WARN_DAYS" =~ ^[0-9]+$ ]] || TOKEN_EXPIRY_WARN_DAYS=14
+GITHUB_API_AUDIT_LOWER=$(printf '%s' "$GITHUB_API_AUDIT" | tr '[:upper:]' '[:lower:]')
+if [ "$GITHUB_API_AUDIT_LOWER" = "true" ] && [ -z "$OPT_MIRROR_ID" ]; then
+    audit_github_drift "$OPT_SCOPE" || true
+fi
 
 # Determine final status
-if [ ${#REPOS_FAILED[@]} -eq 0 ]; then
-    FINAL_STATUS="SUCCESS"
-else
+if [ ${#REPOS_FAILED[@]} -ne 0 ]; then
     FINAL_STATUS="FAILED"
+elif [ ${#REPOS_WARNINGS[@]} -ne 0 ]; then
+    FINAL_STATUS="WARNING"
+else
+    FINAL_STATUS="SUCCESS"
 fi
 
 log "GitHub Mirror process finished. Status: $FINAL_STATUS"
 
 if [ "$FINAL_STATUS" = "SUCCESS" ]; then
     log_event "$OK" "GitHub Mirror Process Completed"
+elif [ "$FINAL_STATUS" = "WARNING" ]; then
+    log_event "$OK" "GitHub Mirror Process Completed with Warnings"
 else
     log_event "$E_UPDATE" "GitHub Mirror Process Completed with Failures"
 fi
 
-# Send email report
-if [ -n "$ADMIN_EMAIL" ]; then
-    # Convert NOTIFY_ON_SUCCESS to lowercase for reliable comparison
-    NOTIFY_ON_SUCCESS_LOWER=$(echo "$NOTIFY_ON_SUCCESS" | tr '[:upper:]' '[:lower:]')
-    
-    if [ "$FINAL_STATUS" = "FAILED" ] || [ "$NOTIFY_ON_SUCCESS_LOWER" = "true" ]; then
+# Send email report (skip email on single-mirror manual UI triggers unless failed)
+if [ -n "$ADMIN_EMAIL" ] && { [ -z "$OPT_MIRROR_ID" ] || [ "$FINAL_STATUS" = "FAILED" ]; }; then
+    NOTIFY_ON_SUCCESS_LOWER=$(printf '%s' "$NOTIFY_ON_SUCCESS" | tr '[:upper:]' '[:lower:]')
+    NOTIFY_ON_WARNINGS_LOWER=$(printf '%s' "$NOTIFY_ON_WARNINGS" | tr '[:upper:]' '[:lower:]')
+
+    if [ "$FINAL_STATUS" = "FAILED" ] || \
+       { [ "$FINAL_STATUS" = "WARNING" ] && [ "$NOTIFY_ON_WARNINGS_LOWER" = "true" ]; } || \
+       [ "$NOTIFY_ON_SUCCESS_LOWER" = "true" ]; then
         log "Sending email report to $ADMIN_EMAIL..."
         send_html_email "$FINAL_STATUS" "$ADMIN_EMAIL"
     else
-        log "Skipping email report (Success and NOTIFY_ON_SUCCESS=$NOTIFY_ON_SUCCESS)"
+        log "Skipping email report (Status=$FINAL_STATUS, NOTIFY_ON_SUCCESS=$NOTIFY_ON_SUCCESS, NOTIFY_ON_WARNINGS=$NOTIFY_ON_WARNINGS)"
     fi
 fi
+
+FATAL_HANDLED="true"
+if [ "$FINAL_STATUS" = "FAILED" ]; then
+    exit 1
+fi
+exit 0
