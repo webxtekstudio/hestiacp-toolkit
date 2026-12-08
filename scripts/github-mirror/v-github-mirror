@@ -834,23 +834,24 @@ _state_record_drift() {
     local drift_json_lines="$1"
     command -v python3 >/dev/null 2>&1 || return 0
     [ -f "$STATE_FILE" ] || return 0
-    printf '%s\n' "$drift_json_lines" | python3 - "$STATE_FILE" << 'PYEOF' 9>&- 2>/dev/null || true
+    python3 - "$STATE_FILE" 3<<< "$drift_json_lines" << 'PYEOF' 9>&- 2>/dev/null || true
 import fcntl, json, os, secrets, sys
 
 sfile = sys.argv[1]
 by_slug = {}
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    try:
-        item = json.loads(line)
-    except Exception:
-        continue
-    slug = (item.get("slug") or "").lower()
-    msg = item.get("msg") or ""
-    if slug and msg:
-        by_slug.setdefault(slug, []).append(msg)
+with os.fdopen(3, "r", encoding="utf-8") as _drift_fh:
+    for raw in _drift_fh:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except Exception:
+            continue
+        slug = (item.get("slug") or "").lower()
+        msg = item.get("msg") or ""
+        if slug and msg:
+            by_slug.setdefault(slug, []).append(msg)
 
 state_dir = os.path.dirname(sfile)
 lock_path = os.path.join(state_dir, ".state.lock")
@@ -1511,10 +1512,11 @@ audit_github_drift() {
         [ -f "$cfile" ] || return 0
         [ -n "$tok" ] || return 0
 
-        audit_out=$(printf '%s\n' "$tok" | python3 - "$cfile" "${GITHUB_API_BASE:-https://api.github.com}" "$unmirrored_flag" "${AUDIT_IGNORE_REPOS:-}" "$warn_days" << 'PYEOF' 9>&-
+        audit_out=$(python3 - "$cfile" "${GITHUB_API_BASE:-https://api.github.com}" "$unmirrored_flag" "${AUDIT_IGNORE_REPOS:-}" "$warn_days" 3<<< "$tok" << 'PYEOF' 9>&-
 import datetime
 import json
 import math
+import os
 import re
 import sys
 import urllib.error
@@ -1522,7 +1524,8 @@ import urllib.parse
 import urllib.request
 
 config_path, api_base, check_unmirrored, ignore_raw, warn_days_raw = sys.argv[1:6]
-token = sys.stdin.readline().strip()
+with os.fdopen(3, "r", encoding="utf-8") as _tok_fh:
+    token = _tok_fh.readline().strip()
 if not token:
     sys.exit(0)
 

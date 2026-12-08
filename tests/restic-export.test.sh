@@ -327,7 +327,7 @@ grep -q 'v-delete-user-backup-restic' "$HESTIA/web/delete/backup/incremental/ind
 [ -f "$HESTIA/web/templates/pages/list_backup_incremental.php.original" ]
 grep -q '/delete/backup/incremental/' "$HESTIA/web/templates/pages/list_backup_incremental.php"
 grep -q 'fa-trash icon-red' "$HESTIA/web/templates/pages/list_backup_incremental.php"
-grep -q 'hestia-restic-inc-ctrl-v3' "$HESTIA/web/list/backup/incremental/index.php"
+grep -q 'hestia-restic-inc-ctrl-v4' "$HESTIA/web/list/backup/incremental/index.php"
 grep -q '\$panel\[\$user_plain\]' "$HESTIA/web/list/backup/incremental/index.php"
 grep -q 'no-cache' "$HESTIA/web/list/backup/incremental/index.php"
 echo 'PASS: web UI patch installs hardened download/delete endpoints, trash action, instant search JS, and refreshed controller'

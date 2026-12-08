@@ -69,7 +69,7 @@
       "source": "scripts/github-mirror/v-github-mirror",
       "destRelativeToHestia": "bin/v-github-mirror",
       "module": "github-mirror",
-      "sha256": "4513ea7c278819c40c2613580feee5c0b6e950555b11ca0ce41bc96483f112f7",
+      "sha256": "c053e43d018e818b5886ae1e3607fa81de77777d79081646fa757d309cb58c48",
       "executable": true,
       "optional": false
     },
