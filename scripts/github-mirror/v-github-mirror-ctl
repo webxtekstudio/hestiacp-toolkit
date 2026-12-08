@@ -430,8 +430,12 @@ def format_conf_line(item: dict) -> str:
 
 
 def write_conf_file(path: str, items: list[dict], header: str) -> None:
-    parent = os.path.dirname(path) or "/etc"
-    os.makedirs(parent, mode=0o700, exist_ok=True)
+    parent = os.path.normpath(os.path.dirname(path) or "/etc")
+    if not os.path.isdir(parent):
+        if parent == os.path.normpath(USER_CONF_DIR):
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        else:
+            os.makedirs(parent, exist_ok=True)
     lines = [header.rstrip(), ""] + [format_conf_line(i) for i in items]
     content = ("\n".join(lines).rstrip() + "\n").encode("utf-8")
     tmp_path = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}")

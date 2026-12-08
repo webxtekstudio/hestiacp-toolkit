@@ -557,6 +557,42 @@ EOF
         fi
     fi
 
+    if command -v python3 >/dev/null 2>&1; then
+        GM_PERM_TEST_DIR="$GM_TEST_DIR/vault_perm_test"
+        mkdir -p "$GM_PERM_TEST_DIR/fake_etc"
+        if python3 - "$REPO_ROOT/scripts/github-mirror/lib/vault.py" "$GM_PERM_TEST_DIR" << 'PYEOF'
+import importlib.util, os, stat, sys
+vpath, tdir = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("gm_vault_perm", vpath)
+v = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(v)
+
+fake_etc = os.path.join(tdir, "fake_etc")
+os.chmod(fake_etc, 0o755)
+mirror_d = os.path.join(fake_etc, "hestiacp-github-mirror.d")
+vault_d = os.path.join(mirror_d, "vault")
+
+v._ensure_secure_dir(mirror_d)
+v._ensure_secure_dir(vault_d)
+
+assert stat.S_IMODE(os.lstat(fake_etc).st_mode) == 0o755, f"Parent mode modified: {oct(stat.S_IMODE(os.lstat(fake_etc).st_mode))}"
+assert stat.S_IMODE(os.lstat(mirror_d).st_mode) == 0o700
+assert stat.S_IMODE(os.lstat(vault_d).st_mode) == 0o700
+
+for sys_dir in ("/", "/etc", "/var", "/usr", "/home", "/opt", "/tmp", "/run"):
+    try:
+        v._ensure_secure_dir(sys_dir)
+        raise AssertionError(f"Expected VaultError for protected system directory: {sys_dir}")
+    except v.VaultError:
+        pass
+PYEOF
+        then
+            pass "vault.py _ensure_secure_dir preserves parent 0755 permissions and refuses system directories"
+        else
+            fail "vault.py parent permission / system directory regression test failed"
+        fi
+    fi
+
     if command -v openssl >/dev/null 2>&1; then
         GM_VAULT_TEST_DIR="$GM_TEST_DIR/vault_test"
         mkdir -p "$GM_VAULT_TEST_DIR"

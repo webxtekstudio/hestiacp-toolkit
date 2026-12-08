@@ -27,6 +27,29 @@ DEFAULT_LEGACY_ADMIN_TOKEN_FILE = "/etc/hestiacp-github-mirror.token"
 _USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ENVELOPE_VERSION = 1
 _ENVELOPE_ALG = "aes-256-cbc-pbkdf2-hmac-sha256"
+_PROTECTED_SYSTEM_DIRS = frozenset({
+    "/",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/home",
+    "/lib",
+    "/lib64",
+    "/opt",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/srv",
+    "/sys",
+    "/tmp",
+    "/usr",
+    "/usr/local",
+    "/var",
+    "/var/lib",
+    "/var/log",
+})
 
 
 class VaultError(Exception):
@@ -53,23 +76,23 @@ def _validate_slot(scope: str, user: str | None = None) -> str:
 
 
 def _ensure_secure_dir(dir_path: str) -> None:
-    _check_safe_path_no_symlink(dir_path)
-    parent = os.path.dirname(dir_path)
-    if parent:
+    norm = os.path.normpath(dir_path)
+    if norm in _PROTECTED_SYSTEM_DIRS:
+        raise VaultError(f"Refusing to modify permissions on system directory: {norm}")
+    _check_safe_path_no_symlink(norm)
+    parent = os.path.dirname(norm)
+    if parent and parent != norm:
         _check_safe_path_no_symlink(parent)
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-    os.makedirs(dir_path, mode=0o700, exist_ok=True)
-    _check_safe_path_no_symlink(dir_path)
-    st = os.lstat(dir_path)
+        if not os.path.exists(parent):
+            os.makedirs(parent, exist_ok=True)
+    os.makedirs(norm, mode=0o700, exist_ok=True)
+    _check_safe_path_no_symlink(norm)
+    st = os.lstat(norm)
     if not stat.S_ISDIR(st.st_mode):
-        raise VaultError(f"Vault path is not a directory: {dir_path}")
+        raise VaultError(f"Vault path is not a directory: {norm}")
     if os.geteuid() == 0 and st.st_uid != 0:
-        os.chown(dir_path, 0, 0)
-    os.chmod(dir_path, 0o700)
+        os.chown(norm, 0, 0)
+    os.chmod(norm, 0o700)
 
 
 def _check_file_ownership_and_mode(path: str, allowed_modes: tuple[int, ...] = (0o400, 0o600)) -> None:
@@ -89,11 +112,11 @@ def ensure_master_key(
     vault_dir: str = DEFAULT_VAULT_DIR,
 ) -> bytes:
     """Return the 32-byte vault master key, creating it atomically if absent."""
-    _ensure_secure_dir(vault_dir)
     _check_safe_path_no_symlink(master_key_file)
     key_parent = os.path.dirname(master_key_file)
     if key_parent:
         _ensure_secure_dir(key_parent)
+    _ensure_secure_dir(vault_dir)
 
     if os.path.exists(master_key_file):
         _check_file_ownership_and_mode(master_key_file, (0o400, 0o600))
