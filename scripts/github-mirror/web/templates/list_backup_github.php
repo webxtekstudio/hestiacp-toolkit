@@ -32,6 +32,26 @@ $gm_pat_configured = !empty($gm_vault_active["has_pat"]);
 $gm_ssh_configured = !empty($gm_vault_active["has_ssh_key"]);
 $gm_selected_theme = !empty($_SESSION["userTheme"]) ? (string) $_SESSION["userTheme"] : (string) ($_SESSION["THEME"] ?? "default");
 $gm_theme_class = ($gm_selected_theme === "dark") ? "gm-theme-dark" : "gm-theme-light";
+$gm_selected_account = $gm_is_admin ? (string) ($gm_data["selectedAccount"] ?? "") : "";
+$gm_account_counts = [];
+foreach ($gm_mirrors as $gm_m_item) {
+	$gm_acc_name = trim((string) ($gm_m_item["user"] ?? ""));
+	if ($gm_acc_name !== "") {
+		$gm_account_counts[$gm_acc_name] = ($gm_account_counts[$gm_acc_name] ?? 0) + 1;
+	}
+}
+ksort($gm_account_counts, SORT_NATURAL | SORT_FLAG_CASE);
+if ($gm_selected_account !== "" && !array_key_exists($gm_selected_account, $gm_account_counts)) {
+	foreach ($gm_account_counts as $gm_acc_key => $_unused_cnt) {
+		if (strcasecmp($gm_selected_account, $gm_acc_key) === 0) {
+			$gm_selected_account = $gm_acc_key;
+			break;
+		}
+	}
+	if (!array_key_exists($gm_selected_account, $gm_account_counts)) {
+		$gm_selected_account = "";
+	}
+}
 
 function gm_fmt_bytes_parts($bytes): array {
 	$b = (int) $bytes;
@@ -91,7 +111,7 @@ function gm_info_btn(string $text): string {
 		tohtml($text) .
 		'" aria-label="' .
 		tohtml(_("Information")) .
-		'"><i class="fas fa-circle-info"></i></button>';
+		'"><span class="gm-info-glyph" aria-hidden="true">i</span></button>';
 }
 
 $gm_def_sched = strtolower(trim((string) ($gm_settings["default_schedule"] ?? "daily")));
@@ -460,25 +480,118 @@ dialog.modal.gm-modal.gm-theme-light {
 .gm-theme-light .gm-log-pre {
 	background: rgba(0, 0, 0, 0.04);
 }
+#gm-mirrors-table .units-table-header .units-table-cell {
+	white-space: nowrap;
+	vertical-align: middle;
+}
+.gm-th-label {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 5px;
+	white-space: nowrap;
+	line-height: 1.2;
+}
 .gm-info-btn {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	background: transparent;
-	border: 0;
-	padding: 0 3px;
+	flex: none;
+	width: 14px;
+	height: 14px;
+	padding: 0;
 	margin-left: 4px;
-	font-size: 0.85em;
-	color: var(--color-text-link, #4fabe9);
-	opacity: 0.78;
-	cursor: pointer;
+	border-radius: 50%;
+	border: 1px solid currentColor;
+	background: transparent;
+	color: inherit;
+	font-family: inherit;
+	font-size: 9px;
+	font-weight: 700;
+	font-style: normal;
+	line-height: 1;
+	opacity: 0.48;
+	cursor: help;
 	vertical-align: middle;
+	transition: opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.gm-th-label .gm-info-btn {
+	margin-left: 0;
 }
 .gm-info-btn:hover,
-.gm-info-btn:focus-visible {
-	opacity: 1;
-	color: var(--color-text-link-hover, #ff3478);
+.gm-info-btn:focus-visible,
+.gm-info-btn.is-active {
+	opacity: 0.95;
+	color: var(--color-text-link, #4fabe9);
+	border-color: var(--color-text-link, #4fabe9);
 	outline: none;
+}
+.gm-info-glyph {
+	display: block;
+	line-height: 1;
+	transform: translateY(-0.25px);
+}
+.gm-account-filter-bar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin: 12px 20px 10px;
+}
+@media (min-width: 1024px) {
+	.gm-account-filter-bar {
+		margin: 12px 0 10px;
+	}
+}
+.gm-account-filter-label {
+	font-size: 0.78rem;
+	font-weight: 600;
+	opacity: 0.68;
+	margin-right: 4px;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+}
+.gm-account-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 4px 10px;
+	border-radius: 999px;
+	border: 1px solid rgba(128, 128, 128, 0.30);
+	background: transparent;
+	color: inherit;
+	font-size: 0.78rem;
+	font-weight: 600;
+	line-height: 1.3;
+	cursor: pointer;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.gm-account-pill:hover,
+.gm-account-pill:focus-visible {
+	border-color: var(--color-text-link, #4fabe9);
+	color: var(--color-text-link, #4fabe9);
+	outline: none;
+}
+.gm-account-pill.is-active {
+	background: rgba(79, 171, 233, 0.14);
+	border-color: var(--color-text-link, #4fabe9);
+	color: var(--color-text-link, #4fabe9);
+}
+.gm-account-pill-count {
+	font-size: 0.72rem;
+	font-weight: 600;
+	opacity: 0.75;
+	padding: 0 5px;
+	border-radius: 999px;
+	background: rgba(128, 128, 128, 0.16);
+}
+.gm-account-pill.is-active .gm-account-pill-count {
+	background: rgba(79, 171, 233, 0.22);
+	opacity: 1;
+}
+.gm-mirror-row.gm-row-hidden {
+	display: none !important;
 }
 .gm-info-pop {
 	position: fixed;
@@ -613,6 +726,9 @@ dialog.modal.gm-modal.gm-theme-light {
 			<div class="toolbar-search">
 				<form action="/list/backup/github/" method="get">
 					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+					<?php if ($gm_is_admin) { ?>
+						<input type="hidden" name="account" id="gm-search-account" value="<?= tohtml($gm_selected_account) ?>">
+					<?php } ?>
 					<input type="search" class="form-control js-search-input" name="q" value="<?= tohtml((string) ($_GET["q"] ?? "")) ?>" title="<?= tohtml(_("Search")) ?>">
 					<button type="submit" class="toolbar-input-submit" title="<?= tohtml(_("Search")) ?>">
 						<i class="fas fa-magnifying-glass"></i>
@@ -671,6 +787,24 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 	<?php } ?>
 
+	<?php if ($gm_is_admin && count($gm_account_counts) > 1) { ?>
+		<div class="gm-account-filter-bar" id="gm-account-filter-bar" role="group" aria-label="<?= tohtml(_("Filter by account")) ?>">
+			<span class="gm-account-filter-label"><i class="fas fa-filter"></i><?= tohtml(_("Account")) ?>:</span>
+			<button type="button" class="gm-account-pill <?= $gm_selected_account === "" ? "is-active" : "" ?>" data-account="" aria-pressed="<?= $gm_selected_account === "" ? "true" : "false" ?>">
+				<span><?= tohtml(_("All")) ?></span>
+				<span class="gm-account-pill-count"><?= tohtml((string) count($gm_mirrors)) ?></span>
+			</button>
+			<?php foreach ($gm_account_counts as $gm_acc_name => $gm_acc_cnt) {
+				$gm_acc_active = (strcasecmp($gm_selected_account, $gm_acc_name) === 0);
+			?>
+				<button type="button" class="gm-account-pill <?= $gm_acc_active ? "is-active" : "" ?>" data-account="<?= tohtml(strtolower($gm_acc_name)) ?>" data-account-label="<?= tohtml($gm_acc_name) ?>" aria-pressed="<?= $gm_acc_active ? "true" : "false" ?>">
+					<span><?= tohtml($gm_acc_name) ?></span>
+					<span class="gm-account-pill-count"><?= tohtml((string) $gm_acc_cnt) ?></span>
+				</button>
+			<?php } ?>
+		</div>
+	<?php } ?>
+
 	<div class="units-table js-units-container" id="gm-mirrors-table">
 		<div class="units-table-header">
 			<div class="units-table-cell">
@@ -678,17 +812,22 @@ dialog.modal.gm-modal.gm-theme-light {
 			</div>
 			<div class="units-table-cell"><?= tohtml(_("Repository")) ?></div>
 			<div class="units-table-cell"></div>
-			<div class="units-table-cell u-text-center"><?= tohtml(_("Account")) ?><?= gm_info_btn(_("Target HestiaCP user storing the private mirror under /home/<user>/. Shield = admin-managed (read-only to users); Person = user-managed.")) ?></div>
-			<div class="units-table-cell u-text-center"><?= tohtml(_("Last Pull")) ?></div>
-			<div class="units-table-cell u-text-center"><?= tohtml(_("Schedule")) ?><?= gm_info_btn(_("Sync frequency for this mirror: uses global Default Schedule unless overridden with a preset, Manual on-demand, or Custom cron expression.")) ?></div>
-			<div class="units-table-cell u-text-center"><?= tohtml(_("Size")) ?></div>
-			<div class="units-table-cell u-text-center"><?= tohtml(_("Status")) ?><?= gm_info_btn(_("OK = synced cleanly; Warning = GitHub API drift or PAT expiry alert; Error = git failure (triggers alert email); Syncing = running in background.")) ?></div>
+			<div class="units-table-cell u-text-center"><span class="gm-th-label"><?= tohtml(_("Account")) ?><?= gm_info_btn(_("Target HestiaCP user storing the private mirror under /home/<user>/. Shield = admin-managed (read-only to users); Person = user-managed.")) ?></span></div>
+			<div class="units-table-cell u-text-center"><span class="gm-th-label"><?= tohtml(_("Last Pull")) ?></span></div>
+			<div class="units-table-cell u-text-center"><span class="gm-th-label"><?= tohtml(_("Schedule")) ?><?= gm_info_btn(_("Sync frequency for this mirror: uses global Default Schedule unless overridden with a preset, Manual on-demand, or Custom cron expression.")) ?></span></div>
+			<div class="units-table-cell u-text-center"><span class="gm-th-label"><?= tohtml(_("Size")) ?></span></div>
+			<div class="units-table-cell u-text-center"><span class="gm-th-label"><?= tohtml(_("Status")) ?><?= gm_info_btn(_("OK = synced cleanly; Warning = GitHub API drift or PAT expiry alert; Error = git failure (triggers alert email); Syncing = running in background.")) ?></span></div>
 		</div>
 
 		<?php
 		$i = 0;
+		$gm_visible_count = 0;
 		foreach ($gm_mirrors as $m) {
 			$i++;
+			$gm_row_hidden = ($gm_selected_account !== "" && strcasecmp((string) ($m["user"] ?? ""), $gm_selected_account) !== 0);
+			if (!$gm_row_hidden) {
+				$gm_visible_count++;
+			}
 			$st = (string) ($m["status"] ?? "PENDING");
 			$is_admin_managed = (($m["managed_by"] ?? "admin") === "admin");
 			$can_edit = !$gm_read_only && !empty($m["can_edit"]);
@@ -720,7 +859,7 @@ dialog.modal.gm-modal.gm-theme-light {
 				$st_title = _("Pending");
 			}
 		?>
-			<div class="units-table-row js-unit gm-mirror-row"
+			<div class="units-table-row js-unit gm-mirror-row<?= $gm_row_hidden ? " gm-row-hidden" : "" ?>"
 				data-id="<?= tohtml((string) $m["id"]) ?>"
 				data-sort-user="<?= tohtml(strtolower((string) $m["user"])) ?>"
 				data-sort-name="<?= tohtml(strtolower((string) ($m["slug"] ?: $m["repo_url"]))) ?>"
@@ -857,8 +996,11 @@ dialog.modal.gm-modal.gm-theme-light {
 	</div>
 
 	<div class="units-table-footer">
-		<p>
-			<?php printf(ngettext("%d mirror", "%d mirrors", $i), $i); ?>
+		<p id="gm-table-footer-count">
+			<?php printf(ngettext("%d mirror", "%d mirrors", $gm_visible_count), $gm_visible_count); ?>
+			<?php if ($gm_selected_account !== "") { ?>
+				(<?= tohtml($gm_selected_account) ?>)
+			<?php } ?>
 		</p>
 	</div>
 </div>
@@ -1817,21 +1959,37 @@ document.addEventListener('DOMContentLoaded', function () {
 		});
 	}
 
-	// Reusable info popover anchored near active .gm-info-btn (top-layer aware for <dialog>)
+	// Reusable info popover anchored near active .gm-info-btn (hover + click + keyboard, top-layer aware for <dialog>)
 	var infoPop = document.createElement('div');
 	infoPop.id = 'gm-info-popover';
 	infoPop.className = 'gm-info-pop ' + (isDarkTheme ? 'gm-theme-dark' : 'gm-theme-light');
 	infoPop.setAttribute('role', 'tooltip');
 	var activeInfoBtn = null;
+	var pinnedInfoBtn = null;
+	var hoverHideTimer = null;
+
+	function clearHoverTimer() {
+		if (hoverHideTimer) {
+			clearTimeout(hoverHideTimer);
+			hoverHideTimer = null;
+		}
+	}
 
 	function hideInfoPop() {
+		clearHoverTimer();
 		infoPop.style.display = 'none';
+		if (activeInfoBtn) activeInfoBtn.classList.remove('is-active');
 		activeInfoBtn = null;
+		pinnedInfoBtn = null;
 	}
 
 	function showInfoPop(btn) {
+		clearHoverTimer();
 		var text = btn.getAttribute('data-info') || '';
 		if (!text) return;
+		if (activeInfoBtn && activeInfoBtn !== btn) {
+			activeInfoBtn.classList.remove('is-active');
+		}
 		var hostDialog = btn.closest('dialog[open]');
 		var mountTarget = hostDialog || document.body;
 		if (infoPop.parentElement !== mountTarget) {
@@ -1852,19 +2010,53 @@ document.addEventListener('DOMContentLoaded', function () {
 		infoPop.style.left = Math.round(left) + 'px';
 		infoPop.style.top = Math.round(top) + 'px';
 		infoPop.style.visibility = 'visible';
+		btn.classList.add('is-active');
 		activeInfoBtn = btn;
 	}
 
+	function scheduleHoverHide(btn) {
+		clearHoverTimer();
+		hoverHideTimer = setTimeout(function () {
+			if (pinnedInfoBtn === btn) return;
+			hideInfoPop();
+		}, 140);
+	}
+
 	document.querySelectorAll('.gm-info-btn').forEach(function (btn) {
+		btn.addEventListener('mouseenter', function () {
+			clearHoverTimer();
+			if (pinnedInfoBtn && pinnedInfoBtn !== btn) pinnedInfoBtn = null;
+			showInfoPop(btn);
+		});
+		btn.addEventListener('mouseleave', function () {
+			scheduleHoverHide(btn);
+		});
+		btn.addEventListener('focus', function () {
+			clearHoverTimer();
+			showInfoPop(btn);
+		});
+		btn.addEventListener('blur', function () {
+			scheduleHoverHide(btn);
+		});
 		btn.addEventListener('click', function (evt) {
 			evt.preventDefault();
 			evt.stopPropagation();
-			if (activeInfoBtn === btn && infoPop.style.display === 'block') {
+			if (pinnedInfoBtn === btn && infoPop.style.display === 'block') {
 				hideInfoPop();
 			} else {
+				pinnedInfoBtn = btn;
 				showInfoPop(btn);
 			}
 		});
+	});
+	infoPop.addEventListener('mouseenter', function () {
+		clearHoverTimer();
+	});
+	infoPop.addEventListener('mouseleave', function () {
+		if (!pinnedInfoBtn) {
+			clearHoverTimer();
+			hoverHideTimer = setTimeout(hideInfoPop, 120);
+		}
 	});
 	document.addEventListener('click', function (evt) {
 		if (activeInfoBtn && !infoPop.contains(evt.target) && !evt.target.closest('.gm-info-btn')) {
@@ -1874,6 +2066,69 @@ document.addEventListener('DOMContentLoaded', function () {
 	document.addEventListener('keydown', function (evt) {
 		if (evt.key === 'Escape' && activeInfoBtn) hideInfoPop();
 	});
+
+	// Per-account filter pill bar in admin global view
+	var filterBar = document.getElementById('gm-account-filter-bar');
+	var searchAccountInput = document.getElementById('gm-search-account');
+	var footerCountEl = document.getElementById('gm-table-footer-count');
+	var toggleAllCb = document.querySelector('#gm-mirrors-table .js-toggle-all-checkbox');
+
+	function applyAccountFilter(accLower, accLabel, updateUrl) {
+		if (!filterBar) return;
+		filterBar.querySelectorAll('.gm-account-pill').forEach(function (pill) {
+			var pAcc = (pill.getAttribute('data-account') || '').toLowerCase();
+			var active = (pAcc === accLower);
+			pill.classList.toggle('is-active', active);
+			pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+		});
+		var visible = 0;
+		document.querySelectorAll('#gm-mirrors-table .gm-mirror-row').forEach(function (row) {
+			var rowUser = (row.getAttribute('data-sort-user') || '').toLowerCase();
+			var hide = Boolean(accLower && rowUser !== accLower);
+			row.classList.toggle('gm-row-hidden', hide);
+			if (hide) {
+				var cb = row.querySelector('.js-unit-checkbox');
+				if (cb) cb.checked = false;
+				row.classList.remove('selected');
+			} else {
+				visible++;
+			}
+		});
+		if (toggleAllCb) toggleAllCb.checked = false;
+		if (searchAccountInput) searchAccountInput.value = accLabel || '';
+		if (footerCountEl) {
+			footerCountEl.textContent = visible + (visible === 1 ? ' mirror' : ' mirrors') + (accLabel ? ' (' + accLabel + ')' : '');
+		}
+		if (updateUrl && window.history && window.history.replaceState) {
+			try {
+				var u = new URL(window.location.href);
+				if (accLabel) u.searchParams.set('account', accLabel);
+				else u.searchParams.delete('account');
+				window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+			} catch (e) {}
+		}
+	}
+
+	if (filterBar) {
+		filterBar.querySelectorAll('.gm-account-pill').forEach(function (pill) {
+			pill.addEventListener('click', function () {
+				var accLower = (pill.getAttribute('data-account') || '').toLowerCase();
+				var accLabel = pill.getAttribute('data-account-label') || '';
+				applyAccountFilter(accLower, accLabel, true);
+			});
+		});
+	}
+	if (toggleAllCb) {
+		toggleAllCb.addEventListener('change', function () {
+			setTimeout(function () {
+				document.querySelectorAll('#gm-mirrors-table .gm-mirror-row.gm-row-hidden .js-unit-checkbox').forEach(function (cb) {
+					cb.checked = false;
+					var r = cb.closest('.gm-mirror-row');
+					if (r) r.classList.remove('selected');
+				});
+			}, 0);
+		});
+	}
 
 	if (addBtn) {
 		addBtn.addEventListener('click', function () {

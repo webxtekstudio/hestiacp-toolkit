@@ -717,12 +717,21 @@ if ($gm_is_effective_admin && !empty($gm_payload["is_admin"])) {
 	$gm_user_domains[$gm_actor] = is_array($d_json) ? array_keys($d_json) : [];
 }
 
+$gm_selected_account = "";
+if ($gm_is_effective_admin && !empty($_GET["account"]) && is_string($_GET["account"])) {
+	$raw_acc = trim($_GET["account"]);
+	if (preg_match('/^[A-Za-z0-9._-]{1,64}$/', $raw_acc) === 1) {
+		$gm_selected_account = $raw_acc;
+	}
+}
+
 $gm_page_data = [
 	"payload" => $gm_payload,
 	"users" => $gm_users,
 	"userDomains" => $gm_user_domains,
 	"isEffectiveAdmin" => $gm_is_effective_admin,
 	"readOnly" => $gm_is_read_only,
+	"selectedAccount" => $gm_selected_account,
 ];
 
 render_page($user, $TAB, "list_backup_github");

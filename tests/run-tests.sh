@@ -1459,9 +1459,13 @@ assert 'id="gm-del-purge" name="purge_files" value="1" checked' in tpl
 assert "bulkAction.value !== 'bulk_delete'" in tpl
 assert "evt.stopImmediatePropagation()" in tpl
 assert idx.count('"--purge-files"') >= 2
+assert ".gm-th-label" in tpl and "gm-info-glyph" in tpl
+assert "pinnedInfoBtn" in tpl and "mouseenter" in tpl
+assert 'id="gm-account-filter-bar"' in tpl and ".gm-account-pill" in tpl and "gm-row-hidden" in tpl
+assert '"selectedAccount"' in idx and '$_GET["account"]' in idx
 PYEOF
     then
-        pass "Mirror delete --purge-files cleans primary/versioned archives while Web UI defaults purge_files=1 for single and bulk delete"
+        pass "Mirror delete --purge-files cleans primary/versioned archives while Web UI defaults purge_files=1, aligns info tooltips, and includes per-account filters"
     else
         fail "Mirror delete purge or Web UI confirmation check failed"
     fi

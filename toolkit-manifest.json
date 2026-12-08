@@ -469,7 +469,7 @@
       "source": "scripts/github-mirror/web/list_backup_github/index.php",
       "destRelativeToHestia": "web/list/backup/github/index.php",
       "module": "github-mirror",
-      "sha256": "115eb51ac9a53e611404139f918168d28e86df93075fd8f99119c255c008896e",
+      "sha256": "fbeedb8470f1eb95d06e200ed8577a278e54c36d70721782b38845fc6032984a",
       "executable": false,
       "optional": true
     },
@@ -477,7 +477,7 @@
       "source": "scripts/github-mirror/web/templates/list_backup_github.php",
       "destRelativeToHestia": "web/templates/pages/list_backup_github.php",
       "module": "github-mirror",
-      "sha256": "21bf30297d274f4d3e70b56ac2fe51c5f4327aaeb0a88c48ab396b3931738351",
+      "sha256": "feb25362ffe5ba1f02052ff363cf4ec4d575e7650a3dc0a9329a926083261c9c",
       "executable": false,
       "optional": true
     },
