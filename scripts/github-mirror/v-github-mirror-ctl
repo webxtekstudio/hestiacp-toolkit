@@ -16,7 +16,7 @@ else
 fi
 export GM_CTL_SCRIPT_DIR="$SCRIPT_DIR"
 
-exec python3 - "$@" << 'PYEOF'
+exec 3<< 'PYEOF'
 import datetime
 import errno
 import fcntl
@@ -248,6 +248,28 @@ def load_settings() -> dict:
     return cfg
 
 
+def parse_ignore_repos(raw: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[\s,]+", str(raw or "").strip()):
+        tok = part.strip()
+        if not tok:
+            continue
+        m_id = re.match(r"^id:([0-9]{1,20})$", tok, re.IGNORECASE)
+        if m_id:
+            norm = f"id:{m_id.group(1)}"
+        else:
+            clean = re.sub(r"[^A-Za-z0-9._/-]", "", tok).strip("/")
+            if not clean or ".." in clean or ":" in clean:
+                continue
+            norm = clean
+        key = norm.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(norm)
+    return out
+
+
 def save_settings(cfg: dict) -> None:
     lines = [
         "# Global Settings for v-github-mirror",
@@ -257,7 +279,7 @@ def save_settings(cfg: dict) -> None:
         f'NOTIFY_ON_WARNINGS="{"true" if cfg["notify_on_warnings"] else "false"}"',
         f'GITHUB_API_AUDIT="{"true" if cfg["github_api_audit"] else "false"}"',
         f'AUDIT_UNMIRRORED_ORG_REPOS="{"true" if cfg["audit_unmirrored_org_repos"] else "false"}"',
-        f'AUDIT_IGNORE_REPOS="{re.sub(r"[^A-Za-z0-9._/, -]", "", str(cfg.get("audit_ignore_repos", ""))).strip()}"',
+        f'AUDIT_IGNORE_REPOS="{", ".join(parse_ignore_repos(str(cfg.get("audit_ignore_repos", ""))))}"',
         f'TOKEN_EXPIRY_WARN_DAYS={int(cfg["token_expiry_warn_days"])}',
         f'DEFAULT_SCHEDULE="{cfg["default_schedule"]}"',
         f'ALLOW_USER_MIRRORS="{"true" if cfg["allow_user_mirrors"] else "false"}"',
@@ -887,8 +909,10 @@ def cmd_repos(args: list[str]) -> None:
                 with open(cache_path, "r", encoding="utf-8") as fh:
                     c_data = json.load(fh)
                 if isinstance(c_data, dict) and isinstance(c_data.get("repos"), list):
-                    repos_list = c_data["repos"]
-                    cached_at = c_data.get("fetched_at", "")
+                    cached_repos = c_data["repos"]
+                    if not cached_repos or "repo_id" in cached_repos[0]:
+                        repos_list = cached_repos
+                        cached_at = c_data.get("fetched_at", "")
         except Exception:
             repos_list = None
 
@@ -916,6 +940,7 @@ def cmd_repos(args: list[str]) -> None:
                 if owner_obj.get("type") == "Organization" and owner_obj.get("login"):
                     orgs_seen.add(owner_obj["login"])
                 seen[fn.lower()] = {
+                    "repo_id": int(item["id"]) if isinstance(item.get("id"), int) else 0,
                     "full_name": fn,
                     "name": item.get("name") or fn.split("/")[-1],
                     "owner": owner_obj.get("login") or fn.split("/")[0],
@@ -946,6 +971,7 @@ def cmd_repos(args: list[str]) -> None:
                         continue
                     owner_obj = item.get("owner") or {}
                     seen[fn.lower()] = {
+                        "repo_id": int(item["id"]) if isinstance(item.get("id"), int) else 0,
                         "full_name": fn,
                         "name": item.get("name") or fn.split("/")[-1],
                         "owner": owner_obj.get("login") or org,
@@ -979,6 +1005,7 @@ def cmd_repos(args: list[str]) -> None:
                             continue
                         owner_obj = item.get("owner") or {}
                         seen[fn.lower()] = {
+                            "repo_id": int(item["id"]) if isinstance(item.get("id"), int) else 0,
                             "full_name": fn,
                             "name": item.get("name") or fn.split("/")[-1],
                             "owner": owner_obj.get("login") or org,
@@ -1018,15 +1045,79 @@ def cmd_repos(args: list[str]) -> None:
             if m["user"] not in mirrored_map[s]:
                 mirrored_map[s].append(m["user"])
 
+    ignore_set = {t.lower() for t in parse_ignore_repos(settings.get("audit_ignore_repos", ""))}
+
     annotated = []
     for r in repos_list:
         rc = dict(r)
         users_m = mirrored_map.get(rc["full_name"].lower(), [])
         rc["already_mirrored"] = len(users_m) > 0
         rc["mirrored_users"] = users_m
+        rid_raw = rc.get("repo_id")
+        rid_str = str(rid_raw) if isinstance(rid_raw, int) and rid_raw > 0 else ""
+        fn_l = (rc.get("full_name") or "").lower()
+        nm_l = (rc.get("name") or "").lower()
+        rc["already_ignored"] = (
+            (bool(rid_str) and f"id:{rid_str}" in ignore_set)
+            or (bool(fn_l) and fn_l in ignore_set)
+            or (bool(nm_l) and nm_l in ignore_set)
+        )
         annotated.append(rc)
 
     print(json.dumps({"configured": True, "fetched_at": cached_at, "repos": annotated, "error": ""}))
+
+
+def _catalog_slug_id_maps() -> tuple[dict[str, str], dict[str, str]]:
+    slug_to_id: dict[str, str] = {}
+    id_to_slug: dict[str, str] = {}
+    cache_path = os.path.join(CACHE_DIR, "repos-admin.json")
+    if not os.path.isfile(cache_path) or os.path.islink(cache_path):
+        return slug_to_id, id_to_slug
+    try:
+        with open(cache_path, "r", encoding="utf-8") as fh:
+            c_data = json.load(fh)
+        for item in (c_data.get("repos") or []):
+            if not isinstance(item, dict):
+                continue
+            fn = str(item.get("full_name") or "").strip()
+            rid = item.get("repo_id")
+            if fn and isinstance(rid, int) and rid > 0:
+                rid_s = str(rid)
+                slug_to_id[fn.lower()] = rid_s
+                id_to_slug[rid_s] = fn
+    except Exception:
+        pass
+    return slug_to_id, id_to_slug
+
+
+def remove_slug_from_ignore(slug: str, repo_id: str = "") -> bool:
+    slug_l = (slug or "").strip().lower()
+    bare_l = slug_l.split("/", 1)[1] if "/" in slug_l else ""
+    rid = repo_id.strip() if repo_id and repo_id.strip().isdigit() else ""
+    if not rid and slug_l:
+        slug_to_id, _ = _catalog_slug_id_maps()
+        rid = slug_to_id.get(slug_l, "")
+    if not slug_l and not rid:
+        return False
+    cfg = load_settings()
+    tokens = parse_ignore_repos(cfg.get("audit_ignore_repos", ""))
+    if not tokens:
+        return False
+    kept = []
+    for tok in tokens:
+        tl = tok.lower()
+        if slug_l and tl == slug_l:
+            continue
+        if bare_l and tl == bare_l:
+            continue
+        if rid and tl == f"id:{rid}":
+            continue
+        kept.append(tok)
+    if len(kept) == len(tokens):
+        return False
+    cfg["audit_ignore_repos"] = ", ".join(kept)
+    save_settings(cfg)
+    return True
 
 
 def with_conf_lock(fn):
@@ -1044,7 +1135,7 @@ def cmd_add(args: list[str]) -> None:
     i = 0
     while i < len(args):
         k = args[i]
-        if k in ("--user", "--repo", "--branch", "--dest", "--retention", "--retention-count", "--schedule") and i + 1 < len(args):
+        if k in ("--user", "--repo", "--repo-id", "--branch", "--dest", "--retention", "--retention-count", "--schedule") and i + 1 < len(args):
             opts[k[2:]] = args[i + 1]
             i += 2
         elif k == "--actor" and i + 1 < len(args):
@@ -1068,6 +1159,9 @@ def cmd_add(args: list[str]) -> None:
         fail(f"Target HestiaCP user '{target_user}' does not exist")
 
     repo_url = validate_repo_url(opts.get("repo", ""), is_admin_scope=is_admin)
+    repo_id_opt = opts.get("repo-id", "").strip()
+    if repo_id_opt and not re.match(r"^[0-9]{1,20}$", repo_id_opt):
+        repo_id_opt = ""
     branch = validate_branch(opts.get("branch", "main"))
     dest_path = validate_dest_path(target_user, opts.get("dest", ""))
     retention_mode = opts.get("retention", "overwrite").strip().lower()
@@ -1145,6 +1239,9 @@ def cmd_add(args: list[str]) -> None:
                 "warnings": [],
             }
         mutate_state(_upd)
+        added_slug = extract_github_slug(repo_url)
+        if added_slug or repo_id_opt:
+            remove_slug_from_ignore(added_slug, repo_id_opt)
         return new_item
 
     created = with_conf_lock(_do)
@@ -1277,6 +1374,9 @@ def cmd_edit(args: list[str]) -> None:
             })
             st["mirrors"][new_id] = prev
         mutate_state(_upd)
+        edited_slug = extract_github_slug(new_repo)
+        if edited_slug:
+            remove_slug_from_ignore(edited_slug)
         return updated
 
     updated = with_conf_lock(_do)
@@ -1839,47 +1939,75 @@ def cmd_settings(args: list[str], write_mode: bool) -> None:
     if not is_admin:
         fail("Permission denied: admin only")
 
-    cfg = load_settings()
     if write_mode:
-        if "notify-on-success" in updates:
-            cfg["notify_on_success"] = updates["notify-on-success"].lower() == "true"
-        if "notify-on-warnings" in updates:
-            cfg["notify_on_warnings"] = updates["notify-on-warnings"].lower() == "true"
-        if "github-api-audit" in updates:
-            cfg["github_api_audit"] = updates["github-api-audit"].lower() == "true"
-        if "audit-unmirrored" in updates:
-            cfg["audit_unmirrored_org_repos"] = updates["audit-unmirrored"].lower() == "true"
-        if "audit-ignore-repos" in updates:
-            cfg["audit_ignore_repos"] = re.sub(r"[^A-Za-z0-9._/, -]", "", updates["audit-ignore-repos"]).strip()
-        if "token-expiry-warn-days" in updates:
-            try:
-                d = int(updates["token-expiry-warn-days"])
-                if d < 0 or d > 365:
-                    raise ValueError()
-                cfg["token_expiry_warn_days"] = d
-            except ValueError:
-                fail("token-expiry-warn-days must be between 0 and 365")
-        if "default-schedule" in updates:
-            ds = updates["default-schedule"].strip().lower()
-            if not is_valid_schedule(ds, allow_inherit=False):
-                fail("Invalid default schedule")
-            cfg["default_schedule"] = ds
-        if "allow-user-mirrors" in updates:
-            cfg["allow_user_mirrors"] = updates["allow-user-mirrors"].lower() == "true"
-        if "max-user-mirrors" in updates:
-            try:
-                m = int(updates["max-user-mirrors"])
-                if m < 1 or m > 100:
-                    raise ValueError()
-                cfg["max_user_mirrors"] = m
-            except ValueError:
-                fail("max-user-mirrors must be between 1 and 100")
-        if "user-allowed-schedules" in updates:
-            scheds = [s.strip().lower() for s in updates["user-allowed-schedules"].split(",") if s.strip().lower() in ("daily", "12h", "6h", "weekly", "manual")]
-            if not scheds:
-                fail("user-allowed-schedules must include at least one valid schedule")
-            cfg["user_allowed_schedules"] = scheds
-        save_settings(cfg)
+        def _save_settings_locked() -> dict:
+            locked_cfg = load_settings()
+            if "notify-on-success" in updates:
+                locked_cfg["notify_on_success"] = updates["notify-on-success"].lower() == "true"
+            if "notify-on-warnings" in updates:
+                locked_cfg["notify_on_warnings"] = updates["notify-on-warnings"].lower() == "true"
+            if "github-api-audit" in updates:
+                locked_cfg["github_api_audit"] = updates["github-api-audit"].lower() == "true"
+            if "audit-unmirrored" in updates:
+                locked_cfg["audit_unmirrored_org_repos"] = updates["audit-unmirrored"].lower() == "true"
+            if "audit-ignore-repos" in updates:
+                raw_tokens = parse_ignore_repos(updates["audit-ignore-repos"])
+                all_m = load_all_mirrors(locked_cfg)
+                active_slugs = {
+                    s for m in all_m for s in [extract_github_slug(m["repo_url"])] if s
+                }
+                slug_to_id, _ = _catalog_slug_id_maps()
+                active_ids = {slug_to_id[s] for s in active_slugs if s in slug_to_id}
+                explicit_id_tokens = {t.lower() for t in raw_tokens if t.lower().startswith("id:")}
+                cleaned: list[str] = []
+                for tok in raw_tokens:
+                    tl = tok.lower()
+                    if tl.startswith("id:"):
+                        rid = tl[3:]
+                        if rid in active_ids:
+                            continue
+                    else:
+                        if tl in active_slugs:
+                            continue
+                        mapped_id = slug_to_id.get(tl)
+                        if mapped_id and (mapped_id in active_ids or f"id:{mapped_id}" in explicit_id_tokens):
+                            continue
+                    cleaned.append(tok)
+                locked_cfg["audit_ignore_repos"] = ", ".join(cleaned)
+            if "token-expiry-warn-days" in updates:
+                try:
+                    d = int(updates["token-expiry-warn-days"])
+                    if d < 0 or d > 365:
+                        raise ValueError()
+                    locked_cfg["token_expiry_warn_days"] = d
+                except ValueError:
+                    fail("token-expiry-warn-days must be between 0 and 365")
+            if "default-schedule" in updates:
+                ds = updates["default-schedule"].strip().lower()
+                if not is_valid_schedule(ds, allow_inherit=False):
+                    fail("Invalid default schedule")
+                locked_cfg["default_schedule"] = ds
+            if "allow-user-mirrors" in updates:
+                locked_cfg["allow_user_mirrors"] = updates["allow-user-mirrors"].lower() == "true"
+            if "max-user-mirrors" in updates:
+                try:
+                    m = int(updates["max-user-mirrors"])
+                    if m < 1 or m > 100:
+                        raise ValueError()
+                    locked_cfg["max_user_mirrors"] = m
+                except ValueError:
+                    fail("max-user-mirrors must be between 1 and 100")
+            if "user-allowed-schedules" in updates:
+                scheds = [s.strip().lower() for s in updates["user-allowed-schedules"].split(",") if s.strip().lower() in ("daily", "12h", "6h", "weekly", "manual")]
+                if not scheds:
+                    fail("user-allowed-schedules must include at least one valid schedule")
+                locked_cfg["user_allowed_schedules"] = scheds
+            save_settings(locked_cfg)
+            return locked_cfg
+
+        cfg = with_conf_lock(_save_settings_locked)
+    else:
+        cfg = load_settings()
     print(json.dumps({"status": "ok", "settings": cfg}, indent=2))
 
 
@@ -2024,3 +2152,4 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 PYEOF
+exec python3 /dev/fd/3 "$@"

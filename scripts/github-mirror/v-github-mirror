@@ -1769,6 +1769,7 @@ except ValueError:
     warn_days = 14
 
 ignore_set = set(item.strip().lower() for item in re.split(r"[\s,]+", ignore_raw.strip()) if item.strip())
+ignore_ids = {tok[3:] for tok in ignore_set if tok.startswith("id:") and tok[3:].isdigit()}
 
 slug_re_https = re.compile(
     r"^https?://(?:[^/@]+@)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$",
@@ -1894,6 +1895,7 @@ def check_token_expiry(exp_raw):
             print(f"WARN|GitHub PAT expires in {days_left} day(s) ({exp_raw})")
 
 resolved_slugs = set(seen_slugs)
+resolved_ids = set()
 orgs = []
 seen_orgs = set()
 aborted = False
@@ -1929,15 +1931,20 @@ for owner, repo in configured_repos:
 
     full_name = data.get("full_name") or slug
     resolved_slugs.add(full_name.lower())
-    if full_name.lower() != slug.lower():
+    repo_id_raw = data.get("id")
+    repo_id_str = str(repo_id_raw) if isinstance(repo_id_raw, int) else ""
+    if repo_id_str:
+        resolved_ids.add(repo_id_str)
+    repo_ignored = repo_id_str in ignore_ids
+    if not repo_ignored and full_name.lower() != slug.lower():
         msg = f"Renamed or transferred: configured '{slug}' now resolves to '{full_name}'"
         print(f"WARN|{msg}")
         print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
-    if data.get("archived") is True:
+    if not repo_ignored and data.get("archived") is True:
         msg = f"Archived repository: '{slug}' is archived on GitHub"
         print(f"WARN|{msg}")
         print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
-    if data.get("disabled") is True:
+    if not repo_ignored and data.get("disabled") is True:
         msg = f"Disabled repository: '{slug}' is disabled on GitHub"
         print(f"WARN|{msg}")
         print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
@@ -1978,7 +1985,11 @@ if not aborted and check_unmirrored == "true" and orgs:
                     continue
                 full_name = item.get("full_name") or ""
                 name = item.get("name") or ""
+                repo_id_raw = item.get("id")
+                repo_id_str = str(repo_id_raw) if isinstance(repo_id_raw, int) else ""
                 if not full_name:
+                    continue
+                if repo_id_str and (repo_id_str in resolved_ids or repo_id_str in ignore_ids):
                     continue
                 if full_name.lower() in resolved_slugs:
                     continue

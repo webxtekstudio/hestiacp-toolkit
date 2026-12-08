@@ -1083,7 +1083,7 @@ import http.server, importlib.util, json, os, re, threading, sys
 
 ctl_path, sec_dir = sys.argv[1:3]
 ctl_src = open(ctl_path, "r", encoding="utf-8").read()
-m = re.search(r"exec python3 - \"\$@\" << 'PYEOF'\r?\n(.*?)\r?\nPYEOF", ctl_src, re.S)
+m = re.search(r"exec 3<< 'PYEOF'\r?\n(.*?)\r?\nPYEOF", ctl_src, re.S)
 mod_code = m.group(1)
 ns = {}
 exec(compile(mod_code, ctl_path, "exec"), ns)
@@ -1277,6 +1277,125 @@ PYEOF
         fi
     else
         skip "Multi-ID sync lock test skipped (flock not available)"
+    fi
+
+    # 8. Rename-proof ID drift-ignore picker and Mirrored/Ignored mutual exclusivity
+    if env \
+        HESTIA_MIRROR_CTL_TEST_MODE=1 \
+        HESTIA_MIRROR_TEST_MODE=1 \
+        HESTIA="$GM_SEC_DIR/hestia" \
+        VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+        SETTINGS_FILE="$GM_SEC_DIR/exclusivity.settings" \
+        CONFIG_FILE="$GM_SEC_DIR/exclusivity.conf" \
+        USER_CONF_DIR="$GM_SEC_DIR/exclusivity.d" \
+        STATE_FILE="$GM_SEC_DIR/state/exclusivity-state.json" \
+        CACHE_DIR="$GM_SEC_DIR/cache" \
+        LOG_FILE="$GM_SEC_DIR/state/exclusivity.log" \
+        VAULT_DIR="$GM_SEC_DIR/vault" \
+        VAULT_KEY_FILE="$GM_SEC_DIR/vault/.master.key" \
+        HOME_ROOT="$GM_SEC_DIR/home" \
+        GM_MIRROR_SRC="$REPO_ROOT/scripts/github-mirror/v-github-mirror" \
+        GM_CTL_SRC="$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" \
+        python3 - << 'PYEOF'
+import http.server, json, os, re, subprocess, sys, threading
+
+ctl = os.environ["GM_CTL_SRC"]
+mirror_src = open(os.environ["GM_MIRROR_SRC"], "r", encoding="utf-8").read()
+conf_path = os.environ["CONFIG_FILE"]
+settings_path = os.environ["SETTINGS_FILE"]
+cache_dir = os.environ["CACHE_DIR"]
+os.makedirs(os.environ["USER_CONF_DIR"], exist_ok=True)
+os.makedirs(cache_dir, exist_ok=True)
+
+class DriftMockHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/user":
+            payload = {"login": "admin"}
+        elif path == "/user/repos":
+            payload = [
+                {"id": 111111, "full_name": "acme-org/app", "name": "app", "owner": {"login": "acme-org", "type": "Organization"}, "default_branch": "main", "private": True, "archived": False, "fork": False, "disabled": False},
+                {"id": 987654321, "full_name": "acme-org/renamed-repo", "name": "renamed-repo", "owner": {"login": "acme-org", "type": "Organization"}, "default_branch": "main", "private": True, "archived": False, "fork": False, "disabled": False},
+            ]
+        elif path == "/repos/acme-org/app":
+            payload = {"id": 111111, "full_name": "acme-org/app", "archived": False, "disabled": False, "owner": {"login": "acme-org", "type": "Organization"}}
+        elif path == "/orgs/acme-org/repos":
+            payload = [
+                {"id": 111111, "full_name": "acme-org/app", "name": "app", "default_branch": "main", "private": True, "archived": False, "fork": False, "disabled": False},
+                {"id": 987654321, "full_name": "acme-org/renamed-repo", "name": "renamed-repo", "default_branch": "main", "private": True, "archived": False, "fork": False, "disabled": False},
+                {"id": 555555, "full_name": "acme-org/keep-unignored", "name": "keep-unignored", "default_branch": "main", "private": False, "archived": False, "fork": False, "disabled": False},
+            ]
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        return
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), DriftMockHandler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+try:
+    api_env = dict(os.environ)
+    api_env["GITHUB_API_BASE"] = f"http://127.0.0.1:{port}"
+    subprocess.run([ctl, "token-set", "--actor", "admin", "--scope", "admin"], input="ghp_mock_drift_token\n", text=True, env=api_env, check=True, stdout=subprocess.DEVNULL)
+    subprocess.check_call([ctl, "add", "--actor", "admin", "--user", "user1", "--repo", "https://github.com/acme-org/app.git", "--repo-id", "111111", "--branch", "main", "--dest", "git/app"], env=api_env, stdout=subprocess.DEVNULL)
+    subprocess.check_call([ctl, "add", "--actor", "admin", "--user", "user1", "--repo", "https://github.com/acme-org/target-edit.git", "--branch", "main", "--dest", "git/target-edit"], env=api_env, stdout=subprocess.DEVNULL)
+    subprocess.check_call([ctl, "repos", "--refresh", "--actor", "admin"], env=api_env, stdout=subprocess.DEVNULL)
+
+    # Save settings with both active mirror entries (must be stripped) + id:987654321 + id:777777
+    set_out = json.loads(subprocess.check_output([
+        ctl, "settings-set", "--actor", "admin",
+        "--audit-ignore-repos", "acme-org/app, id:111111, id:987654321, id:987654321, acme-org/old-name, id:777777"
+    ], env=api_env, text=True))
+    ign_saved = set_out["settings"]["audit_ignore_repos"]
+    assert "acme-org/app" not in ign_saved and "id:111111" not in ign_saved, f"Active mirror leaked into ignore: {ign_saved}"
+    assert ign_saved == "id:987654321, acme-org/old-name, id:777777", f"Unexpected cleaned ignore list: {ign_saved}"
+
+    # cmd_repos populates repo_id and flags already_ignored via id:987654321 even after rename
+    repos_out = json.loads(subprocess.check_output([ctl, "repos", "--refresh", "--actor", "admin"], env=api_env, text=True))
+    by_fn = {r["full_name"]: r for r in repos_out["repos"]}
+    assert by_fn["acme-org/app"]["repo_id"] == 111111 and by_fn["acme-org/app"]["already_mirrored"] and not by_fn["acme-org/app"]["already_ignored"]
+    assert by_fn["acme-org/renamed-repo"]["repo_id"] == 987654321 and by_fn["acme-org/renamed-repo"]["already_ignored"], f"Expected already_ignored by ID: {by_fn}"
+
+    # Verify v-github-mirror drift python block ignores id:987654321 after rename while still warning on acme-org/keep-unignored
+    m = re.search(r'audit_out=\$\(python3 - .*?<< \'PYEOF\' 9>&-\r?\n(.*?)\r?\nPYEOF', mirror_src, re.S)
+    assert m, "Failed to extract drift audit python block"
+    drift_proc = subprocess.run(
+        ["bash", "-c", 'exec python3 - "$@" 3<<< "ghp_mock_drift_token"', "--", conf_path, f"http://127.0.0.1:{port}", "true", "id:987654321", "14"],
+        input=m.group(1),
+        capture_output=True,
+        text=True,
+    )
+    assert drift_proc.returncode == 0, drift_proc.stderr
+    assert "renamed-repo" not in drift_proc.stdout, f"ID ignore failed after rename: {drift_proc.stdout}"
+    assert "acme-org/keep-unignored" in drift_proc.stdout, f"Unignored repo should still warn: {drift_proc.stdout}"
+
+    # cmd_add with --repo-id removes id:987654321 from ignore while preserving id:777777
+    subprocess.check_call([ctl, "add", "--actor", "admin", "--user", "user1", "--repo", "https://github.com/acme-org/renamed-repo.git", "--repo-id", "987654321", "--branch", "main", "--dest", "git/renamed-repo"], env=api_env, stdout=subprocess.DEVNULL)
+    after_add = json.loads(subprocess.check_output([ctl, "settings-get", "--actor", "admin"], env=api_env, text=True))
+    assert after_add["settings"]["audit_ignore_repos"] == "acme-org/old-name, id:777777", after_add
+
+    # cmd_edit to acme-org/old-name removes acme-org/old-name while preserving id:777777
+    lst = json.loads(subprocess.check_output([ctl, "list", "--json", "--actor", "admin"], env=api_env, text=True))
+    edit_id = [x["id"] for x in lst["mirrors"] if x["dest_path"] == "git/target-edit"][0]
+    subprocess.check_call([ctl, "edit", "--actor", "admin", "--id", edit_id, "--repo", "https://github.com/acme-org/old-name.git", "--branch", "main", "--dest", "git/target-edit"], env=api_env, stdout=subprocess.DEVNULL)
+    after_edit = json.loads(subprocess.check_output([ctl, "settings-get", "--actor", "admin"], env=api_env, text=True))
+    assert after_edit["settings"]["audit_ignore_repos"] == "id:777777", after_edit
+finally:
+    srv.shutdown()
+PYEOF
+    then
+        pass "Rename-proof ID drift-ignore and Mirrored/Ignored mutual exclusivity enforced across settings, repos, add, edit, and audit"
+    else
+        fail "Rename-proof ID drift-ignore or mutual exclusivity regression test failed"
     fi
 fi
 

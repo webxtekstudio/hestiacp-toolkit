@@ -388,6 +388,60 @@ dialog.modal.gm-modal.gm-theme-light {
 	border-color: rgba(83, 186, 85, 0.55);
 	color: var(--icon-color-green, #53ba55);
 }
+.gm-tag-warn {
+	border-color: rgba(210, 153, 34, 0.55);
+	color: #9a6700;
+}
+.gm-theme-dark .gm-tag-warn {
+	color: #e3b341;
+}
+.gm-ignore-picker-list {
+	max-height: 165px;
+}
+.gm-chip-list {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin: 6px 0 8px;
+	min-height: 24px;
+	align-items: center;
+}
+.gm-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 3px 8px;
+	font-size: 0.78rem;
+	font-weight: 600;
+	border-radius: var(--border-radius-base, 4px);
+	border: 1px solid rgba(128, 128, 128, 0.35);
+	background: rgba(128, 128, 128, 0.10);
+}
+.gm-chip-id {
+	font-family: var(--font-family-monospace, monospace);
+	font-size: 0.72rem;
+	font-weight: 400;
+	opacity: 0.72;
+}
+.gm-chip-remove {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	background: transparent;
+	border: 0;
+	padding: 0 2px;
+	color: inherit;
+	opacity: 0.75;
+	cursor: pointer;
+	font-size: 0.85rem;
+	line-height: 1;
+}
+.gm-chip-remove:hover,
+.gm-chip-remove:focus-visible {
+	opacity: 1;
+	color: var(--icon-color-red, #d13535);
+	outline: none;
+}
 .gm-log-pre {
 	font-family: var(--font-family-monospace, monospace);
 	font-size: 0.78rem;
@@ -816,6 +870,7 @@ dialog.modal.gm-modal.gm-theme-light {
 		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 		<input type="hidden" name="action" id="gm-form-action" value="add">
 		<input type="hidden" name="mirror_id" id="gm-form-mirror-id" value="">
+		<input type="hidden" name="repo_id" id="gm-input-repo-id" value="">
 
 		<div class="gm-modal-head">
 			<h2 class="modal-title" id="gm-modal-title"><?= tohtml(_("Add GitHub Mirror")) ?></h2>
@@ -1196,14 +1251,25 @@ dialog.modal.gm-modal.gm-theme-light {
 				<div class="hint gm-cron-hint"><?= tohtml(_("Standard 5-field cron (e.g. 30 1 * * * runs daily at 01:30).")) ?></div>
 			</div>
 
-			<div class="gm-grid-2">
-				<div class="gm-field">
-					<label class="form-label" for="gm-set-max-user"><?= tohtml(_("Max Mirrors per User")) ?><?= gm_info_btn(_("Maximum number of mirrors each non-admin user can add using their own GitHub token. Mirrors assigned by the Admin do not count against this limit.")) ?></label>
-					<input type="number" class="form-control" id="gm-set-max-user" name="max_user_mirrors" min="1" max="100" value="<?= tohtml((string) ($gm_settings["max_user_mirrors"] ?? 10)) ?>">
+			<div class="gm-field">
+				<label class="form-label" for="gm-set-max-user"><?= tohtml(_("Max Mirrors per User")) ?><?= gm_info_btn(_("Maximum number of mirrors each non-admin user can add using their own GitHub token. Mirrors assigned by the Admin do not count against this limit.")) ?></label>
+				<input type="number" class="form-control" id="gm-set-max-user" name="max_user_mirrors" min="1" max="100" value="<?= tohtml((string) ($gm_settings["max_user_mirrors"] ?? 10)) ?>" style="max-width:220px;">
+			</div>
+			<div class="gm-field">
+				<label class="form-label" for="gm-ignore-search"><?= tohtml(_("Ignored Repos (Rename-Proof IDs)")) ?><?= gm_info_btn(_("Select organization repositories to exclude from Drift Audit warnings. Repositories selected from GitHub are stored by immutable GitHub ID so renaming a repository does not re-trigger warnings, and any repository added to Mirrors is automatically removed from Ignore.")) ?></label>
+				<input type="hidden" id="gm-set-ignore" name="audit_ignore_repos" value="<?= tohtml((string) ($gm_settings["audit_ignore_repos"] ?? "")) ?>">
+				<div class="gm-chip-list" id="gm-ignore-chips"></div>
+				<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+					<input type="search" class="form-control" id="gm-ignore-search" style="flex:1; min-width:180px;" placeholder="<?= tohtml(_("Filter active unmirrored repos or type owner/repo...")) ?>">
+					<button type="button" class="button button-secondary" id="gm-ignore-add-manual">
+						<i class="fas fa-plus icon-blue"></i><?= tohtml(_("Add")) ?>
+					</button>
+					<button type="button" class="button button-secondary" id="gm-ignore-refresh">
+						<i class="fas fa-arrows-rotate icon-blue"></i><?= tohtml(_("Refresh")) ?>
+					</button>
 				</div>
-				<div class="gm-field">
-					<label class="form-label" for="gm-set-ignore"><?= tohtml(_("Ignored Repos (comma-separated)")) ?><?= gm_info_btn(_("Comma-separated owner/repo slugs excluded from the unmirrored organization repository warning (e.g. my-org/.github, my-org/scratch).")) ?></label>
-					<input type="text" class="form-control" id="gm-set-ignore" name="audit_ignore_repos" value="<?= tohtml((string) ($gm_settings["audit_ignore_repos"] ?? "")) ?>" placeholder="example-org/.github">
+				<div class="gm-repo-picker-list gm-ignore-picker-list" id="gm-ignore-picker-list">
+					<div class="u-text-center gm-picker-state hint"><?= tohtml(_("Loading repositories...")) ?></div>
 				</div>
 			</div>
 			<div class="form-check u-mb5">
@@ -1364,6 +1430,8 @@ document.addEventListener('DOMContentLoaded', function () {
 	var slugInput = document.getElementById('gm-input-slug');
 	if (repoInput && slugInput) {
 		repoInput.addEventListener('input', function () {
+			var hid = document.getElementById('gm-input-repo-id');
+			if (hid) hid.value = '';
 			if (document.getElementById('gm-form-action').value === 'add' && !slugInput.dataset.touched) {
 				var m = repoInput.value.trim().match(/([^/:]+?)(?:\.git)?$/);
 				if (m) slugInput.value = m[1].replace(/[^A-Za-z0-9._-]/g, '-');
@@ -1449,6 +1517,11 @@ document.addEventListener('DOMContentLoaded', function () {
 				mir.className = 'gm-tag gm-tag-ok';
 				mir.textContent = 'Mirrored (' + (r.mirrored_users || []).join(', ') + ')';
 				right.appendChild(mir);
+			} else if (r.already_ignored) {
+				var ign = document.createElement('span');
+				ign.className = 'gm-tag gm-tag-warn';
+				ign.textContent = 'Ignored';
+				right.appendChild(ign);
 			}
 
 			row.appendChild(left);
@@ -1457,6 +1530,8 @@ document.addEventListener('DOMContentLoaded', function () {
 				listEl.querySelectorAll('.gm-repo-item').forEach(function (el) { el.classList.remove('is-selected'); });
 				row.classList.add('is-selected');
 				document.getElementById('gm-input-repo').value = r.clone_url;
+				var hidRepoId = document.getElementById('gm-input-repo-id');
+				if (hidRepoId) hidRepoId.value = r.repo_id ? String(r.repo_id) : '';
 				document.getElementById('gm-input-branch').value = r.default_branch || 'main';
 				document.getElementById('gm-input-slug').value = r.name.replace(/[^A-Za-z0-9._-]/g, '-');
 				delete document.getElementById('gm-input-slug').dataset.touched;
@@ -1465,9 +1540,204 @@ document.addEventListener('DOMContentLoaded', function () {
 		});
 	}
 
+	function parseIgnoreTokens() {
+		var inp = document.getElementById('gm-set-ignore');
+		if (!inp) return [];
+		var seen = {};
+		var out = [];
+		String(inp.value || '').split(/[\s,]+/).forEach(function (raw) {
+			var tok = raw.trim();
+			if (!tok) return;
+			var mId = tok.match(/^id:([0-9]{1,20})$/i);
+			var norm = mId ? ('id:' + mId[1]) : tok.replace(/[^A-Za-z0-9._/-]/g, '').replace(/^\/+|\/+$/g, '');
+			if (!norm || norm.indexOf('..') !== -1 || (!mId && norm.indexOf(':') !== -1)) return;
+			var k = norm.toLowerCase();
+			if (!seen[k]) {
+				seen[k] = true;
+				out.push(norm);
+			}
+		});
+		return out;
+	}
+
+	function setIgnoreTokens(tokens) {
+		var inp = document.getElementById('gm-set-ignore');
+		if (!inp) return;
+		inp.value = tokens.join(', ');
+		renderIgnorePicker();
+	}
+
+	function getIgnoreCatalogMaps() {
+		var byId = {};
+		var bySlug = {};
+		if (cachedRepos && Array.isArray(cachedRepos.repos)) {
+			cachedRepos.repos.forEach(function (r) {
+				if (r.repo_id) byId[String(r.repo_id)] = r;
+				if (r.full_name) bySlug[String(r.full_name).toLowerCase()] = r;
+			});
+		}
+		return { byId: byId, bySlug: bySlug };
+	}
+
+	function renderIgnoreChips() {
+		var wrap = document.getElementById('gm-ignore-chips');
+		if (!wrap) return;
+		wrap.innerHTML = '';
+		var tokens = parseIgnoreTokens();
+		if (tokens.length === 0) {
+			var empty = document.createElement('span');
+			empty.className = 'hint';
+			empty.textContent = 'No ignored repositories selected.';
+			wrap.appendChild(empty);
+			return;
+		}
+		var maps = getIgnoreCatalogMaps();
+		tokens.forEach(function (tok) {
+			var chip = document.createElement('span');
+			chip.className = 'gm-chip';
+			var labelText = tok;
+			var subId = '';
+			if (tok.toLowerCase().indexOf('id:') === 0) {
+				var rid = tok.slice(3);
+				if (maps.byId[rid]) {
+					labelText = maps.byId[rid].full_name;
+					subId = '#' + rid;
+				}
+			}
+			var lbl = document.createElement('span');
+			lbl.textContent = labelText;
+			chip.appendChild(lbl);
+			if (subId) {
+				var sid = document.createElement('span');
+				sid.className = 'gm-chip-id';
+				sid.textContent = subId;
+				chip.appendChild(sid);
+			}
+			var rm = document.createElement('button');
+			rm.type = 'button';
+			rm.className = 'gm-chip-remove';
+			rm.setAttribute('aria-label', 'Remove ' + labelText);
+			rm.setAttribute('title', 'Remove');
+			rm.textContent = '×';
+			rm.addEventListener('click', function () {
+				var next = parseIgnoreTokens().filter(function (x) { return x.toLowerCase() !== tok.toLowerCase(); });
+				setIgnoreTokens(next);
+			});
+			chip.appendChild(rm);
+			wrap.appendChild(chip);
+		});
+	}
+
+	function renderIgnorePicker() {
+		renderIgnoreChips();
+		var listEl = document.getElementById('gm-ignore-picker-list');
+		if (!listEl) return;
+		listEl.innerHTML = '';
+		if (!cachedRepos) {
+			listEl.innerHTML = '<div class="u-text-center gm-picker-state hint">Loading repositories...</div>';
+			return;
+		}
+		if (cachedRepos.error) {
+			var errDiv = document.createElement('div');
+			errDiv.className = 'inline-alert inline-alert-warning gm-picker-state';
+			var errIcon = document.createElement('i');
+			errIcon.className = 'fas fa-triangle-exclamation';
+			errIcon.setAttribute('aria-hidden', 'true');
+			var errSpan = document.createElement('span');
+			errSpan.textContent = cachedRepos.error;
+			errDiv.appendChild(errIcon);
+			errDiv.appendChild(errSpan);
+			listEl.appendChild(errDiv);
+			return;
+		}
+
+		var tokens = parseIgnoreTokens();
+		var activeIgnSet = {};
+		tokens.forEach(function (t) { activeIgnSet[t.toLowerCase()] = true; });
+		var q = ((document.getElementById('gm-ignore-search') || {}).value || '').toLowerCase().trim();
+
+		var items = (cachedRepos.repos || []).filter(function (r) {
+			if (r.archived || r.fork || r.disabled || r.already_mirrored) return false;
+			if (q) {
+				var hay = (r.full_name + ' ' + (r.description || '') + ' ' + (r.repo_id || '')).toLowerCase();
+				if (hay.indexOf(q) === -1) return false;
+			}
+			return true;
+		});
+
+		if (items.length === 0) {
+			var empty = document.createElement('div');
+			empty.className = 'u-text-center gm-picker-state hint';
+			empty.textContent = 'No eligible unmirrored active repositories found.';
+			listEl.appendChild(empty);
+			return;
+		}
+
+		items.forEach(function (r) {
+			var idTok = r.repo_id ? ('id:' + String(r.repo_id)) : r.full_name;
+			var fnL = String(r.full_name || '').toLowerCase();
+			var nmL = String(r.name || '').toLowerCase();
+			var isIgnored = Boolean(activeIgnSet[idTok.toLowerCase()] || activeIgnSet[fnL] || activeIgnSet[nmL]);
+
+			var row = document.createElement('div');
+			row.className = 'gm-repo-item' + (isIgnored ? ' is-selected' : '');
+
+			var left = document.createElement('div');
+			var title = document.createElement('div');
+			title.className = 'u-text-bold';
+			title.textContent = r.full_name;
+			left.appendChild(title);
+			if (r.description) {
+				var desc = document.createElement('div');
+				desc.className = 'hint';
+				desc.textContent = r.description;
+				left.appendChild(desc);
+			}
+
+			var right = document.createElement('div');
+			right.style.display = 'flex';
+			right.style.gap = '6px';
+			right.style.alignItems = 'center';
+
+			if (r.repo_id) {
+				var idTag = document.createElement('span');
+				idTag.className = 'gm-tag';
+				idTag.textContent = 'ID ' + String(r.repo_id);
+				right.appendChild(idTag);
+			}
+			var vis = document.createElement('span');
+			vis.className = 'gm-tag';
+			vis.textContent = r.private ? 'Private' : 'Public';
+			right.appendChild(vis);
+
+			if (isIgnored) {
+				var ignTag = document.createElement('span');
+				ignTag.className = 'gm-tag gm-tag-warn';
+				ignTag.textContent = 'Ignored';
+				right.appendChild(ignTag);
+			}
+
+			row.appendChild(left);
+			row.appendChild(right);
+			row.addEventListener('click', function () {
+				var cur = parseIgnoreTokens();
+				var curHas = isIgnored;
+				var next = cur.filter(function (x) {
+					var xl = x.toLowerCase();
+					return xl !== idTok.toLowerCase() && xl !== fnL && xl !== nmL;
+				});
+				if (!curHas) next.push(idTok);
+				setIgnoreTokens(next);
+			});
+			listEl.appendChild(row);
+		});
+	}
+
 	function loadGitHubCatalog(refresh) {
 		var listEl = document.getElementById('gm-picker-list');
 		if (listEl) listEl.innerHTML = '<div class="u-text-center gm-picker-state hint">Syncing repository list from GitHub...</div>';
+		var ignListEl = document.getElementById('gm-ignore-picker-list');
+		if (ignListEl) ignListEl.innerHTML = '<div class="u-text-center gm-picker-state hint">Syncing repository list from GitHub...</div>';
 		var url = '/list/backup/github/?ajax=repos&token=' + encodeURIComponent(csrfToken) + (refresh ? '&refresh=1' : '');
 		fetch(url, { credentials: 'same-origin' })
 			.then(function (r) { return r.json(); })
@@ -1475,10 +1745,12 @@ document.addEventListener('DOMContentLoaded', function () {
 				cachedRepos = data;
 				pickerLoaded = true;
 				renderRepoPicker();
+				renderIgnorePicker();
 			})
 			.catch(function () {
 				cachedRepos = { error: 'Failed to load repositories from GitHub.' };
 				renderRepoPicker();
+				renderIgnorePicker();
 			});
 	}
 
@@ -1613,6 +1885,8 @@ document.addEventListener('DOMContentLoaded', function () {
 				pickerPane.style.display = 'block';
 			}
 			document.getElementById('gm-input-repo').value = '';
+			var hidRepoIdOpen = document.getElementById('gm-input-repo-id');
+			if (hidRepoIdOpen) hidRepoIdOpen.value = '';
 			document.getElementById('gm-input-branch').value = 'main';
 			document.getElementById('gm-input-slug').value = '';
 			delete document.getElementById('gm-input-slug').dataset.touched;
@@ -1634,6 +1908,8 @@ document.addEventListener('DOMContentLoaded', function () {
 			document.getElementById('gm-form-action').value = 'edit';
 			document.getElementById('gm-form-mirror-id').value = m.id || '';
 			document.getElementById('gm-picker-section').style.display = 'none';
+			var ridEl = document.getElementById('gm-input-repo-id');
+			if (ridEl) ridEl.value = '';
 			document.getElementById('gm-input-repo').value = m.repo_url || '';
 			document.getElementById('gm-input-branch').value = m.branch || 'main';
 			if (userInput) {
@@ -1664,7 +1940,46 @@ document.addEventListener('DOMContentLoaded', function () {
 	if (vaultBtn) vaultBtn.addEventListener('click', function () { openDialog('gm-modal-vault'); });
 
 	var settingsBtn = document.getElementById('gm-btn-settings');
-	if (settingsBtn) settingsBtn.addEventListener('click', function () { openDialog('gm-modal-settings'); });
+	if (settingsBtn) {
+		settingsBtn.addEventListener('click', function () {
+			renderIgnorePicker();
+			openDialog('gm-modal-settings');
+			if (!pickerLoaded) loadGitHubCatalog(false);
+		});
+	}
+	var ignoreSearch = document.getElementById('gm-ignore-search');
+	var ignoreAddBtn = document.getElementById('gm-ignore-add-manual');
+	var ignoreRefreshBtn = document.getElementById('gm-ignore-refresh');
+	function addManualIgnoreEntry() {
+		if (!ignoreSearch) return;
+		var raw = (ignoreSearch.value || '').trim();
+		if (!raw) return;
+		var mId = raw.match(/^id:([0-9]{1,20})$/i);
+		var tok = mId ? ('id:' + mId[1]) : raw.replace(/[^A-Za-z0-9._/-]/g, '').replace(/^\/+|\/+$/g, '');
+		if (!tok || tok.indexOf('..') !== -1 || (!mId && tok.indexOf(':') !== -1)) return;
+		var maps = getIgnoreCatalogMaps();
+		var matched = mId ? maps.byId[mId[1]] : maps.bySlug[tok.toLowerCase()];
+		if (matched && matched.already_mirrored) return;
+		if (matched && matched.repo_id) tok = 'id:' + String(matched.repo_id);
+		var cur = parseIgnoreTokens();
+		if (!cur.some(function (x) { return x.toLowerCase() === tok.toLowerCase(); })) {
+			cur.push(tok);
+			setIgnoreTokens(cur);
+		}
+		ignoreSearch.value = '';
+		renderIgnorePicker();
+	}
+	if (ignoreSearch) {
+		ignoreSearch.addEventListener('input', renderIgnorePicker);
+		ignoreSearch.addEventListener('keydown', function (evt) {
+			if (evt.key === 'Enter') {
+				evt.preventDefault();
+				addManualIgnoreEntry();
+			}
+		});
+	}
+	if (ignoreAddBtn) ignoreAddBtn.addEventListener('click', addManualIgnoreEntry);
+	if (ignoreRefreshBtn) ignoreRefreshBtn.addEventListener('click', function () { loadGitHubCatalog(true); });
 
 	function updateLogDownloadHref(id) {
 		var dl = document.getElementById('gm-logs-download');

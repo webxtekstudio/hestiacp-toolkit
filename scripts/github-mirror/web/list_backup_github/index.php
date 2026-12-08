@@ -342,7 +342,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$dest_path = "git/" . $dest_slug;
 
 		if ($action === "add") {
-			$res = gm_run_ctl([
+			$repo_id_post = trim((string) ($_POST["repo_id"] ?? ""));
+			$add_args = [
 				"add",
 				"--actor", $gm_actor,
 				"--user", $target_user,
@@ -352,7 +353,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 				"--retention", $retention,
 				"--retention-count", $ret_count,
 				"--schedule", $schedule,
-			]);
+			];
+			if (preg_match('/^[0-9]{1,20}$/', $repo_id_post) === 1) {
+				$add_args[] = "--repo-id";
+				$add_args[] = $repo_id_post;
+			}
+			$res = gm_run_ctl($add_args);
 			if ($res["rc"] === 0) {
 				$_SESSION["ok_msg"] = _("Repository added to GitHub Mirrors.");
 			} else {
