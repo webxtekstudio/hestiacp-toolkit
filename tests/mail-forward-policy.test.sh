@@ -326,7 +326,7 @@ else
 fi
 
 # 4b. Red-Team Regression #3/#7/#9: Patched edit/mail/index.php runtime execution (cross-account clone, case bypass, array input, atomic abort)
-edit_rt_out=$(php -d error_reporting=E_ALL -r '
+edit_rt_out=$(php -n -d error_reporting=E_ALL -r '
 define("HESTIA_DIR_BIN", $argv[1] . "/");
 define("HESTIA_MFP_TEST_MODE", true);
 define("HESTIA_MFP_SKIP_LOG", true);
@@ -403,7 +403,8 @@ echo (\$c[\"enabled\"] === true && \$c[\"scope\"] === \"user\") ? \"FAIL_CLOSED_
         fail "Unreadable existing config did not fail closed: $fc_out"
     fi
 else
-    fc_out=$(php -r '
+    chmod 0000 "$TEST_ROOT/locked.conf"
+    fc_out=$(php -n -r '
 define("HESTIA_MFP_TEST_MODE", true);
 define("HESTIA_MFP_SILENCE_ERROR_LOG", true);
 define("HESTIA_MFP_CONF", $argv[1]);
@@ -411,6 +412,7 @@ require_once $argv[2];
 $c = hst_mfp_load_config();
 echo ($c["enabled"] === true && $c["scope"] === "user") ? "FAIL_CLOSED_OK\n" : "FAIL_OPEN\n";
 ' "$TEST_ROOT/locked.conf" "$HELPER_SRC")
+    chmod 0600 "$TEST_ROOT/locked.conf"
     if [ "$fc_out" = "FAIL_CLOSED_OK" ]; then
         pass "Unreadable existing config fails closed (enabled=true, scope=user)"
     else
@@ -692,7 +694,7 @@ if [ "$(id -u)" -eq 0 ]; then
     fi
 
     mv "$INST_HESTIA/web/inc/mail_forward_policy.php" "$INST_HESTIA/web/inc/mail_forward_policy.php.hidden"
-    miss_out=$(php -r 'function _(string $s): string { return $s; } $_SESSION=["error_msg"=>""]; $_POST=["ok_acc"=>"1","v_fwd"=>"a@gmail.com"]; include $argv[1]; echo (!empty($_SESSION["error_msg"])) ? "FAIL_CLOSED" : "FAIL_OPEN";' "$INST_HESTIA/web/add/mail/index.php" 2>&1)
+    miss_out=$(php -n -r 'function _(string $s): string { return $s; } $_SESSION=["error_msg"=>""]; $_POST=["ok_acc"=>"1","v_fwd"=>"a@gmail.com"]; include $argv[1]; echo (!empty($_SESSION["error_msg"])) ? "FAIL_CLOSED" : "FAIL_OPEN";' "$INST_HESTIA/web/add/mail/index.php" 2>&1)
     mv "$INST_HESTIA/web/inc/mail_forward_policy.php.hidden" "$INST_HESTIA/web/inc/mail_forward_policy.php"
     if [ "$miss_out" = "FAIL_CLOSED" ]; then
         pass "Missing mail_forward_policy.php fails closed inside patched add/mail/index.php"
