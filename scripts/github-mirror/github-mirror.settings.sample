@@ -42,6 +42,9 @@ ALLOW_USER_MIRRORS="true"
 # Maximum number of self-service mirrors per non-admin user
 MAX_USER_MIRRORS=10
 
+# Maximum number of GitHub token connections per non-admin user
+MAX_USER_ACCOUNTS=3
+
 # Allowed schedules for user self-service mirrors (comma-separated)
 USER_ALLOWED_SCHEDULES="daily,weekly,manual"
 

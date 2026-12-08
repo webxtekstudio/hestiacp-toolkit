@@ -361,6 +361,7 @@ GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
     sed -n '/^_mirror_id()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_resolve_schedule()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_is_mirror_due()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_resolve_vault_lib()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_load_readonly_token()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_load_scope_token()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_prepare_admin_vault_ssh_key()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
@@ -1468,6 +1469,204 @@ PYEOF
         pass "Mirror delete --purge-files cleans primary/versioned archives while Web UI defaults purge_files=1, aligns info tooltips, and includes per-account filters"
     else
         fail "Mirror delete purge or Web UI confirmation check failed"
+    fi
+
+    # 10. Multi-account GitHub vault profiles, per-user quota overrides, 8-col conf, Option A remove block, and multi-token drift audit
+    if env \
+        HESTIA_MIRROR_CTL_TEST_MODE=1 \
+        HESTIA_MIRROR_TEST_MODE=1 \
+        HESTIA="$GM_SEC_DIR/hestia" \
+        VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+        SETTINGS_FILE="$GM_SEC_DIR/multi.settings" \
+        QUOTAS_FILE="$GM_SEC_DIR/multi-quotas.json" \
+        CONFIG_FILE="$GM_SEC_DIR/multi.conf" \
+        TOKEN_FILE="$GM_SEC_DIR/multi-nonexistent.token" \
+        USER_CONF_DIR="$GM_SEC_DIR/multi.d" \
+        STATE_FILE="$GM_SEC_DIR/state/multi-state.json" \
+        CACHE_DIR="$GM_SEC_DIR/multi-cache" \
+        LOG_FILE="$GM_SEC_DIR/state/multi.log" \
+        VAULT_DIR="$GM_SEC_DIR/multi-vault" \
+        VAULT_KEY_FILE="$GM_SEC_DIR/multi-vault/.master.key" \
+        HOME_ROOT="$GM_SEC_DIR/home" \
+        MIRROR_BIN="$REPO_ROOT/scripts/github-mirror/v-github-mirror" \
+        GM_FN_SCRIPT="$GM_FN_SCRIPT" \
+        GM_CTL_SRC="$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" \
+        GM_MIRROR_SRC="$REPO_ROOT/scripts/github-mirror/v-github-mirror" \
+        GM_UI_INDEX="$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" \
+        GM_UI_TPL="$REPO_ROOT/scripts/github-mirror/web/templates/list_backup_github.php" \
+        python3 - << 'PYEOF'
+import datetime, http.server, importlib.util, json, os, shutil, subprocess, sys, threading
+
+ctl = os.environ["GM_CTL_SRC"]
+mirror_bin = os.environ["GM_MIRROR_SRC"]
+vlib = os.environ["VAULT_LIB"]
+vdir = os.environ["VAULT_DIR"]
+kfile = os.environ["VAULT_KEY_FILE"]
+conf_path = os.environ["CONFIG_FILE"]
+uconf_dir = os.environ["USER_CONF_DIR"]
+quotas_path = os.environ["QUOTAS_FILE"]
+
+spec = importlib.util.spec_from_file_location("gm_vault_multi", vlib)
+vmod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vmod)
+
+# 1. Vault multi-profile CRUD + cross-profile slot mismatch check
+vmod.write_slot("admin", None, profile="default", pat="pat_def", label="DefaultOrg", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+vmod.write_slot("admin", None, profile="org2", pat="pat_org2", label="OrgTwo", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+vmod.write_slot("user", "user1", profile="default", pat="upat_1", label="U1Def", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+vmod.write_slot("user", "user1", profile="personal", pat="upat_2", label="U1Pers", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+assert [p["profile"] for p in vmod.list_profiles("admin", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")] == ["default", "org2"]
+assert [p["profile"] for p in vmod.list_profiles("user", "user1", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")] == ["default", "personal"]
+
+# Cross-slot envelope tampering (copy user-user1@personal.enc over user-user1@hijack.enc) must fail slot check
+shutil.copyfile(os.path.join(vdir, "user-user1@personal.enc"), os.path.join(vdir, "user-user1@hijack.enc"))
+try:
+    vmod.read_slot("user", "user1", profile="hijack", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+    raise AssertionError("Expected VaultError on cross-profile slot substitution")
+except vmod.VaultError:
+    pass
+os.unlink(os.path.join(vdir, "user-user1@hijack.enc"))
+
+# Clear user1 profiles to test quota enforcement cleanly via CLI
+vmod.clear_slot("user", "user1", profile="personal", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+vmod.clear_slot("user", "user1", profile="default", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+
+soon_exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+class MultiGitHubHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "")
+        if auth == "Bearer tok_default":
+            acct = "def"
+            exp = ""
+        elif auth == "Bearer tok_org2":
+            acct = "org2"
+            exp = soon_exp
+        elif auth == "Bearer upat_a" or auth == "Bearer upat_b":
+            acct = "u1"
+            exp = ""
+        else:
+            self.send_response(401)
+            self.end_headers()
+            return
+
+        if self.path.startswith("/user/repos"):
+            if acct == "def":
+                body = json.dumps([{"id": 1001, "name": "alpha", "full_name": "org-one/alpha", "clone_url": "https://github.com/org-one/alpha.git", "default_branch": "main", "private": True, "archived": False, "fork": False, "disabled": False, "owner": {"login": "org-one", "type": "Organization"}}]).encode()
+            elif acct == "org2":
+                body = json.dumps([{"id": 2001, "name": "beta", "full_name": "org-two/beta", "clone_url": "https://github.com/org-two/beta.git", "default_branch": "main", "private": True, "archived": False, "fork": False, "disabled": False, "owner": {"login": "org-two", "type": "Organization"}}]).encode()
+            else:
+                body = b"[]"
+        elif self.path.startswith("/repos/org-one/alpha"):
+            body = json.dumps({"id": 1001, "full_name": "org-one/alpha", "archived": False, "disabled": False, "owner": {"login": "org-one", "type": "Organization"}}).encode()
+        elif self.path.startswith("/repos/org-two/beta"):
+            body = json.dumps({"id": 2001, "full_name": "org-two/beta", "archived": False, "disabled": False, "owner": {"login": "org-two", "type": "Organization"}}).encode()
+        elif self.path.startswith("/orgs/org-one/repos"):
+            body = json.dumps([
+                {"id": 1001, "name": "alpha", "full_name": "org-one/alpha", "default_branch": "main", "archived": False, "fork": False, "disabled": False},
+                {"id": 1002, "name": "shared-by-org2", "full_name": "org-two/beta", "default_branch": "main", "archived": False, "fork": False, "disabled": False},
+                {"id": 1003, "name": "missing-one", "full_name": "org-one/missing-one", "default_branch": "main", "archived": False, "fork": False, "disabled": False},
+            ]).encode()
+        elif self.path.startswith("/orgs/org-two/repos"):
+            body = json.dumps([
+                {"id": 2001, "name": "beta", "full_name": "org-two/beta", "default_branch": "main", "archived": False, "fork": False, "disabled": False},
+            ]).encode()
+        elif self.path == "/user":
+            body = json.dumps({"login": acct}).encode()
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if exp:
+            self.send_header("github-authentication-token-expiration", exp)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        return
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MultiGitHubHandler)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+try:
+    env_p = dict(os.environ)
+    env_p["GITHUB_API_BASE"] = f"http://127.0.0.1:{port}"
+
+    # 2. Global user quotas (max_mirrors=1, max_accounts=1) vs Admin quota overrides & Admin bypass
+    subprocess.check_call([ctl, "settings-set", "--actor", "admin", "--max-user-mirrors", "1", "--max-user-accounts", "1"], env=env_p, stdout=subprocess.DEVNULL)
+    subprocess.run([ctl, "token-set", "--actor", "user1", "--scope", "user", "--profile", "default", "--label", "U1A"], input="upat_a\n", text=True, env=env_p, check=True, stdout=subprocess.DEVNULL)
+    over_acc = subprocess.run([ctl, "token-set", "--actor", "user1", "--scope", "user", "--profile", "personal", "--label", "U1B"], input="upat_b\n", text=True, env=env_p, capture_output=True)
+    assert over_acc.returncode != 0 and "limit reached (1)" in (over_acc.stderr + over_acc.stdout).lower(), over_acc.stderr
+
+    subprocess.check_call([ctl, "add", "--actor", "user1", "--user", "user1", "--repo", "https://github.com/org-one/u1-first.git", "--branch", "main", "--dest", "git/u1-first"], env=env_p, stdout=subprocess.DEVNULL)
+    over_mir = subprocess.run([ctl, "add", "--actor", "user1", "--user", "user1", "--repo", "https://github.com/org-one/u1-second.git", "--branch", "main", "--dest", "git/u1-second"], env=env_p, capture_output=True, text=True)
+    assert over_mir.returncode != 0 and "limit reached (1)" in (over_mir.stderr + over_mir.stdout).lower(), over_mir.stderr
+
+    # Admin overrides user1 quota -> max_mirrors=3, max_accounts=2
+    set_uq = json.loads(subprocess.check_output([ctl, "settings-set", "--actor", "admin", "--user-quotas-json", json.dumps({"user1": {"max_mirrors": 3, "max_accounts": 2}})], env=env_p, text=True))
+    assert set_uq["user_quotas"]["user1"] == {"max_mirrors": 3, "max_accounts": 2}
+    subprocess.run([ctl, "token-set", "--actor", "user1", "--scope", "user", "--profile", "personal", "--label", "U1B"], input="upat_b\n", text=True, env=env_p, check=True, stdout=subprocess.DEVNULL)
+    subprocess.check_call([ctl, "add", "--actor", "user1", "--user", "user1", "--repo", "https://github.com/org-one/u1-second.git", "--profile", "personal", "--branch", "main", "--dest", "git/u1-second"], env=env_p, stdout=subprocess.DEVNULL)
+    uconf_lines = [l for l in open(os.path.join(uconf_dir, "user1.conf"), "r", encoding="utf-8").read().splitlines() if l and not l.startswith("#")]
+    assert len(uconf_lines[0].split("|")) == 7 and uconf_lines[1].endswith("|personal"), uconf_lines
+
+    # 3. Admin connects 2 named profiles, ignores user quotas, verifies repos --profile & Option A remove guard
+    subprocess.run([ctl, "token-set", "--actor", "admin", "--scope", "admin", "--profile", "default", "--label", "OrgOne"], input="tok_default\n", text=True, env=env_p, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([ctl, "token-set", "--actor", "admin", "--scope", "admin", "--profile", "org2", "--label", "OrgTwo"], input="tok_org2\n", text=True, env=env_p, check=True, stdout=subprocess.DEVNULL)
+
+    add_a1 = json.loads(subprocess.check_output([ctl, "add", "--actor", "admin", "--user", "user1", "--repo", "https://github.com/org-one/alpha.git", "--profile", "default", "--branch", "main", "--dest", "git/alpha"], env=env_p, text=True))
+    add_a2 = json.loads(subprocess.check_output([ctl, "add", "--actor", "admin", "--user", "user1", "--repo", "https://github.com/org-two/beta.git", "--profile", "org2", "--branch", "main", "--dest", "git/beta"], env=env_p, text=True))
+    admin_lines = [l for l in open(conf_path, "r", encoding="utf-8").read().splitlines() if l and not l.startswith("#")]
+    assert len(admin_lines[0].split("|")) == 7 and admin_lines[1].endswith("|org2"), admin_lines
+
+    repos_all = json.loads(subprocess.check_output([ctl, "repos", "--refresh", "--profile", "all", "--actor", "admin"], env=env_p, text=True))
+    assert {r["full_name"] for r in repos_all["repos"]} == {"org-one/alpha", "org-one/missing-one", "org-two/beta"}, repos_all
+    repos_p2 = json.loads(subprocess.check_output([ctl, "repos", "--profile", "org2", "--actor", "admin"], env=env_p, text=True))
+    assert [r["full_name"] for r in repos_p2["repos"]] == ["org-two/beta"] and repos_p2["repos"][0]["profile"] == "org2"
+
+    # Option A: blocking removal of org2 while beta mirror uses it; succeeds once beta is removed
+    clr_blk = subprocess.run([ctl, "token-clear", "--actor", "admin", "--scope", "admin", "--profile", "org2", "--field", "pat"], env=env_p, capture_output=True, text=True)
+    assert clr_blk.returncode != 0 and "still used by 1 active mirror" in clr_blk.stderr, clr_blk.stderr
+
+    # 4. Run multi-profile drift audit with both tokens -> independent expiry warn & cross-profile unmirrored deduplication
+    audit_env = dict(env_p)
+    audit_env["AUDIT_UNMIRRORED_ORG_REPOS"] = "true"
+    audit_env["TOKEN_EXPIRY_WARN_DAYS"] = "14"
+    audit_env["AUDIT_IGNORE_REPOS"] = ""
+    audit_res = subprocess.run(
+        ["bash", "-c", 'set -e; source "$GM_FN_SCRIPT"; REPOS_WARNINGS=(); log() { printf "%s\\n" "$*"; }; audit_github_drift admin'],
+        env=audit_env,
+        capture_output=True,
+        text=True,
+    )
+    assert audit_res.returncode == 0, f"audit_github_drift failed: {audit_res.stdout} {audit_res.stderr}"
+    log_txt = audit_res.stdout
+    assert "[account=OrgTwo]" in log_txt and "expires in" in log_txt, log_txt
+    assert "org-one/missing-one" in log_txt, log_txt
+    assert "'org-two/beta'" not in log_txt, f"Mirror on org2 should deduplicate against unmirrored org-one scan: {log_txt}"
+
+    # Verify Option A clear works once mirror is deleted
+    subprocess.check_call([ctl, "delete", "--actor", "admin", "--id", add_a2["mirror"]["id"]], env=env_p, stdout=subprocess.DEVNULL)
+    subprocess.check_call([ctl, "token-clear", "--actor", "admin", "--scope", "admin", "--profile", "org2", "--field", "pat"], env=env_p, stdout=subprocess.DEVNULL)
+
+    # UI regression checks for multi-connection Vault, quota overrides, and Add/Ignore profile selectors
+    tpl = open(os.environ["GM_UI_TPL"], "r", encoding="utf-8").read()
+    idx = open(os.environ["GM_UI_INDEX"], "r", encoding="utf-8").read()
+    assert 'id="gm-picker-profile"' in tpl and 'id="gm-ignore-profile"' in tpl and 'id="gm-input-profile"' in tpl
+    assert 'id="gm-uq-list"' in tpl and 'id="gm-set-max-accounts"' in tpl and 'id="gm-pat-profile"' in tpl
+    assert '"--max-user-accounts"' in idx and '"--user-quotas-json"' in idx and '"--profile"' in idx
+finally:
+    srv.shutdown()
+PYEOF
+    then
+        pass "Multi-account GitHub vault, per-user quota overrides, 8-col conf, Option A clear block, and multi-token drift audit passed"
+    else
+        fail "Multi-account GitHub vault / quota / drift audit regression test failed"
     fi
 fi
 

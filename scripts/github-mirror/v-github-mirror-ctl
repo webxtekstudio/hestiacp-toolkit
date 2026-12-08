@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     export HESTIA="/usr/local/hestia"
-    unset CONFIG_FILE SETTINGS_FILE TOKEN_FILE USER_CONF_DIR VAULT_DIR VAULT_KEY_FILE \
+    unset CONFIG_FILE SETTINGS_FILE QUOTAS_FILE TOKEN_FILE USER_CONF_DIR VAULT_DIR VAULT_KEY_FILE \
           STATE_FILE CACHE_DIR LOG_FILE MIRROR_BIN HOME_ROOT GITHUB_API_BASE \
           MIRROR_LOCK_FILE VAULT_LIB HESTIA_MIRROR_CTL_TEST_MODE HESTIA_MIRROR_TEST_MODE
 else
@@ -44,6 +44,7 @@ if _IS_ROOT:
     HESTIA = "/usr/local/hestia"
     CONFIG_FILE = "/etc/hestiacp-github-mirror.conf"
     SETTINGS_FILE = "/etc/hestiacp-github-mirror.settings"
+    QUOTAS_FILE = "/etc/hestiacp-github-mirror.d/quotas.json"
     TOKEN_FILE = "/etc/hestiacp-github-mirror.token"
     USER_CONF_DIR = "/etc/hestiacp-github-mirror.d/users"
     VAULT_DIR = "/etc/hestiacp-github-mirror.d/vault"
@@ -60,6 +61,7 @@ else:
     HESTIA = os.environ.get("HESTIA", "/usr/local/hestia").rstrip("/")
     CONFIG_FILE = os.environ.get("CONFIG_FILE", "/etc/hestiacp-github-mirror.conf")
     SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "/etc/hestiacp-github-mirror.settings")
+    QUOTAS_FILE = os.environ.get("QUOTAS_FILE", "/etc/hestiacp-github-mirror.d/quotas.json")
     TOKEN_FILE = os.environ.get("TOKEN_FILE", "/etc/hestiacp-github-mirror.token")
     USER_CONF_DIR = os.environ.get("USER_CONF_DIR", "/etc/hestiacp-github-mirror.d/users")
     VAULT_DIR = os.environ.get("VAULT_DIR", "/etc/hestiacp-github-mirror.d/vault")
@@ -199,6 +201,7 @@ def load_settings() -> dict:
         "default_schedule": "daily",
         "allow_user_mirrors": True,
         "max_user_mirrors": 10,
+        "max_user_accounts": 3,
         "user_allowed_schedules": ["daily", "weekly", "manual"],
     }
     if not os.path.isfile(SETTINGS_FILE) or os.path.islink(SETTINGS_FILE):
@@ -239,6 +242,7 @@ def load_settings() -> dict:
     cfg["default_schedule"] = ds if is_valid_schedule(ds, allow_inherit=False) else "daily"
     cfg["allow_user_mirrors"] = as_bool(raw_map.get("ALLOW_USER_MIRRORS"), True)
     cfg["max_user_mirrors"] = as_int(raw_map.get("MAX_USER_MIRRORS"), 10, 1)
+    cfg["max_user_accounts"] = min(20, as_int(raw_map.get("MAX_USER_ACCOUNTS"), 3, 1))
     scheds = [
         s.strip().lower()
         for s in raw_map.get("USER_ALLOWED_SCHEDULES", "daily,weekly,manual").split(",")
@@ -284,6 +288,7 @@ def save_settings(cfg: dict) -> None:
         f'DEFAULT_SCHEDULE="{cfg["default_schedule"]}"',
         f'ALLOW_USER_MIRRORS="{"true" if cfg["allow_user_mirrors"] else "false"}"',
         f'MAX_USER_MIRRORS={int(cfg["max_user_mirrors"])}',
+        f'MAX_USER_ACCOUNTS={int(cfg.get("max_user_accounts", 3))}',
         f'USER_ALLOWED_SCHEDULES="{",".join(cfg["user_allowed_schedules"])}"',
         "",
     ]
@@ -302,6 +307,93 @@ def save_settings(cfg: dict) -> None:
     finally:
         os.close(fd)
     os.replace(tmp_path, SETTINGS_FILE)
+
+
+def load_user_quotas() -> dict[str, dict]:
+    if not os.path.isfile(QUOTAS_FILE) or os.path.islink(QUOTAS_FILE):
+        return {}
+    try:
+        with open(QUOTAS_FILE, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for uname, qobj in raw.items():
+        if not isinstance(uname, str) or not USER_RE.match(uname) or ".." in uname or not isinstance(qobj, dict):
+            continue
+        mm = qobj.get("max_mirrors")
+        ma = qobj.get("max_accounts")
+        mm_val = int(mm) if isinstance(mm, int) and 1 <= mm <= 500 else None
+        ma_val = int(ma) if isinstance(ma, int) and 1 <= ma <= 20 else None
+        if mm_val is not None or ma_val is not None:
+            out[uname] = {"max_mirrors": mm_val, "max_accounts": ma_val}
+    return out
+
+
+def save_user_quotas(quotas: dict[str, dict]) -> dict[str, dict]:
+    cleaned: dict[str, dict] = {}
+    for uname, qobj in (quotas or {}).items():
+        if not isinstance(uname, str) or not USER_RE.match(uname) or ".." in uname or not isinstance(qobj, dict):
+            fail(f"Invalid username in user quotas: '{uname}'")
+        mm_raw = qobj.get("max_mirrors")
+        ma_raw = qobj.get("max_accounts")
+        mm_val = None
+        ma_val = None
+        if mm_raw not in (None, "", 0, "0"):
+            try:
+                mm_val = int(mm_raw)
+                if mm_val < 1 or mm_val > 500:
+                    raise ValueError()
+            except ValueError:
+                fail(f"max_mirrors for '{uname}' must be between 1 and 500")
+        if ma_raw not in (None, "", 0, "0"):
+            try:
+                ma_val = int(ma_raw)
+                if ma_val < 1 or ma_val > 20:
+                    raise ValueError()
+            except ValueError:
+                fail(f"max_accounts for '{uname}' must be between 1 and 20")
+        if mm_val is not None or ma_val is not None:
+            cleaned[uname] = {"max_mirrors": mm_val, "max_accounts": ma_val}
+
+    parent = os.path.dirname(QUOTAS_FILE) or "/etc/hestiacp-github-mirror.d"
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    if os.path.islink(QUOTAS_FILE):
+        fail(f"Refusing symlink quotas file: {QUOTAS_FILE}")
+    tmp_path = os.path.join(parent, f".quotas.tmp.{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        os.write(fd, (json.dumps(cleaned, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, QUOTAS_FILE)
+    return cleaned
+
+
+def effective_user_quotas(user: str, settings: dict, quotas: dict | None = None) -> tuple[int, int]:
+    qmap = load_user_quotas() if quotas is None else quotas
+    override = qmap.get(user, {})
+    max_m = override.get("max_mirrors")
+    max_a = override.get("max_accounts")
+    return (
+        max_m if isinstance(max_m, int) and max_m >= 1 else int(settings.get("max_user_mirrors", 10)),
+        max_a if isinstance(max_a, int) and max_a >= 1 else int(settings.get("max_user_accounts", 3)),
+    )
+
+
+def _cache_path_for(scope: str, user: str | None, profile: str = "default") -> str:
+    prof = vault.normalize_profile(profile)
+    base = "admin" if scope == "admin" else f"user-{user}"
+    suffix = "" if prof == "default" else f"@{prof}"
+    return os.path.join(CACHE_DIR, f"repos-{base}{suffix}.json")
 
 
 def mirror_id(scope: str, user: str, dest_path: str) -> str:
@@ -462,6 +554,11 @@ def parse_conf_file(path: str, scope: str, forced_user: str | None = None) -> li
             sched = parts[6].lower() if len(parts) >= 7 and parts[6] else "inherit"
             if not is_valid_schedule(sched, allow_inherit=True):
                 sched = "inherit"
+            prof_raw = parts[7] if len(parts) >= 8 and parts[7] else "default"
+            try:
+                prof = vault.normalize_profile(prof_raw)
+            except Exception:
+                prof = "default"
             items.append({
                 "id": mirror_id(scope, user, dest),
                 "managed_by": scope,
@@ -472,12 +569,13 @@ def parse_conf_file(path: str, scope: str, forced_user: str | None = None) -> li
                 "retention_mode": ret_mode,
                 "retention_count": ret_count,
                 "schedule": sched,
+                "github_profile": prof,
             })
     return items
 
 
 def format_conf_line(item: dict) -> str:
-    return "|".join([
+    fields = [
         item["user"],
         item["repo_url"],
         item["branch"],
@@ -485,7 +583,11 @@ def format_conf_line(item: dict) -> str:
         item.get("retention_mode", "overwrite"),
         str(item.get("retention_count", 1)),
         item.get("schedule", "inherit"),
-    ])
+    ]
+    prof = item.get("github_profile", "default") or "default"
+    if prof != "default":
+        fields.append(prof)
+    return "|".join(fields)
 
 
 def write_conf_file(path: str, items: list[dict], header: str) -> None:
@@ -709,6 +811,29 @@ def cmd_list(args: list[str]) -> None:
     mirrors_out = []
     summary = {"total": 0, "ok": 0, "warning": 0, "error": 0, "syncing": 0, "pending": 0, "disk_bytes": 0, "user_own_count": user_own_count}
 
+    quotas = load_user_quotas()
+    admin_profiles = vault.list_profiles("admin", vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE) if is_admin else []
+    actor_user_profiles = vault.list_profiles("user", actor, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file="") if not is_admin else []
+
+    admin_m_counts: dict[str, int] = {}
+    user_m_counts: dict[tuple[str, str], int] = {}
+    for rm in raw_mirrors:
+        rp = rm.get("github_profile") or "default"
+        if rm["managed_by"] == "admin":
+            admin_m_counts[rp] = admin_m_counts.get(rp, 0) + 1
+        else:
+            user_m_counts[(rm["user"], rp)] = user_m_counts.get((rm["user"], rp), 0) + 1
+
+    admin_prof_labels: dict[str, str] = {}
+    for p in admin_profiles:
+        p["mirror_count"] = admin_m_counts.get(p["profile"], 0)
+        admin_prof_labels[p["profile"]] = p.get("label") or (f"@{p['github_login']}" if p.get("github_login") else "") or ("Default" if p["profile"] == "default" else p["profile"])
+
+    user_prof_labels: dict[str, str] = {}
+    for p in actor_user_profiles:
+        p["mirror_count"] = user_m_counts.get((actor, p["profile"]), 0)
+        user_prof_labels[p["profile"]] = p.get("label") or (f"@{p['github_login']}" if p.get("github_login") else "") or ("Default" if p["profile"] == "default" else p["profile"])
+
     for m in filtered:
         st = state.get(m["id"], {})
         fallback = {} if st else probe_disk_fallback(m["user"], m["dest_path"])
@@ -717,6 +842,13 @@ def cmd_list(args: list[str]) -> None:
         eff_sched = resolve_effective_schedule(m["schedule"], settings)
         can_manage = is_admin or (m["managed_by"] == "user" and m["user"] == actor and settings["allow_user_mirrors"])
         can_sync = is_admin or can_manage
+        g_prof = m.get("github_profile") or "default"
+        if m["managed_by"] == "admin":
+            g_label = admin_prof_labels.get(g_prof) or ("Default" if g_prof == "default" else g_prof)
+        elif m["user"] == actor and not is_admin:
+            g_label = user_prof_labels.get(g_prof) or ("Default" if g_prof == "default" else g_prof)
+        else:
+            g_label = "Default" if g_prof == "default" else g_prof
 
         entry = {
             "id": m["id"],
@@ -730,6 +862,8 @@ def cmd_list(args: list[str]) -> None:
             "retention_count": m["retention_count"],
             "schedule": m["schedule"],
             "effective_schedule": eff_sched,
+            "github_profile": g_prof,
+            "github_profile_label": g_label,
             "status": status,
             "last_run_at": st.get("last_run_at", ""),
             "last_run_epoch": int(st.get("last_run_epoch") or 0),
@@ -764,24 +898,37 @@ def cmd_list(args: list[str]) -> None:
     vault_info: dict = {}
     if is_admin:
         admin_status = vault.slot_status("admin", vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE)
+        admin_status["mirror_count"] = admin_m_counts.get("default", 0)
         vault_info["admin"] = admin_status
         vault_info["active"] = admin_status
+        vault_info["profiles"] = admin_profiles
         if view_user and view_user != "all" and USER_RE.match(view_user):
+            u_profs = vault.list_profiles("user", view_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file="")
+            for up in u_profs:
+                up["mirror_count"] = user_m_counts.get((view_user, up["profile"]), 0)
             vault_info["user"] = vault.slot_status("user", view_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file="")
+            vault_info["user_profiles"] = u_profs
     else:
         user_status = vault.slot_status("user", actor, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file="")
+        user_status["mirror_count"] = user_m_counts.get((actor, "default"), 0)
         vault_info["user"] = user_status
         vault_info["active"] = user_status
+        vault_info["profiles"] = actor_user_profiles
 
-    print(json.dumps({
+    eff_m, eff_a = effective_user_quotas(actor, settings, quotas)
+    payload_out = {
         "actor": actor,
         "is_admin": is_admin,
         "view_user": view_user,
         "settings": settings,
+        "effective_quotas": {"max_mirrors": eff_m, "max_accounts": eff_a},
         "vault": vault_info,
         "mirrors": mirrors_out,
         "summary": summary,
-    }, indent=2))
+    }
+    if is_admin:
+        payload_out["user_quotas"] = quotas
+    print(json.dumps(payload_out, indent=2))
 
 
 def validate_api_base() -> str:
@@ -861,44 +1008,36 @@ def calc_days_left(exp_raw: str) -> int | None:
     return math.floor((exp_dt - now_utc).total_seconds() / 86400)
 
 
-def cmd_repos(args: list[str]) -> None:
-    actor_arg = None
-    refresh = False
-    i = 0
-    while i < len(args):
-        if args[i] == "--json":
-            i += 1
-        elif args[i] == "--refresh":
-            refresh = True
-            i += 1
-        elif args[i] == "--actor" and i + 1 < len(args):
-            actor_arg = args[i + 1]
-            i += 2
-        else:
-            fail(f"Unknown option for repos: {args[i]}", 2)
-
-    actor, is_admin = resolve_actor(actor_arg)
-    settings = load_settings()
-    if not is_admin and not settings["allow_user_mirrors"]:
-        fail("User self-service mirrors are disabled by administrator")
-
-    scope = "admin" if is_admin else "user"
-    slot_user = None if is_admin else actor
-    slot_name = "admin" if is_admin else f"user-{actor}"
-
+def _fetch_or_load_profile_catalog(
+    scope: str,
+    slot_user: str | None,
+    actor: str,
+    profile_meta: dict,
+    refresh: bool,
+    is_admin: bool,
+) -> tuple[list[dict], str, str]:
+    prof = profile_meta["profile"]
+    prof_label = profile_meta.get("label") or (f"@{profile_meta['github_login']}" if profile_meta.get("github_login") else "") or ("Default" if prof == "default" else prof)
+    legacy_tf = TOKEN_FILE if (is_admin and prof == "default") else ""
     try:
-        slot = vault.read_slot(scope, slot_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if is_admin else "")
+        slot = vault.read_slot(
+            scope,
+            slot_user,
+            profile=prof,
+            vault_dir=VAULT_DIR,
+            master_key_file=VAULT_KEY_FILE,
+            legacy_token_file=legacy_tf,
+        )
     except Exception as exc:
-        print(json.dumps({"configured": False, "repos": [], "error": str(exc)}))
-        return
+        return [], "", str(exc)
 
     pat = slot.get("pat") or ""
     if not pat:
-        print(json.dumps({"configured": False, "repos": [], "error": "No GitHub PAT configured in vault"}))
-        return
+        return [], "", f"Connection '{prof}' has no GitHub PAT configured"
 
+    prof_login = slot.get("github_login") or profile_meta.get("github_login") or ""
     os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-    cache_path = os.path.join(CACHE_DIR, f"repos-{slot_name}.json")
+    cache_path = _cache_path_for(scope, actor, prof)
     repos_list = None
     cached_at = ""
 
@@ -926,8 +1065,7 @@ def cmd_repos(args: list[str]) -> None:
             if hdrs.get("github-authentication-token-expiration") and not exp_header:
                 exp_header = hdrs["github-authentication-token-expiration"]
             if status == 401:
-                print(json.dumps({"configured": True, "repos": [], "error": "GitHub authentication failed (HTTP 401): check or renew your PAT"}))
-                return
+                return [], "", f"GitHub authentication failed for connection '{prof_label}' (HTTP 401): check or renew your PAT"
             if status != 200 or not isinstance(data, list):
                 break
             for item in data:
@@ -988,9 +1126,10 @@ def cmd_repos(args: list[str]) -> None:
                     break
 
         if not seen and not orgs_seen:
-            # Fine-grained PATs scoped only to org repos may return 200 [] on /user/repos unless orgs are known from conf
             conf_items = parse_conf_file(CONFIG_FILE, "admin") if is_admin else parse_conf_file(os.path.join(USER_CONF_DIR, f"{actor}.conf"), "user", actor)
             for ci in conf_items:
+                if (ci.get("github_profile") or "default") != prof:
+                    continue
                 slug = extract_github_slug(ci["repo_url"])
                 if "/" in slug:
                     orgs_seen.add(slug.split("/")[0])
@@ -1035,6 +1174,84 @@ def cmd_repos(args: list[str]) -> None:
             os.close(fd)
         os.replace(tmp_c, cache_path)
 
+    tagged: list[dict] = []
+    for r in repos_list:
+        rc = dict(r)
+        rc["profile"] = prof
+        rc["profile_label"] = prof_label
+        rc["github_login"] = prof_login
+        tagged.append(rc)
+    return tagged, cached_at, ""
+
+
+def cmd_repos(args: list[str]) -> None:
+    actor_arg = None
+    refresh = False
+    req_profile = "all"
+    i = 0
+    while i < len(args):
+        if args[i] == "--json":
+            i += 1
+        elif args[i] == "--refresh":
+            refresh = True
+            i += 1
+        elif args[i] == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        elif args[i] == "--profile" and i + 1 < len(args):
+            req_profile = args[i + 1].strip().lower() or "all"
+            i += 2
+        else:
+            fail(f"Unknown option for repos: {args[i]}", 2)
+
+    actor, is_admin = resolve_actor(actor_arg)
+    settings = load_settings()
+    if not is_admin and not settings["allow_user_mirrors"]:
+        fail("User self-service mirrors are disabled by administrator")
+
+    scope = "admin" if is_admin else "user"
+    slot_user = None if is_admin else actor
+    legacy_tf = TOKEN_FILE if is_admin else ""
+
+    all_profiles = vault.list_profiles(
+        scope,
+        slot_user,
+        vault_dir=VAULT_DIR,
+        master_key_file=VAULT_KEY_FILE,
+        legacy_token_file=legacy_tf,
+    )
+    pat_profiles = [p for p in all_profiles if p.get("has_pat")]
+    if req_profile != "all":
+        try:
+            norm_req = vault.normalize_profile(req_profile)
+        except Exception as exc:
+            fail(str(exc), 2)
+        target_profiles = [p for p in pat_profiles if p["profile"] == norm_req]
+        if not target_profiles:
+            print(json.dumps({"configured": False, "profiles": pat_profiles, "repos": [], "error": f"No GitHub PAT configured for connection '{norm_req}'"}))
+            return
+    else:
+        target_profiles = pat_profiles
+
+    if not target_profiles:
+        print(json.dumps({"configured": False, "profiles": [], "repos": [], "error": "No GitHub PAT configured in vault"}))
+        return
+
+    merged_repos: list[dict] = []
+    latest_fetched = ""
+    errors: list[str] = []
+    for p_meta in target_profiles:
+        p_repos, p_at, p_err = _fetch_or_load_profile_catalog(scope, slot_user, actor, p_meta, refresh, is_admin)
+        if p_err:
+            errors.append(p_err)
+        if p_at and p_at > latest_fetched:
+            latest_fetched = p_at
+        merged_repos.extend(p_repos)
+
+    if errors and not merged_repos:
+        print(json.dumps({"configured": True, "fetched_at": latest_fetched, "profiles": pat_profiles, "repos": [], "error": "; ".join(errors)}))
+        return
+
     all_mirrors = load_all_mirrors(settings)
     visible_mirrors = all_mirrors if is_admin else [m for m in all_mirrors if m["user"] == actor]
     mirrored_map: dict[str, list[str]] = {}
@@ -1047,9 +1264,9 @@ def cmd_repos(args: list[str]) -> None:
 
     ignore_set = {t.lower() for t in parse_ignore_repos(settings.get("audit_ignore_repos", ""))}
 
+    merged_repos.sort(key=lambda r: (r["full_name"].lower(), r.get("profile", "default")))
     annotated = []
-    for r in repos_list:
-        rc = dict(r)
+    for rc in merged_repos:
         users_m = mirrored_map.get(rc["full_name"].lower(), [])
         rc["already_mirrored"] = len(users_m) > 0
         rc["mirrored_users"] = users_m
@@ -1064,29 +1281,37 @@ def cmd_repos(args: list[str]) -> None:
         )
         annotated.append(rc)
 
-    print(json.dumps({"configured": True, "fetched_at": cached_at, "repos": annotated, "error": ""}))
+    print(json.dumps({"configured": True, "fetched_at": latest_fetched, "profiles": pat_profiles, "repos": annotated, "error": "; ".join(errors) if errors else ""}))
 
 
 def _catalog_slug_id_maps() -> tuple[dict[str, str], dict[str, str]]:
     slug_to_id: dict[str, str] = {}
     id_to_slug: dict[str, str] = {}
-    cache_path = os.path.join(CACHE_DIR, "repos-admin.json")
-    if not os.path.isfile(cache_path) or os.path.islink(cache_path):
-        return slug_to_id, id_to_slug
-    try:
-        with open(cache_path, "r", encoding="utf-8") as fh:
-            c_data = json.load(fh)
-        for item in (c_data.get("repos") or []):
-            if not isinstance(item, dict):
-                continue
-            fn = str(item.get("full_name") or "").strip()
-            rid = item.get("repo_id")
-            if fn and isinstance(rid, int) and rid > 0:
-                rid_s = str(rid)
-                slug_to_id[fn.lower()] = rid_s
-                id_to_slug[rid_s] = fn
-    except Exception:
-        pass
+    cache_files: list[str] = []
+    default_cp = os.path.join(CACHE_DIR, "repos-admin.json")
+    if os.path.isfile(default_cp) and not os.path.islink(default_cp):
+        cache_files.append(default_cp)
+    if os.path.isdir(CACHE_DIR) and not os.path.islink(CACHE_DIR):
+        for fname in sorted(os.listdir(CACHE_DIR)):
+            if fname.startswith("repos-admin@") and fname.endswith(".json"):
+                cand = os.path.join(CACHE_DIR, fname)
+                if os.path.isfile(cand) and not os.path.islink(cand):
+                    cache_files.append(cand)
+    for cache_path in cache_files:
+        try:
+            with open(cache_path, "r", encoding="utf-8") as fh:
+                c_data = json.load(fh)
+            for item in (c_data.get("repos") or []):
+                if not isinstance(item, dict):
+                    continue
+                fn = str(item.get("full_name") or "").strip()
+                rid = item.get("repo_id")
+                if fn and isinstance(rid, int) and rid > 0:
+                    rid_s = str(rid)
+                    slug_to_id[fn.lower()] = rid_s
+                    id_to_slug[rid_s] = fn
+        except Exception:
+            pass
     return slug_to_id, id_to_slug
 
 
@@ -1130,12 +1355,12 @@ def with_conf_lock(fn):
 
 
 def cmd_add(args: list[str]) -> None:
-    opts = {"retention": "overwrite", "retention-count": "1", "schedule": "inherit"}
+    opts = {"retention": "overwrite", "retention-count": "1", "schedule": "inherit", "profile": "default"}
     actor_arg = None
     i = 0
     while i < len(args):
         k = args[i]
-        if k in ("--user", "--repo", "--repo-id", "--branch", "--dest", "--retention", "--retention-count", "--schedule") and i + 1 < len(args):
+        if k in ("--user", "--repo", "--repo-id", "--branch", "--dest", "--retention", "--retention-count", "--schedule", "--profile") and i + 1 < len(args):
             opts[k[2:]] = args[i + 1]
             i += 2
         elif k == "--actor" and i + 1 < len(args):
@@ -1182,6 +1407,21 @@ def cmd_add(args: list[str]) -> None:
         fail(f"Schedule '{schedule}' is not allowed for user mirrors (allowed: {', '.join(settings['user_allowed_schedules'])})")
 
     scope = "admin" if is_admin else "user"
+    try:
+        github_profile = vault.normalize_profile(opts.get("profile", "default"))
+    except Exception as exc:
+        fail(str(exc), 2)
+    if github_profile != "default":
+        slot_st = vault.slot_status(
+            scope,
+            None if is_admin else target_user,
+            profile=github_profile,
+            vault_dir=VAULT_DIR,
+            master_key_file=VAULT_KEY_FILE,
+            legacy_token_file="",
+        )
+        if not slot_st.get("configured"):
+            fail(f"GitHub connection '{github_profile}' is not configured in vault")
 
     def _do():
         admin_items = parse_conf_file(CONFIG_FILE, "admin")
@@ -1192,8 +1432,9 @@ def cmd_add(args: list[str]) -> None:
             if existing["user"] == target_user and paths_overlap(existing["dest_path"], dest_path):
                 fail(f"Destination '{dest_path}' collides with existing {existing['managed_by']}-managed mirror '{existing['dest_path']}'")
 
-        if not is_admin and len(user_items) >= settings["max_user_mirrors"]:
-            fail(f"User mirror limit reached ({settings['max_user_mirrors']})")
+        eff_max_mirrors, _ = effective_user_quotas(target_user, settings)
+        if not is_admin and len(user_items) >= eff_max_mirrors:
+            fail(f"User mirror limit reached ({eff_max_mirrors})")
 
         new_item = {
             "id": mirror_id(scope, target_user, dest_path),
@@ -1205,6 +1446,7 @@ def cmd_add(args: list[str]) -> None:
             "retention_mode": retention_mode,
             "retention_count": ret_count,
             "schedule": schedule,
+            "github_profile": github_profile,
         }
 
         if is_admin:
@@ -1226,6 +1468,7 @@ def cmd_add(args: list[str]) -> None:
                 "retention_count": ret_count,
                 "schedule": schedule,
                 "effective_schedule": resolve_effective_schedule(schedule, settings),
+                "github_profile": github_profile,
                 "status": "PENDING",
                 "last_run_at": "",
                 "last_run_epoch": 0,
@@ -1254,7 +1497,7 @@ def cmd_edit(args: list[str]) -> None:
     i = 0
     while i < len(args):
         k = args[i]
-        if k in ("--id", "--repo", "--branch", "--dest", "--retention", "--retention-count", "--schedule") and i + 1 < len(args):
+        if k in ("--id", "--repo", "--branch", "--dest", "--retention", "--retention-count", "--schedule", "--profile") and i + 1 < len(args):
             opts[k[2:]] = args[i + 1]
             i += 2
         elif k == "--actor" and i + 1 < len(args):
@@ -1338,6 +1581,25 @@ def cmd_edit(args: list[str]) -> None:
             if other["user"] == target["user"] and paths_overlap(other["dest_path"], new_dest):
                 fail(f"Destination '{new_dest}' collides with existing mirror '{other['dest_path']}'")
 
+        if "profile" in opts:
+            try:
+                new_profile = vault.normalize_profile(opts["profile"])
+            except Exception as exc:
+                fail(str(exc), 2)
+            if new_profile != "default":
+                p_st = vault.slot_status(
+                    target_scope,
+                    None if target_scope == "admin" else target["user"],
+                    profile=new_profile,
+                    vault_dir=VAULT_DIR,
+                    master_key_file=VAULT_KEY_FILE,
+                    legacy_token_file="",
+                )
+                if not p_st.get("configured"):
+                    fail(f"GitHub connection '{new_profile}' is not configured in vault")
+        else:
+            new_profile = target.get("github_profile", "default") or "default"
+
         new_id = mirror_id(target_scope, target["user"], new_dest)
         updated = {
             "id": new_id,
@@ -1349,6 +1611,7 @@ def cmd_edit(args: list[str]) -> None:
             "retention_mode": new_ret,
             "retention_count": new_cnt,
             "schedule": new_sched,
+            "github_profile": new_profile,
         }
 
         if target_scope == "admin":
@@ -1371,6 +1634,7 @@ def cmd_edit(args: list[str]) -> None:
                 "retention_count": new_cnt,
                 "schedule": new_sched,
                 "effective_schedule": resolve_effective_schedule(new_sched, settings),
+                "github_profile": new_profile,
             })
             st["mirrors"][new_id] = prev
         mutate_state(_upd)
@@ -1767,6 +2031,7 @@ def cmd_logs(args: list[str]) -> None:
 def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
     scope = ""
     label = ""
+    profile_raw = "default"
     actor_arg = None
     i = 0
     while i < len(args):
@@ -1775,6 +2040,9 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
             i += 2
         elif args[i] == "--label" and i + 1 < len(args):
             label = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--profile" and i + 1 < len(args):
+            profile_raw = args[i + 1].strip()
             i += 2
         elif args[i] == "--actor" and i + 1 < len(args):
             actor_arg = args[i + 1]
@@ -1794,21 +2062,48 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
     if is_ssh and scope != "admin":
         fail("SSH deploy keys are supported for admin scope only")
 
-    raw_secret = sys.stdin.read()
+    try:
+        profile = vault.normalize_profile(profile_raw)
+    except Exception as exc:
+        fail(str(exc), 2)
+
     slot_user = None if scope == "admin" else actor
+    if scope == "user" and not is_admin:
+        existing_profiles = [
+            p["profile"]
+            for p in vault.list_profiles(
+                "user",
+                actor,
+                vault_dir=VAULT_DIR,
+                master_key_file=VAULT_KEY_FILE,
+                legacy_token_file="",
+            )
+        ]
+        if profile not in existing_profiles:
+            _, eff_max_accounts = effective_user_quotas(actor, settings)
+            if len(existing_profiles) >= eff_max_accounts:
+                fail(f"User GitHub connection limit reached ({eff_max_accounts})")
+
+    raw_secret = sys.stdin.read()
+    legacy_tf = TOKEN_FILE if (scope == "admin" and profile == "default") else ""
 
     if is_ssh:
         key_text = raw_secret.strip()
         if "PRIVATE KEY" not in key_text or len(key_text) < 64:
             fail("Invalid SSH private key format")
-        st = vault.write_slot(scope, slot_user, ssh_key=key_text, label=label or "Admin Deploy Key", vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+        def_label = "Admin Deploy Key" if profile == "default" else f"Admin Deploy Key ({profile})"
+        st = vault.write_slot(scope, slot_user, profile=profile, ssh_key=key_text, label=label or def_label, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
     else:
         pat = raw_secret.splitlines()[0].strip() if raw_secret.strip() else ""
         if not pat or any(c.isspace() for c in pat) or len(pat) > 512:
             fail("Invalid GitHub token format (must be a single non-empty token without whitespace)")
-        st = vault.write_slot(scope, slot_user, pat=pat, label=label or ("Admin PAT" if scope == "admin" else f"{actor} PAT"), vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+        if scope == "admin":
+            def_label = "Admin PAT" if profile == "default" else f"Admin ({profile})"
+        else:
+            def_label = f"{actor} PAT" if profile == "default" else f"{actor} ({profile})"
+        st = vault.write_slot(scope, slot_user, profile=profile, pat=pat, label=label or def_label, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
 
-    cache_file = os.path.join(CACHE_DIR, f"repos-{'admin' if scope == 'admin' else 'user-' + actor}.json")
+    cache_file = _cache_path_for(scope, actor, profile)
     if os.path.exists(cache_file):
         try:
             os.unlink(cache_file)
@@ -1819,11 +2114,15 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
 
 def cmd_token_test(args: list[str]) -> None:
     scope = ""
+    profile_raw = "default"
     actor_arg = None
     i = 0
     while i < len(args):
         if args[i] == "--scope" and i + 1 < len(args):
             scope = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--profile" and i + 1 < len(args):
+            profile_raw = args[i + 1].strip()
             i += 2
         elif args[i] == "--actor" and i + 1 < len(args):
             actor_arg = args[i + 1]
@@ -1837,9 +2136,15 @@ def cmd_token_test(args: list[str]) -> None:
     if scope == "admin" and not is_admin:
         fail("Permission denied: only admin can test the admin token")
 
+    try:
+        profile = vault.normalize_profile(profile_raw)
+    except Exception as exc:
+        fail(str(exc), 2)
+
     slot_user = None if scope == "admin" else actor
-    slot = vault.read_slot(scope, slot_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
-    st_meta = vault.slot_status(scope, slot_user, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+    legacy_tf = TOKEN_FILE if (scope == "admin" and profile == "default") else ""
+    slot = vault.read_slot(scope, slot_user, profile=profile, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+    st_meta = vault.slot_status(scope, slot_user, profile=profile, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
     pat = slot.get("pat") or ""
     if not pat:
         print(json.dumps({**st_meta, "valid": False, "login": "", "days_left": None, "error": "No PAT configured"}))
@@ -1852,7 +2157,7 @@ def cmd_token_test(args: list[str]) -> None:
 
     if status == 200:
         if st_meta.get("encrypted"):
-            vault.update_slot_metadata(scope, slot_user, expires_at=exp_raw, github_login=login, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
+            vault.update_slot_metadata(scope, slot_user, profile=profile, expires_at=exp_raw, github_login=login, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
         print(json.dumps({**st_meta, "valid": True, "login": login, "expires_at": exp_raw, "days_left": days_left, "error": ""}))
         return
 
@@ -1867,6 +2172,8 @@ def cmd_token_test(args: list[str]) -> None:
 def cmd_token_clear(args: list[str]) -> None:
     scope = ""
     field = "all"
+    profile_raw = "default"
+    force = False
     actor_arg = None
     i = 0
     while i < len(args):
@@ -1876,6 +2183,12 @@ def cmd_token_clear(args: list[str]) -> None:
         elif args[i] == "--field" and i + 1 < len(args):
             field = args[i + 1].strip()
             i += 2
+        elif args[i] == "--profile" and i + 1 < len(args):
+            profile_raw = args[i + 1].strip()
+            i += 2
+        elif args[i] == "--force":
+            force = True
+            i += 1
         elif args[i] == "--actor" and i + 1 < len(args):
             actor_arg = args[i + 1]
             i += 2
@@ -1888,9 +2201,28 @@ def cmd_token_clear(args: list[str]) -> None:
     if scope == "admin" and not is_admin:
         fail("Permission denied")
 
+    try:
+        profile = vault.normalize_profile(profile_raw)
+    except Exception as exc:
+        fail(str(exc), 2)
+
     slot_user = None if scope == "admin" else actor
-    st = vault.clear_slot(scope, slot_user, field=field, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=TOKEN_FILE if scope == "admin" else "")
-    cache_file = os.path.join(CACHE_DIR, f"repos-{'admin' if scope == 'admin' else 'user-' + actor}.json")
+    legacy_tf = TOKEN_FILE if (scope == "admin" and profile == "default") else ""
+
+    if not force and field in ("all", "pat"):
+        scope_items = (
+            parse_conf_file(CONFIG_FILE, "admin")
+            if scope == "admin"
+            else parse_conf_file(os.path.join(USER_CONF_DIR, f"{actor}.conf"), "user", forced_user=actor)
+        )
+        in_use = sum(1 for m in scope_items if (m.get("github_profile") or "default") == profile)
+        if in_use > 0:
+            cur_st = vault.slot_status(scope, slot_user, profile=profile, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+            if field == "all" or not cur_st.get("has_ssh_key"):
+                fail(f"Cannot remove GitHub connection '{profile}': still used by {in_use} active mirror(s). Reassign or remove those mirrors first.")
+
+    st = vault.clear_slot(scope, slot_user, profile=profile, field=field, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+    cache_file = _cache_path_for(scope, actor, profile)
     if os.path.exists(cache_file):
         try:
             os.unlink(cache_file)
@@ -1928,7 +2260,7 @@ def cmd_settings(args: list[str], write_mode: bool) -> None:
             "--notify-on-success", "--notify-on-warnings", "--github-api-audit",
             "--audit-unmirrored", "--audit-ignore-repos", "--token-expiry-warn-days",
             "--default-schedule", "--allow-user-mirrors", "--max-user-mirrors",
-            "--user-allowed-schedules"
+            "--max-user-accounts", "--user-quotas-json", "--user-allowed-schedules"
         ) and i + 1 < len(args):
             updates[k[2:]] = args[i + 1]
             i += 2
@@ -1992,11 +2324,27 @@ def cmd_settings(args: list[str], write_mode: bool) -> None:
             if "max-user-mirrors" in updates:
                 try:
                     m = int(updates["max-user-mirrors"])
-                    if m < 1 or m > 100:
+                    if m < 1 or m > 500:
                         raise ValueError()
                     locked_cfg["max_user_mirrors"] = m
                 except ValueError:
-                    fail("max-user-mirrors must be between 1 and 100")
+                    fail("max-user-mirrors must be between 1 and 500")
+            if "max-user-accounts" in updates:
+                try:
+                    ma = int(updates["max-user-accounts"])
+                    if ma < 1 or ma > 20:
+                        raise ValueError()
+                    locked_cfg["max_user_accounts"] = ma
+                except ValueError:
+                    fail("max-user-accounts must be between 1 and 20")
+            if "user-quotas-json" in updates:
+                try:
+                    q_parsed = json.loads(updates["user-quotas-json"] or "{}")
+                    if not isinstance(q_parsed, dict):
+                        raise ValueError()
+                except ValueError:
+                    fail("Invalid JSON payload for user-quotas-json")
+                save_user_quotas(q_parsed)
             if "user-allowed-schedules" in updates:
                 scheds = [s.strip().lower() for s in updates["user-allowed-schedules"].split(",") if s.strip().lower() in ("daily", "12h", "6h", "weekly", "manual")]
                 if not scheds:
@@ -2008,7 +2356,8 @@ def cmd_settings(args: list[str], write_mode: bool) -> None:
         cfg = with_conf_lock(_save_settings_locked)
     else:
         cfg = load_settings()
-    print(json.dumps({"status": "ok", "settings": cfg}, indent=2))
+    quotas = load_user_quotas()
+    print(json.dumps({"status": "ok", "settings": cfg, "user_quotas": quotas}, indent=2))
 
 
 def cmd_export(args: list[str]) -> None:
@@ -2086,18 +2435,18 @@ def usage() -> None:
         "Usage: v-github-mirror-ctl <subcommand> [options]\n"
         "Subcommands:\n"
         "  list --json [--actor USER] [--view-user USER|all]\n"
-        "  repos --json [--refresh] [--actor USER]\n"
-        "  add --user USER --repo URL --branch BR --dest PATH [--retention MODE] [--retention-count N] [--schedule SCHED] [--actor USER]\n"
-        "  edit --id ID [--repo URL] [--branch BR] [--dest PATH] [--retention MODE] [--retention-count N] [--schedule SCHED] [--actor USER]\n"
+        "  repos --json [--refresh] [--profile PROFILE|all] [--actor USER]\n"
+        "  add --user USER --repo URL --branch BR --dest PATH [--profile PROFILE] [--retention MODE] [--retention-count N] [--schedule SCHED] [--actor USER]\n"
+        "  edit --id ID [--repo URL] [--branch BR] [--dest PATH] [--profile PROFILE] [--retention MODE] [--retention-count N] [--schedule SCHED] [--actor USER]\n"
         "  delete --id ID [--purge-files] [--actor USER]\n"
         "  sync [--id ID[,ID2...] | --all] [--async] [--actor USER]\n"
         "  export --id ID [--actor USER]\n"
         "  audit --json [--actor USER]\n"
         "  logs [--id ID] [--lines N] [--view-user USER|all] [--actor USER]\n"
-        "  token-set --scope admin|user [--label TEXT] [--actor USER]  (reads PAT from stdin)\n"
-        "  ssh-key-set --scope admin [--label TEXT] [--actor USER]      (reads key from stdin)\n"
-        "  token-test --scope admin|user [--actor USER]\n"
-        "  token-clear --scope admin|user [--field pat|ssh_key|all] [--actor USER]\n"
+        "  token-set --scope admin|user [--profile PROFILE] [--label TEXT] [--actor USER]  (reads PAT from stdin)\n"
+        "  ssh-key-set --scope admin [--profile PROFILE] [--label TEXT] [--actor USER]      (reads key from stdin)\n"
+        "  token-test --scope admin|user [--profile PROFILE] [--actor USER]\n"
+        "  token-clear --scope admin|user [--profile PROFILE] [--field pat|ssh_key|all] [--force] [--actor USER]\n"
         "  vault-migrate [--actor USER]\n"
         "  settings-get [--actor USER]\n"
         "  settings-set [options] [--actor USER]\n"

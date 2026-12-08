@@ -25,6 +25,8 @@ DEFAULT_MASTER_KEY_FILE = "/etc/hestiacp-github-mirror.d/.vault.key"
 DEFAULT_LEGACY_ADMIN_TOKEN_FILE = "/etc/hestiacp-github-mirror.token"
 
 _USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_RESERVED_PROFILES = frozenset({"all"})
 _ENVELOPE_VERSION = 1
 _ENVELOPE_ALG = "aes-256-cbc-pbkdf2-hmac-sha256"
 _PROTECTED_SYSTEM_DIRS = frozenset({
@@ -65,13 +67,29 @@ def _check_safe_path_no_symlink(path: str) -> None:
         raise VaultError(f"Refusing symlink path: {path}")
 
 
-def _validate_slot(scope: str, user: str | None = None) -> str:
+def normalize_profile(profile: str | None) -> str:
+    """Validate and normalize a named GitHub connection profile ID."""
+    if profile is None:
+        return "default"
+    if not isinstance(profile, str):
+        raise VaultError("Invalid GitHub connection profile type")
+    raw = profile.strip().lower()
+    if not raw or raw == "default":
+        return "default"
+    if raw in _RESERVED_PROFILES or not _PROFILE_RE.match(raw):
+        raise VaultError(f"Invalid GitHub connection profile '{profile}'")
+    return raw
+
+
+def _validate_slot(scope: str, user: str | None = None, profile: str = "default") -> str:
+    prof = normalize_profile(profile)
     if scope == "admin":
-        return "admin"
+        return "admin" if prof == "default" else f"admin@{prof}"
     if scope == "user":
         if not user or not _USER_RE.match(user) or ".." in user:
             raise VaultError("Invalid username for user vault slot")
-        return f"user-{user}"
+        base = f"user-{user}"
+        return base if prof == "default" else f"{base}@{prof}"
     raise VaultError(f"Invalid vault scope: {scope}")
 
 
@@ -292,17 +310,19 @@ def read_slot(
     scope: str,
     user: str | None = None,
     *,
+    profile: str = "default",
     vault_dir: str = DEFAULT_VAULT_DIR,
     master_key_file: str = DEFAULT_MASTER_KEY_FILE,
     legacy_token_file: str = DEFAULT_LEGACY_ADMIN_TOKEN_FILE,
 ) -> dict:
     """Decrypt and return the slot dictionary for admin or user scope.
 
-    Admin scope transparently falls back to legacy_token_file when admin.enc
-    does not exist yet. User scope reads only user-<user>.enc and never falls
-    back to admin credentials.
+    Admin default profile transparently falls back to legacy_token_file when
+    admin.enc does not exist yet. Named profiles and user scopes never fall back
+    to admin or legacy credentials.
     """
-    slot_name = _validate_slot(scope, user)
+    prof = normalize_profile(profile)
+    slot_name = _validate_slot(scope, user, prof)
     enc_path = _slot_path(slot_name, vault_dir)
 
     if os.path.exists(enc_path):
@@ -317,7 +337,7 @@ def read_slot(
         payload["_legacy_plaintext"] = False
         return payload
 
-    if scope == "admin":
+    if scope == "admin" and prof == "default":
         legacy_pat = _read_legacy_admin_token(legacy_token_file)
         if legacy_pat:
             return {
@@ -347,6 +367,7 @@ def write_slot(
     scope: str,
     user: str | None = None,
     *,
+    profile: str = "default",
     pat: str | None = None,
     ssh_key: str | None = None,
     label: str | None = None,
@@ -357,16 +378,18 @@ def write_slot(
     legacy_token_file: str = DEFAULT_LEGACY_ADMIN_TOKEN_FILE,
 ) -> dict:
     """Create or update an encrypted vault slot and return safe status metadata."""
-    slot_name = _validate_slot(scope, user)
+    prof = normalize_profile(profile)
+    slot_name = _validate_slot(scope, user, prof)
     if scope == "user" and ssh_key is not None and ssh_key != "":
         raise VaultError("SSH deploy keys are supported for admin scope only")
 
     existing = read_slot(
         scope,
         user,
+        profile=prof,
         vault_dir=vault_dir,
         master_key_file=master_key_file,
-        legacy_token_file=legacy_token_file,
+        legacy_token_file=legacy_token_file if prof == "default" else "",
     )
 
     payload = {
@@ -379,22 +402,24 @@ def write_slot(
     }
 
     if not payload["pat"] and not payload["ssh_key"]:
-        clear_slot(scope, user, field="all", vault_dir=vault_dir)
+        clear_slot(scope, user, profile=prof, field="all", vault_dir=vault_dir, legacy_token_file=legacy_token_file)
         return slot_status(
             scope,
             user,
+            profile=prof,
             vault_dir=vault_dir,
             master_key_file=master_key_file,
-            legacy_token_file=legacy_token_file,
+            legacy_token_file=legacy_token_file if prof == "default" else "",
         )
 
     master_key = ensure_master_key(master_key_file=master_key_file, vault_dir=vault_dir)
     envelope = _encrypt_payload(master_key, slot_name, payload)
     _atomic_write_json_0400(_slot_path(slot_name, vault_dir), envelope)
 
-    if scope == "admin" and legacy_token_file and os.path.exists(legacy_token_file):
+    if scope == "admin" and prof == "default" and legacy_token_file and os.path.exists(legacy_token_file):
         verified = read_slot(
             "admin",
+            profile="default",
             vault_dir=vault_dir,
             master_key_file=master_key_file,
             legacy_token_file="",
@@ -407,9 +432,10 @@ def write_slot(
     return slot_status(
         scope,
         user,
+        profile=prof,
         vault_dir=vault_dir,
         master_key_file=master_key_file,
-        legacy_token_file=legacy_token_file,
+        legacy_token_file=legacy_token_file if prof == "default" else "",
     )
 
 
@@ -417,6 +443,7 @@ def update_slot_metadata(
     scope: str,
     user: str | None = None,
     *,
+    profile: str = "default",
     expires_at: str | None = None,
     github_login: str | None = None,
     vault_dir: str = DEFAULT_VAULT_DIR,
@@ -424,18 +451,20 @@ def update_slot_metadata(
     legacy_token_file: str = DEFAULT_LEGACY_ADMIN_TOKEN_FILE,
 ) -> None:
     """Update non-secret metadata on an already-encrypted slot."""
-    slot_name = _validate_slot(scope, user)
+    prof = normalize_profile(profile)
+    slot_name = _validate_slot(scope, user, prof)
     enc_path = _slot_path(slot_name, vault_dir)
     if not os.path.exists(enc_path):
         return
     write_slot(
         scope,
         user,
+        profile=prof,
         expires_at=expires_at,
         github_login=github_login,
         vault_dir=vault_dir,
         master_key_file=master_key_file,
-        legacy_token_file=legacy_token_file,
+        legacy_token_file=legacy_token_file if prof == "default" else "",
     )
 
 
@@ -443,23 +472,26 @@ def clear_slot(
     scope: str,
     user: str | None = None,
     *,
+    profile: str = "default",
     field: str = "all",
     vault_dir: str = DEFAULT_VAULT_DIR,
     master_key_file: str = DEFAULT_MASTER_KEY_FILE,
     legacy_token_file: str = DEFAULT_LEGACY_ADMIN_TOKEN_FILE,
 ) -> dict:
     """Clear PAT, SSH key, or the entire encrypted vault slot."""
-    slot_name = _validate_slot(scope, user)
+    prof = normalize_profile(profile)
+    slot_name = _validate_slot(scope, user, prof)
     enc_path = _slot_path(slot_name, vault_dir)
 
     if field not in ("all", "pat", "ssh_key"):
         raise VaultError(f"Unsupported clear field: {field}")
 
+    is_admin_default = (scope == "admin" and prof == "default")
     if field == "all":
         if os.path.exists(enc_path):
             _check_safe_path_no_symlink(enc_path)
             os.unlink(enc_path)
-        if scope == "admin" and legacy_token_file and os.path.exists(legacy_token_file):
+        if is_admin_default and legacy_token_file and os.path.exists(legacy_token_file):
             _check_safe_path_no_symlink(legacy_token_file)
             os.unlink(legacy_token_file)
     elif field == "pat":
@@ -467,14 +499,15 @@ def clear_slot(
             write_slot(
                 scope,
                 user,
+                profile=prof,
                 pat="",
                 expires_at="",
                 github_login="",
                 vault_dir=vault_dir,
                 master_key_file=master_key_file,
-                legacy_token_file=legacy_token_file,
+                legacy_token_file=legacy_token_file if is_admin_default else "",
             )
-        if scope == "admin" and legacy_token_file and os.path.exists(legacy_token_file):
+        if is_admin_default and legacy_token_file and os.path.exists(legacy_token_file):
             _check_safe_path_no_symlink(legacy_token_file)
             os.unlink(legacy_token_file)
     elif field == "ssh_key":
@@ -482,18 +515,20 @@ def clear_slot(
             write_slot(
                 scope,
                 user,
+                profile=prof,
                 ssh_key="",
                 vault_dir=vault_dir,
                 master_key_file=master_key_file,
-                legacy_token_file=legacy_token_file,
+                legacy_token_file=legacy_token_file if is_admin_default else "",
             )
 
     return slot_status(
         scope,
         user,
+        profile=prof,
         vault_dir=vault_dir,
         master_key_file=master_key_file,
-        legacy_token_file=legacy_token_file,
+        legacy_token_file=legacy_token_file if is_admin_default else "",
     )
 
 
@@ -501,21 +536,25 @@ def slot_status(
     scope: str,
     user: str | None = None,
     *,
+    profile: str = "default",
     vault_dir: str = DEFAULT_VAULT_DIR,
     master_key_file: str = DEFAULT_MASTER_KEY_FILE,
     legacy_token_file: str = DEFAULT_LEGACY_ADMIN_TOKEN_FILE,
 ) -> dict:
     """Return safe, non-secret status metadata for a vault slot."""
+    prof = normalize_profile(profile)
     try:
         data = read_slot(
             scope,
             user,
+            profile=prof,
             vault_dir=vault_dir,
             master_key_file=master_key_file,
-            legacy_token_file=legacy_token_file,
+            legacy_token_file=legacy_token_file if prof == "default" else "",
         )
     except VaultError as exc:
         return {
+            "profile": prof,
             "configured": False,
             "encrypted": False,
             "legacy_plaintext": False,
@@ -531,6 +570,7 @@ def slot_status(
     has_pat = bool(data.get("pat"))
     has_ssh = bool(data.get("ssh_key"))
     return {
+        "profile": prof,
         "configured": has_pat or has_ssh,
         "encrypted": bool(data.get("_encrypted")),
         "legacy_plaintext": bool(data.get("_legacy_plaintext")),
@@ -542,6 +582,49 @@ def slot_status(
         "github_login": data.get("github_login", ""),
         "error": "",
     }
+
+
+def list_profiles(
+    scope: str,
+    user: str | None = None,
+    *,
+    vault_dir: str = DEFAULT_VAULT_DIR,
+    master_key_file: str = DEFAULT_MASTER_KEY_FILE,
+    legacy_token_file: str = DEFAULT_LEGACY_ADMIN_TOKEN_FILE,
+) -> list[dict]:
+    """List all configured encrypted/legacy connection profiles for admin or a user."""
+    base_slot = _validate_slot(scope, user, "default")
+    has_default = os.path.exists(_slot_path(base_slot, vault_dir)) or (
+        scope == "admin" and bool(legacy_token_file) and os.path.exists(legacy_token_file)
+    )
+    named: set[str] = set()
+    if os.path.isdir(vault_dir) and not os.path.islink(vault_dir):
+        prefix = f"{base_slot}@"
+        for fname in os.listdir(vault_dir):
+            if not fname.startswith(prefix) or not fname.endswith(".enc"):
+                continue
+            raw_p = fname[len(prefix) : -4]
+            try:
+                norm_p = normalize_profile(raw_p)
+            except VaultError:
+                continue
+            if norm_p != "default":
+                named.add(norm_p)
+
+    ordered = (["default"] if has_default else []) + sorted(named)
+    out: list[dict] = []
+    for p in ordered:
+        st = slot_status(
+            scope,
+            user,
+            profile=p,
+            vault_dir=vault_dir,
+            master_key_file=master_key_file,
+            legacy_token_file=legacy_token_file if (scope == "admin" and p == "default") else "",
+        )
+        if st["configured"] or st["legacy_plaintext"] or st["error"]:
+            out.append(st)
+    return out
 
 
 def migrate_legacy_admin_token(

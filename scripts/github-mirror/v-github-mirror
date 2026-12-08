@@ -10,6 +10,7 @@ if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     HESTIA="/usr/local/hestia"
     CONFIG_FILE="/etc/hestiacp-github-mirror.conf"
     SETTINGS_FILE="/etc/hestiacp-github-mirror.settings"
+    QUOTAS_FILE="/etc/hestiacp-github-mirror.d/quotas.json"
     LOG_FILE="/var/log/hestia/github-mirror.log"
     STAGE_BASE="/var/lib/hestiacp-github-mirror"
     TOKEN_FILE="/etc/hestiacp-github-mirror.token"
@@ -24,6 +25,7 @@ if [ "${EUID:-$(id -u)}" -eq 0 ]; then
 else
     CONFIG_FILE="${CONFIG_FILE:-/etc/hestiacp-github-mirror.conf}"
     SETTINGS_FILE="${SETTINGS_FILE:-/etc/hestiacp-github-mirror.settings}"
+    QUOTAS_FILE="${QUOTAS_FILE:-/etc/hestiacp-github-mirror.d/quotas.json}"
     LOG_FILE="${LOG_FILE:-/var/log/hestia/github-mirror.log}"
     STAGE_BASE="${STAGE_BASE:-/var/lib/hestiacp-github-mirror}"
     TOKEN_FILE="${TOKEN_FILE:-/etc/hestiacp-github-mirror.token}"
@@ -63,6 +65,7 @@ TOKEN_EXPIRY_WARN_DAYS=14
 DEFAULT_SCHEDULE="daily"
 ALLOW_USER_MIRRORS="true"
 MAX_USER_MIRRORS=10
+MAX_USER_ACCOUNTS=3
 USER_ALLOWED_SCHEDULES="daily,weekly,manual"
 
 # ==============================================================================
@@ -782,7 +785,14 @@ _load_readonly_token() {
 _load_scope_token() {
     local scope="${1:-admin}"
     local target_user="${2:-}"
-    local vlib tok=""
+    local profile="${3:-default}"
+    local vlib tok="" slot_enc
+
+    profile=$(printf '%s' "$profile" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    [ -z "$profile" ] && profile="default"
+    if [[ ! "$profile" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || [ "$profile" = "all" ]; then
+        return 1
+    fi
 
     if [ "$scope" = "user" ]; then
         if [[ ! "$target_user" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$target_user" == *".."* ]]; then
@@ -791,14 +801,19 @@ _load_scope_token() {
     fi
 
     if [ "$scope" = "admin" ]; then
-        if [ -f "$VAULT_DIR/admin.enc" ] && command -v python3 >/dev/null 2>&1 && vlib=$(_resolve_vault_lib); then
-            tok=$(python3 - "$vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" << 'PYEOF' 9>&- 2>/dev/null
+        if [ "$profile" = "default" ]; then
+            slot_enc="$VAULT_DIR/admin.enc"
+        else
+            slot_enc="$VAULT_DIR/admin@${profile}.enc"
+        fi
+        if [ -f "$slot_enc" ] && command -v python3 >/dev/null 2>&1 && vlib=$(_resolve_vault_lib); then
+            tok=$(python3 - "$vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" "$profile" << 'PYEOF' 9>&- 2>/dev/null
 import importlib.util, sys
-vlib, vdir, kfile = sys.argv[1:4]
+vlib, vdir, kfile, prof = sys.argv[1:5]
 spec = importlib.util.spec_from_file_location("gm_vault", vlib)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-slot = mod.read_slot("admin", None, vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+slot = mod.read_slot("admin", None, profile=prof, vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
 pat = slot.get("pat") or ""
 if pat:
     sys.stdout.write(pat)
@@ -809,18 +824,26 @@ PYEOF
                 return 0
             fi
         fi
-        _load_readonly_token
-        return $?
+        if [ "$profile" = "default" ]; then
+            _load_readonly_token
+            return $?
+        fi
+        return 1
     fi
 
-    if [ -f "$VAULT_DIR/user-$target_user.enc" ] && command -v python3 >/dev/null 2>&1 && vlib=$(_resolve_vault_lib); then
-        tok=$(python3 - "$vlib" "$target_user" "$VAULT_DIR" "$VAULT_KEY_FILE" << 'PYEOF' 9>&- 2>/dev/null
+    if [ "$profile" = "default" ]; then
+        slot_enc="$VAULT_DIR/user-${target_user}.enc"
+    else
+        slot_enc="$VAULT_DIR/user-${target_user}@${profile}.enc"
+    fi
+    if [ -f "$slot_enc" ] && command -v python3 >/dev/null 2>&1 && vlib=$(_resolve_vault_lib); then
+        tok=$(python3 - "$vlib" "$target_user" "$VAULT_DIR" "$VAULT_KEY_FILE" "$profile" << 'PYEOF' 9>&- 2>/dev/null
 import importlib.util, sys
-vlib, user, vdir, kfile = sys.argv[1:5]
+vlib, user, vdir, kfile, prof = sys.argv[1:6]
 spec = importlib.util.spec_from_file_location("gm_vault", vlib)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-slot = mod.read_slot("user", user, vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
+slot = mod.read_slot("user", user, profile=prof, vault_dir=vdir, master_key_file=kfile, legacy_token_file="")
 pat = slot.get("pat") or ""
 if pat:
     sys.stdout.write(pat)
@@ -836,17 +859,23 @@ PYEOF
 
 _prepare_admin_vault_ssh_key() {
     local out_key_path="$1"
+    local profile="${2:-default}"
     local vlib rc=1
+    profile=$(printf '%s' "$profile" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    [ -z "$profile" ] && profile="default"
+    if [[ ! "$profile" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || [ "$profile" = "all" ]; then
+        return 1
+    fi
     command -v python3 >/dev/null 2>&1 || return 1
     vlib=$(_resolve_vault_lib) || return 1
     install -d -m 0700 -o root -g root "$STAGE_BASE" 2>/dev/null || return 1
-    python3 - "$vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" "$TOKEN_FILE" "$out_key_path" << 'PYEOF' 9>&- 2>/dev/null
+    python3 - "$vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" "$TOKEN_FILE" "$out_key_path" "$profile" << 'PYEOF' 9>&- 2>/dev/null
 import importlib.util, os, sys
-vlib, vdir, kfile, legacy, out_path = sys.argv[1:6]
+vlib, vdir, kfile, legacy, out_path, prof = sys.argv[1:7]
 spec = importlib.util.spec_from_file_location("gm_vault", vlib)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-slot = mod.read_slot("admin", None, vault_dir=vdir, master_key_file=kfile, legacy_token_file=legacy)
+slot = mod.read_slot("admin", None, profile=prof, vault_dir=vdir, master_key_file=kfile, legacy_token_file=legacy if prof == "default" else "")
 ssh_key = slot.get("ssh_key") or ""
 if not ssh_key.strip():
     sys.exit(1)
@@ -1142,6 +1171,7 @@ resolve_remote_ref() {
     local branch="$2"
     local scope="${3:-admin}"
     local target_user="${4:-}"
+    local profile="${5:-default}"
     local out rc tok auth_hdr effective_repo vault_ssh
 
     REMOTE_REF=""
@@ -1164,7 +1194,7 @@ resolve_remote_ref() {
             LAST_GIT_ERR="User-managed mirrors must target https://github.com/<owner>/<repo>"
             return 1
         fi
-        if tok=$(_load_scope_token "user" "$target_user"); then
+        if tok=$(_load_scope_token "user" "$target_user" "$profile"); then
             auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
             out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
@@ -1172,7 +1202,7 @@ resolve_remote_ref() {
             out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
         fi
-    elif tok=$(_load_scope_token "admin" ""); then
+    elif tok=$(_load_scope_token "admin" "" "$profile"); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         effective_repo=$(strip_https_userinfo "$effective_repo")
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
@@ -1185,7 +1215,7 @@ resolve_remote_ref() {
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
-        if _prepare_admin_vault_ssh_key "$vault_ssh"; then
+        if _prepare_admin_vault_ssh_key "$vault_ssh" "$profile"; then
             out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always -c http.followRedirects=false ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
             rm -f "$vault_ssh" 2>/dev/null || true
@@ -1457,6 +1487,7 @@ sync_zip_archive() {
     local slug="$7"
     local scope="${8:-admin}"
     local skip_if_unchanged="${9:-true}"
+    local profile="${10:-default}"
     local local_sha stage_dir stage_git stage_zip out rc tok auth_hdr effective_repo vault_ssh
 
     SYNC_SKIPPED="false"
@@ -1466,7 +1497,7 @@ sync_zip_archive() {
     SYNC_COMMIT_MSG=""
     LAST_GIT_ERR=""
 
-    if ! resolve_remote_ref "$repo" "$branch" "$scope" "$user"; then
+    if ! resolve_remote_ref "$repo" "$branch" "$scope" "$user" "$profile"; then
         log_git_output "$LAST_GIT_ERR"
         return 1
     fi
@@ -1521,7 +1552,7 @@ sync_zip_archive() {
             rm -rf "$stage_dir"
             return 1
         fi
-        if tok=$(_load_scope_token "user" "$user"); then
+        if tok=$(_load_scope_token "user" "$user" "$profile"); then
             auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
             out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
@@ -1529,7 +1560,7 @@ sync_zip_archive() {
             out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         fi
-    elif tok=$(_load_scope_token "admin" ""); then
+    elif tok=$(_load_scope_token "admin" "" "$profile"); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         effective_repo=$(strip_https_userinfo "$effective_repo")
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
@@ -1542,7 +1573,7 @@ sync_zip_archive() {
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
-        if _prepare_admin_vault_ssh_key "$vault_ssh"; then
+        if _prepare_admin_vault_ssh_key "$vault_ssh" "$profile"; then
             out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
             rm -f "$vault_ssh" 2>/dev/null || true
@@ -1735,10 +1766,12 @@ audit_github_drift() {
         local cfile="$1"
         local tok="$2"
         local unmirrored_flag="$3"
+        local target_profile="${4:-default}"
+        local profile_label="${5:-}"
         [ -f "$cfile" ] || return 0
         [ -n "$tok" ] || return 0
 
-        audit_out=$(python3 - "$cfile" "${GITHUB_API_BASE:-https://api.github.com}" "$unmirrored_flag" "${AUDIT_IGNORE_REPOS:-}" "$warn_days" 3<<< "$tok" << 'PYEOF' 9>&-
+        audit_out=$(python3 - "$cfile" "${GITHUB_API_BASE:-https://api.github.com}" "$unmirrored_flag" "${AUDIT_IGNORE_REPOS:-}" "$warn_days" "$target_profile" "$profile_label" 3<<< "$tok" << 'PYEOF' 9>&-
 import datetime
 import json
 import math
@@ -1750,6 +1783,8 @@ import urllib.parse
 import urllib.request
 
 config_path, api_base, check_unmirrored, ignore_raw, warn_days_raw = sys.argv[1:6]
+target_profile = (sys.argv[6].strip().lower() if len(sys.argv) > 6 and sys.argv[6].strip() else "default")
+profile_label = (sys.argv[7].strip() if len(sys.argv) > 7 else "")
 with os.fdopen(3, "r", encoding="utf-8") as _tok_fh:
     token = _tok_fh.readline().strip()
 if not token:
@@ -1797,6 +1832,7 @@ try:
             if len(parts) < 2:
                 continue
             repo_url = re.sub(r"\s+", "", parts[1])
+            row_prof = re.sub(r"\s+", "", parts[7]).lower() if len(parts) >= 8 and re.sub(r"\s+", "", parts[7]) else "default"
             m = (
                 slug_re_https.match(repo_url)
                 or slug_re_ssh.match(repo_url)
@@ -1806,9 +1842,10 @@ try:
                 continue
             owner, repo = m.group(1), m.group(2)
             key = f"{owner}/{repo}".lower()
-            if key not in seen_slugs:
-                seen_slugs.add(key)
-                configured_repos.append((owner, repo))
+            seen_slugs.add(key)
+            if row_prof == target_profile:
+                if (owner, repo) not in configured_repos and key not in {f"{o}/{r}".lower() for o, r in configured_repos}:
+                    configured_repos.append((owner, repo))
 except OSError as exc:
     print(f"INFO|Could not read {config_path} for GitHub drift audit: {exc}")
     sys.exit(0)
@@ -1887,12 +1924,13 @@ def check_token_expiry(exp_raw):
         except ValueError:
             return
     now_utc = datetime.datetime.now(datetime.timezone.utc)
+    acct_tag = f" [account={profile_label}]" if (profile_label and target_profile != "default") else ""
     if exp_dt <= now_utc:
-        print(f"WARN|GitHub PAT has expired ({exp_raw})")
+        print(f"WARN|GitHub PAT{acct_tag} has expired ({exp_raw})")
     else:
         days_left = math.floor((exp_dt - now_utc).total_seconds() / 86400)
         if days_left <= warn_days:
-            print(f"WARN|GitHub PAT expires in {days_left} day(s) ({exp_raw})")
+            print(f"WARN|GitHub PAT{acct_tag} expires in {days_left} day(s) ({exp_raw})")
 
 resolved_slugs = set(seen_slugs)
 resolved_ids = set()
@@ -2024,10 +2062,37 @@ PYEOF
         done <<< "$audit_out"
     }
 
-    local tok=""
+    _list_scope_pat_profiles() {
+        local sc="$1"
+        local su="${2:-}"
+        local vlib
+        if command -v python3 >/dev/null 2>&1 && vlib=$(_resolve_vault_lib); then
+            python3 - "$vlib" "$sc" "$su" "$VAULT_DIR" "$VAULT_KEY_FILE" "$TOKEN_FILE" << 'PYEOF' 9>&- 2>/dev/null || true
+import importlib.util, sys
+vlib, sc, su, vdir, kfile, leg = sys.argv[1:7]
+spec = importlib.util.spec_from_file_location("gm_vault", vlib)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+profs = mod.list_profiles(sc, su or None, vault_dir=vdir, master_key_file=kfile, legacy_token_file=leg if sc == "admin" else "")
+for p in profs:
+    if p.get("has_pat"):
+        lbl = (p.get("label") or p.get("github_login") or p.get("profile") or "default").replace("|", " ").replace("\n", " ")
+        print(f"{p['profile']}|{lbl}")
+PYEOF
+        fi
+    }
+
+    local tok="" prof plabel ran_any="false" prof_line
     if [ "$scope_arg" = "all" ] || [ "$scope_arg" = "admin" ]; then
-        if tok=$(_load_scope_token "admin" ""); then
-            _run_drift_for_conf "$CONFIG_FILE" "$tok" "$check_unmirrored"
+        while IFS='|' read -r prof plabel || [ -n "$prof" ]; do
+            [ -z "$prof" ] && continue
+            if tok=$(_load_scope_token "admin" "" "$prof"); then
+                ran_any="true"
+                _run_drift_for_conf "$CONFIG_FILE" "$tok" "$check_unmirrored" "$prof" "$plabel"
+            fi
+        done < <(_list_scope_pat_profiles "admin" "")
+        if [ "$ran_any" = "false" ] && tok=$(_load_scope_token "admin" "" "default"); then
+            _run_drift_for_conf "$CONFIG_FILE" "$tok" "$check_unmirrored" "default" ""
         fi
     fi
 
@@ -2035,15 +2100,23 @@ PYEOF
         local allow_u
         allow_u=$(printf '%s' "${ALLOW_USER_MIRRORS:-true}" | tr '[:upper:]' '[:lower:]')
         if [ "$allow_u" = "true" ] && [ -d "${USER_CONF_DIR:-}" ]; then
-            local uconf uname utok
+            local uconf uname utok u_ran
             for uconf in "$USER_CONF_DIR"/*.conf; do
                 [ -f "$uconf" ] && [ ! -L "$uconf" ] || continue
                 uname=$(basename "$uconf" .conf)
                 if [[ "$scope_arg" == user:* ]] && [ "$uname" != "${scope_arg#user:}" ]; then
                     continue
                 fi
-                if utok=$(_load_scope_token "user" "$uname"); then
-                    _run_drift_for_conf "$uconf" "$utok" "false"
+                u_ran="false"
+                while IFS='|' read -r prof plabel || [ -n "$prof" ]; do
+                    [ -z "$prof" ] && continue
+                    if utok=$(_load_scope_token "user" "$uname" "$prof"); then
+                        u_ran="true"
+                        _run_drift_for_conf "$uconf" "$utok" "false" "$prof" "$plabel"
+                    fi
+                done < <(_list_scope_pat_profiles "user" "$uname")
+                if [ "$u_ran" = "false" ] && utok=$(_load_scope_token "user" "$uname" "default"); then
+                    _run_drift_for_conf "$uconf" "$utok" "false" "default" ""
                 fi
             done
         fi
@@ -2079,11 +2152,27 @@ if [ "$OPT_AUDIT_ONLY" = "true" ]; then
         FATAL_HANDLED="true"
         exit 1
     fi
-    if ! _load_scope_token "admin" "" >/dev/null && [ "$OPT_SCOPE" = "admin" -o "$OPT_SCOPE" = "all" ]; then
-        msg="ERROR: No read-only token found in vault ($VAULT_DIR) or $TOKEN_FILE."
-        log "$msg"
-        FATAL_HANDLED="true"
-        exit 1
+    if [ "$OPT_SCOPE" = "admin" ] || [ "$OPT_SCOPE" = "all" ]; then
+        _any_admin_tok="false"
+        if _load_scope_token "admin" "" "default" >/dev/null; then
+            _any_admin_tok="true"
+        elif command -v python3 >/dev/null 2>&1 && _vlib=$(_resolve_vault_lib); then
+            _any_admin_tok=$(python3 - "$_vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" "$TOKEN_FILE" << 'PYEOF' 9>&- 2>/dev/null || echo "false"
+import importlib.util, sys
+vlib, vdir, kfile, leg = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("gm_vault", vlib)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print("true" if any(p.get("has_pat") for p in mod.list_profiles("admin", vault_dir=vdir, master_key_file=kfile, legacy_token_file=leg)) else "false")
+PYEOF
+            )
+        fi
+        if [ "$_any_admin_tok" != "true" ]; then
+            msg="ERROR: No read-only token found in vault ($VAULT_DIR) or $TOKEN_FILE."
+            log "$msg"
+            FATAL_HANDLED="true"
+            exit 1
+        fi
     fi
     log "Running GitHub Drift & Token Audit (scope=$OPT_SCOPE)..."
     audit_github_drift "$OPT_SCOPE"
@@ -2126,7 +2215,30 @@ _paths_overlap() {
 MIRROR_ENTRIES=()
 ADMIN_PATH_KEYS=()
 
-while IFS='|' read -r user repo branch dest_path retention_mode retention_count raw_schedule || [ -n "$user" ]; do
+_effective_user_max_mirrors() {
+    local uname="$1"
+    local qfile="${QUOTAS_FILE:-/etc/hestiacp-github-mirror.d/quotas.json}"
+    local def_m="${MAX_USER_MIRRORS:-10}"
+    if [ -f "$qfile" ] && [ ! -L "$qfile" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$qfile" "$uname" "$def_m" << 'PYEOF' 9>&- 2>/dev/null || printf '%s' "$def_m"
+import json, sys
+qf, uname, def_m = sys.argv[1:4]
+try:
+    data = json.load(open(qf, "r", encoding="utf-8"))
+    val = (data.get(uname) or {}).get("max_mirrors")
+    if isinstance(val, int) and val >= 1:
+        print(val)
+    else:
+        print(def_m)
+except Exception:
+    print(def_m)
+PYEOF
+    else
+        printf '%s' "$def_m"
+    fi
+}
+
+while IFS='|' read -r user repo branch dest_path retention_mode retention_count raw_schedule raw_profile || [ -n "$user" ]; do
     user=$(printf '%s' "$user" | tr -d '[:space:]')
     [[ -z "$user" ]] && continue
     [[ "$user" =~ ^# ]] && continue
@@ -2138,8 +2250,10 @@ while IFS='|' read -r user repo branch dest_path retention_mode retention_count 
     retention_count=$(printf '%s' "$retention_count" | tr -d '[:space:]')
     raw_schedule=$(printf '%s' "${raw_schedule:-}" | tr -d '[:space:]')
     [ -z "$raw_schedule" ] && raw_schedule="inherit"
+    raw_profile=$(printf '%s' "${raw_profile:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    [ -z "$raw_profile" ] && raw_profile="default"
 
-    MIRROR_ENTRIES+=("admin|${user}|${repo}|${branch}|${dest_path}|${retention_mode}|${retention_count}|${raw_schedule}")
+    MIRROR_ENTRIES+=("admin|${user}|${repo}|${branch}|${dest_path}|${retention_mode}|${retention_count}|${raw_schedule}|${raw_profile}")
     ADMIN_PATH_KEYS+=("${user}|${dest_path%/}")
 done < "$CONFIG_FILE"
 
@@ -2150,8 +2264,9 @@ if [ "$ALLOW_USER_MIRRORS_LOWER" = "true" ] && [ -d "$USER_CONF_DIR" ]; then
         if [[ ! "$conf_user" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$conf_user" == *".."* ]]; then
             continue
         fi
+        eff_max_u=$(_effective_user_max_mirrors "$conf_user")
         u_count=0
-        while IFS='|' read -r _line_user repo branch dest_path retention_mode retention_count raw_schedule || [ -n "$_line_user" ]; do
+        while IFS='|' read -r _line_user repo branch dest_path retention_mode retention_count raw_schedule raw_profile || [ -n "$_line_user" ]; do
             _line_user=$(printf '%s' "$_line_user" | tr -d '[:space:]')
             [[ -z "$_line_user" ]] && continue
             [[ "$_line_user" =~ ^# ]] && continue
@@ -2163,10 +2278,12 @@ if [ "$ALLOW_USER_MIRRORS_LOWER" = "true" ] && [ -d "$USER_CONF_DIR" ]; then
             retention_count=$(printf '%s' "$retention_count" | tr -d '[:space:]')
             raw_schedule=$(printf '%s' "${raw_schedule:-}" | tr -d '[:space:]')
             [ -z "$raw_schedule" ] && raw_schedule="inherit"
+            raw_profile=$(printf '%s' "${raw_profile:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+            [ -z "$raw_profile" ] && raw_profile="default"
 
             u_count=$((u_count + 1))
-            if [ "$u_count" -gt "$MAX_USER_MIRRORS" ]; then
-                log "[user=$conf_user][scope=user] WARNING: Exceeded MAX_USER_MIRRORS ($MAX_USER_MIRRORS); skipping $(sanitize_repo_url "$repo")"
+            if [ "$u_count" -gt "$eff_max_u" ]; then
+                log "[user=$conf_user][scope=user] WARNING: Exceeded MAX_USER_MIRRORS ($eff_max_u); skipping $(sanitize_repo_url "$repo")"
                 continue
             fi
 
@@ -2184,7 +2301,7 @@ if [ "$ALLOW_USER_MIRRORS_LOWER" = "true" ] && [ -d "$USER_CONF_DIR" ]; then
                 continue
             fi
 
-            MIRROR_ENTRIES+=("user|${conf_user}|${repo}|${branch}|${dest_path}|${retention_mode}|${retention_count}|${raw_schedule}")
+            MIRROR_ENTRIES+=("user|${conf_user}|${repo}|${branch}|${dest_path}|${retention_mode}|${retention_count}|${raw_schedule}|${raw_profile}")
         done < "$uconf"
     done
 fi
@@ -2194,7 +2311,8 @@ NOW_EPOCH=$(date +%s)
 RAN_COUNT=0
 
 for entry in "${MIRROR_ENTRIES[@]}"; do
-    IFS='|' read -r scope user repo branch dest_path retention_mode retention_count raw_schedule <<< "$entry"
+    IFS='|' read -r scope user repo branch dest_path retention_mode retention_count raw_schedule raw_profile <<< "$entry"
+    raw_profile=${raw_profile:-"default"}
 
     # Default values & strict integer validation
     retention_mode=${retention_mode:-"overwrite"}
@@ -2322,7 +2440,7 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
     if [ "$retention_mode" == "overwrite" ]; then
         ZIP_REL="${dest_path}.zip"
         ZIP_FULL="${BASE_DEST_PATH}.zip"
-        if sync_zip_archive "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$ZIP_REL" "$dest_slug" "$scope" "true"; then
+        if sync_zip_archive "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$ZIP_REL" "$dest_slug" "$scope" "true" "$raw_profile"; then
             disk_bytes=$(stat -c '%s' "$ZIP_FULL" 2>/dev/null || echo 0)
             dur_sec=$(( $(date +%s) - start_ts ))
             if [ "$SYNC_SKIPPED" = "true" ]; then
@@ -2350,7 +2468,7 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
         VERSION_ZIP_FULL="${BASE_DEST_PATH}_${TIMESTAMP}.zip"
 
         log "$log_prefix Archiving new version into $VERSION_ZIP_REL..."
-        if sync_zip_archive "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$VERSION_ZIP_REL" "$dest_slug" "$scope" "false"; then
+        if sync_zip_archive "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$VERSION_ZIP_REL" "$dest_slug" "$scope" "false" "$raw_profile"; then
             log "$log_prefix SUCCESS: Archived version $TIMESTAMP ($SYNC_COMMIT_SHORT)."
             disk_bytes=$(stat -c '%s' "$VERSION_ZIP_FULL" 2>/dev/null || echo 0)
             dur_sec=$(( $(date +%s) - start_ts ))

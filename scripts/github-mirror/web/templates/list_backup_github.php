@@ -30,6 +30,21 @@ $gm_error_msg = (string) ($_SESSION["gm_error_msg"] ?? "");
 unset($_SESSION["gm_error_msg"]);
 $gm_pat_configured = !empty($gm_vault_active["has_pat"]);
 $gm_ssh_configured = !empty($gm_vault_active["has_ssh_key"]);
+$gm_vault_profiles = is_array($gm_vault["profiles"] ?? null) ? $gm_vault["profiles"] : [];
+if (empty($gm_vault_profiles) && ($gm_pat_configured || $gm_ssh_configured)) {
+	$gm_vault_profiles = [array_merge(["profile" => "default", "mirror_count" => 0], $gm_vault_active)];
+}
+$gm_pat_profiles = array_values(array_filter($gm_vault_profiles, function ($p) {
+	return !empty($p["has_pat"]);
+}));
+$gm_pat_configured = count($gm_pat_profiles) > 0 || $gm_pat_configured;
+$gm_user_quotas = ($gm_is_admin && is_array($gm_payload["user_quotas"] ?? null)) ? $gm_payload["user_quotas"] : [];
+$gm_effective_quotas = is_array($gm_payload["effective_quotas"] ?? null)
+	? $gm_payload["effective_quotas"]
+	: ["max_mirrors" => (int) ($gm_settings["max_user_mirrors"] ?? 10), "max_accounts" => (int) ($gm_settings["max_user_accounts"] ?? 3)];
+$gm_max_user_mirrors = (int) ($gm_effective_quotas["max_mirrors"] ?? ($gm_settings["max_user_mirrors"] ?? 10));
+$gm_max_user_accounts = (int) ($gm_effective_quotas["max_accounts"] ?? ($gm_settings["max_user_accounts"] ?? 3));
+$gm_user_at_account_limit = (!$gm_is_admin && count($gm_vault_profiles) >= $gm_max_user_accounts);
 $gm_selected_theme = !empty($_SESSION["userTheme"]) ? (string) $_SESSION["userTheme"] : (string) ($_SESSION["THEME"] ?? "default");
 $gm_theme_class = ($gm_selected_theme === "dark") ? "gm-theme-dark" : "gm-theme-light";
 $gm_selected_account = $gm_is_admin ? (string) ($gm_data["selectedAccount"] ?? "") : "";
@@ -593,6 +608,33 @@ dialog.modal.gm-modal.gm-theme-light {
 .gm-mirror-row.gm-row-hidden {
 	display: none !important;
 }
+.gm-profile-select {
+	flex: 0 0 auto;
+	min-width: 155px;
+	max-width: 220px;
+}
+.gm-conn-card {
+	margin-bottom: 10px;
+}
+.gm-conn-head {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+.gm-uq-row {
+	display: grid;
+	grid-template-columns: minmax(140px, 1.4fr) minmax(90px, 1fr) minmax(90px, 1fr) auto;
+	gap: 8px;
+	align-items: center;
+	margin-bottom: 8px;
+}
+@media (max-width: 640px) {
+	.gm-uq-row {
+		grid-template-columns: 1fr;
+	}
+}
 .gm-info-pop {
 	position: fixed;
 	z-index: 9999;
@@ -889,6 +931,9 @@ dialog.modal.gm-modal.gm-theme-light {
 					<span class="hint gm-repo-meta">
 						<i class="fas fa-code-branch icon-dim"></i> <?= tohtml((string) ($m["branch"] ?? "main")) ?>
 						&middot; <?= tohtml((string) $m["dest_path"] . ($ret_mode === "overwrite" ? ".zip" : "_*.zip")) ?>
+						<?php if (count($gm_vault_profiles) > 1 || (!empty($m["github_profile"]) && $m["github_profile"] !== "default")) { ?>
+							&middot; <i class="fas fa-key icon-dim"></i> <?= tohtml((string) (($m["github_profile_label"] ?? "") ?: ($m["github_profile"] ?? "default"))) ?>
+						<?php } ?>
 						<?php if ($ret_mode !== "overwrite") { ?>
 							&middot; <?= tohtml($ret_mode) ?>
 						<?php } ?>
@@ -1034,6 +1079,15 @@ dialog.modal.gm-modal.gm-theme-light {
 
 				<div id="gm-picker-pane">
 					<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+						<select id="gm-picker-profile" class="form-select gm-profile-select" aria-label="<?= tohtml(_("Filter repositories by GitHub connection")) ?>">
+							<option value="all"><?= tohtml(_("All GitHub accounts")) ?></option>
+							<?php foreach ($gm_pat_profiles as $gp) {
+								$gp_id = (string) ($gp["profile"] ?? "default");
+								$gp_lbl = (string) (($gp["label"] ?? "") ?: (!empty($gp["github_login"]) ? "@" . $gp["github_login"] : ($gp_id === "default" ? _("Default") : $gp_id)));
+							?>
+								<option value="<?= tohtml($gp_id) ?>"><?= tohtml($gp_lbl . ($gp_id !== "default" ? " (" . $gp_id . ")" : "")) ?></option>
+							<?php } ?>
+						</select>
 						<input type="search" id="gm-picker-search" class="form-control" style="flex:1; min-width:180px;" placeholder="<?= tohtml(_("Search GitHub repositories...")) ?>">
 						<button type="button" class="button button-secondary" id="gm-picker-refresh">
 							<i class="fas fa-arrows-rotate icon-blue"></i><?= tohtml(_("Refresh")) ?>
@@ -1148,6 +1202,24 @@ dialog.modal.gm-modal.gm-theme-light {
 				</div>
 			</div>
 
+			<div class="gm-field">
+				<label class="form-label" for="gm-input-profile"><?= tohtml(_("GitHub Connection")) ?><?= gm_info_btn(_("Select which encrypted GitHub Vault connection authenticates pulls and drift checks for this repository.")) ?></label>
+				<select class="form-select" id="gm-input-profile" name="profile">
+					<?php
+					$has_def_opt = false;
+					foreach ($gm_vault_profiles as $gp) {
+						$gp_id = (string) ($gp["profile"] ?? "default");
+						if ($gp_id === "default") $has_def_opt = true;
+						$gp_lbl = (string) (($gp["label"] ?? "") ?: (!empty($gp["github_login"]) ? "@" . $gp["github_login"] : ($gp_id === "default" ? _("Default connection") : $gp_id)));
+					?>
+						<option value="<?= tohtml($gp_id) ?>"><?= tohtml($gp_lbl . ($gp_id !== "default" ? " [" . $gp_id . "]" : "")) ?></option>
+					<?php } ?>
+					<?php if (!$has_def_opt) { ?>
+						<option value="default"><?= tohtml(_("Default connection (or public HTTPS)")) ?></option>
+					<?php } ?>
+				</select>
+			</div>
+
 			<div class="gm-grid-2">
 				<div class="gm-field">
 					<label class="form-label" for="gm-input-ret"><?= tohtml(_("Retention Mode")) ?><?= gm_info_btn(_("overwrite keeps a single latest working mirror (ideal with Restic incremental backups); versioned keeps N timestamped snapshots locally; backup applies Daily/Weekly/Monthly rotation.")) ?></label>
@@ -1217,81 +1289,115 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 
 		<div class="gm-modal-body">
-			<p class="hint u-mb10"><?= tohtml(_("Tokens are encrypted at rest (AES-256-CBC + HMAC-SHA256) outside /home and never exposed to user backups or browser HTML.")) ?></p>
-
-			<div class="panel u-mb10">
-				<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-					<div>
-						<strong><?= tohtml($gm_is_admin ? _("Admin GitHub PAT") : _("Your GitHub PAT")) ?>:</strong>
-						<?= gm_info_btn(_("Fine-grained read-only GitHub token (Metadata + Contents: Read-only). Encrypted at rest in an admin/user vault outside /home and never readable by users or backups.")) ?>
-						<?php if ($gm_pat_configured) { ?>
-							<span class="u-text-bold" style="color:var(--icon-color-green, #53ba55);">
-								<i class="fas fa-circle-check icon-green"></i> <?= tohtml(_("Connected")) ?>
-							</span>
-							<?php if (!empty($gm_vault_active["encrypted"])) { ?>
-								<span class="gm-tag gm-tag-ok"><i class="fas fa-lock"></i> <?= tohtml(_("AES-256")) ?></span>
-							<?php } elseif (!empty($gm_vault_active["legacy_plaintext"])) { ?>
-								<span class="gm-tag"><i class="fas fa-triangle-exclamation icon-orange"></i> <?= tohtml(_("Legacy Plaintext")) ?></span>
-							<?php } ?>
-							<div class="hint gm-vault-meta">
-								<?php if (!empty($gm_vault_active["github_login"])) { ?>
-									@<?= tohtml((string) $gm_vault_active["github_login"]) ?>
-								<?php } ?>
-								<?php if (!empty($gm_vault_active["label"])) { ?>
-									&middot; <?= tohtml((string) $gm_vault_active["label"]) ?>
-								<?php } ?>
-								<?php if (!empty($gm_vault_active["expires_at"])) { ?>
-									&middot; <?= tohtml(_("Expires: ") . (string) $gm_vault_active["expires_at"]) ?>
-								<?php } ?>
-							</div>
-						<?php } else { ?>
-							<span class="hint"><?= tohtml(_("Not configured (public repositories only)")) ?></span>
-						<?php } ?>
-					</div>
-					<div style="display:flex; gap:8px; flex-wrap:wrap;">
-						<?php if ($gm_pat_configured) { ?>
-							<form method="post" action="/list/backup/github/">
-								<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
-								<input type="hidden" name="action" value="token_test">
-								<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
-								<button type="submit" class="button button-secondary"><i class="fas fa-plug icon-blue"></i><?= tohtml(_("Test Connection")) ?></button>
-							</form>
-							<button type="button" class="button button-secondary" id="gm-btn-toggle-pat">
-								<i class="fas fa-arrows-rotate icon-orange"></i><?= tohtml(_("Rotate PAT")) ?>
-							</button>
-							<form method="post" action="/list/backup/github/">
-								<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
-								<input type="hidden" name="action" value="token_clear">
-								<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
-								<input type="hidden" name="field" value="pat">
-								<button type="submit" class="button button-secondary button-danger"><i class="fas fa-eraser icon-red"></i><?= tohtml(_("Clear")) ?></button>
-							</form>
-						<?php } ?>
-					</div>
-				</div>
-				<?php if ($gm_is_admin && !empty($gm_vault_active["legacy_plaintext"])) { ?>
-					<div class="u-mt10">
-						<form method="post" action="/list/backup/github/">
-							<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
-							<input type="hidden" name="action" value="vault_migrate">
-							<button type="submit" class="button"><i class="fas fa-lock"></i><?= tohtml(_("Encrypt Legacy Token Now")) ?></button>
-						</form>
-					</div>
+			<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+				<p class="hint" style="margin:0; flex:1;"><?= tohtml(_("Tokens are encrypted at rest (AES-256-CBC + HMAC-SHA256) outside /home and never exposed to user backups or browser HTML.")) ?></p>
+				<?php if (!$gm_is_admin) { ?>
+					<span class="gm-tag"><?= tohtml(sprintf(_("%d / %d connections used"), count($gm_vault_profiles), $gm_max_user_accounts)) ?></span>
 				<?php } ?>
 			</div>
 
+			<?php if (count($gm_vault_profiles) > 0) { ?>
+				<?php foreach ($gm_vault_profiles as $vp) {
+					$vp_id = (string) ($vp["profile"] ?? "default");
+					$vp_lbl = (string) (($vp["label"] ?? "") ?: ($vp_id === "default" ? ($gm_is_admin ? _("Admin Default") : _("Default Connection")) : $vp_id));
+					$vp_mirrors = (int) ($vp["mirror_count"] ?? 0);
+					$vp_has_pat = !empty($vp["has_pat"]);
+				?>
+					<div class="panel gm-conn-card">
+						<div class="gm-conn-head">
+							<div>
+								<strong><?= tohtml($vp_lbl) ?></strong>
+								<span class="gm-tag"><?= tohtml($vp_id) ?></span>
+								<?php if ($vp_has_pat) { ?>
+									<span class="u-text-bold" style="color:var(--icon-color-green, #53ba55);">
+										<i class="fas fa-circle-check icon-green"></i> <?= tohtml(_("Connected")) ?>
+									</span>
+								<?php } ?>
+								<?php if (!empty($vp["encrypted"])) { ?>
+									<span class="gm-tag gm-tag-ok"><i class="fas fa-lock"></i> <?= tohtml(_("AES-256")) ?></span>
+								<?php } elseif (!empty($vp["legacy_plaintext"])) { ?>
+									<span class="gm-tag"><i class="fas fa-triangle-exclamation icon-orange"></i> <?= tohtml(_("Legacy Plaintext")) ?></span>
+								<?php } ?>
+								<span class="gm-tag"><?= tohtml(sprintf(ngettext("%d mirror", "%d mirrors", $vp_mirrors), $vp_mirrors)) ?></span>
+								<div class="hint gm-vault-meta">
+									<?php if (!empty($vp["github_login"])) { ?>
+										@<?= tohtml((string) $vp["github_login"]) ?>
+									<?php } ?>
+									<?php if (!empty($vp["expires_at"])) { ?>
+										<?= !empty($vp["github_login"]) ? "&middot;" : "" ?> <?= tohtml(_("Expires: ") . (string) $vp["expires_at"]) ?>
+									<?php } ?>
+									<?php if (!empty($vp["has_ssh_key"])) { ?>
+										&middot; <?= tohtml(_("SSH key attached")) ?>
+									<?php } ?>
+								</div>
+							</div>
+							<div style="display:flex; gap:8px; flex-wrap:wrap;">
+								<?php if ($vp_has_pat) { ?>
+									<form method="post" action="/list/backup/github/">
+										<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+										<input type="hidden" name="action" value="token_test">
+										<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+										<input type="hidden" name="profile" value="<?= tohtml($vp_id) ?>">
+										<button type="submit" class="button button-secondary"><i class="fas fa-plug icon-blue"></i><?= tohtml(_("Test")) ?></button>
+									</form>
+								<?php } ?>
+								<button type="button" class="button button-secondary gm-btn-rotate-conn" data-profile="<?= tohtml($vp_id) ?>" data-label="<?= tohtml((string) ($vp["label"] ?? "")) ?>">
+									<i class="fas fa-arrows-rotate icon-orange"></i><?= tohtml(_("Rotate")) ?>
+								</button>
+								<form method="post" action="/list/backup/github/">
+									<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+									<input type="hidden" name="action" value="token_clear">
+									<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+									<input type="hidden" name="profile" value="<?= tohtml($vp_id) ?>">
+									<input type="hidden" name="field" value="pat">
+									<button type="submit" class="button button-secondary button-danger" <?= $vp_mirrors > 0 ? 'disabled title="' . tohtml(_("Reassign or remove active mirrors using this connection first.")) . '"' : "" ?>><i class="fas fa-eraser icon-red"></i><?= tohtml(_("Remove")) ?></button>
+								</form>
+							</div>
+						</div>
+						<?php if ($gm_is_admin && $vp_id === "default" && !empty($vp["legacy_plaintext"])) { ?>
+							<div class="u-mt10">
+								<form method="post" action="/list/backup/github/">
+									<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+									<input type="hidden" name="action" value="vault_migrate">
+									<button type="submit" class="button"><i class="fas fa-lock"></i><?= tohtml(_("Encrypt Legacy Token Now")) ?></button>
+								</form>
+							</div>
+						<?php } ?>
+					</div>
+				<?php } ?>
+				<div class="u-mb10">
+					<?php if ($gm_user_at_account_limit) { ?>
+						<span class="hint"><?= tohtml(sprintf(_("GitHub connection limit reached (%d / %d). Ask the administrator to increase your quota or rotate an existing connection."), count($gm_vault_profiles), $gm_max_user_accounts)) ?></span>
+					<?php } else { ?>
+						<button type="button" class="button button-secondary" id="gm-btn-add-conn">
+							<i class="fas fa-circle-plus icon-green"></i><?= tohtml(_("Add GitHub Connection")) ?>
+						</button>
+					<?php } ?>
+				</div>
+			<?php } else { ?>
+				<div class="panel u-mb10">
+					<span class="hint"><?= tohtml(_("No GitHub PAT configured yet (public repositories only).")) ?></span>
+				</div>
+			<?php } ?>
+
 			<div id="gm-pat-form-wrap" class="panel u-mb10" style="display:<?= $gm_pat_configured ? "none" : "block" ?>;">
-				<form method="post" action="/list/backup/github/">
+				<form method="post" action="/list/backup/github/" id="gm-pat-form">
 					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 					<input type="hidden" name="action" value="token_set">
 					<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
-					<div class="gm-field">
-						<label class="form-label" for="gm-pat-input"><?= tohtml($gm_pat_configured ? _("New Fine-Grained Read-Only GitHub PAT") : _("Configure Fine-Grained Read-Only GitHub PAT")) ?></label>
-						<input type="password" class="form-control" id="gm-pat-input" name="pat" required autocomplete="new-password" placeholder="github_pat_...">
+					<div class="gm-grid-2">
+						<div class="gm-field">
+							<label class="form-label" for="gm-pat-profile"><?= tohtml(_("Connection ID")) ?><?= gm_info_btn(_("Short identifier (lowercase letters, numbers, hyphens or underscores, e.g. default, personal, client-a).")) ?></label>
+							<input type="text" class="form-control" id="gm-pat-profile" name="profile" value="<?= tohtml(empty($gm_vault_profiles) ? "default" : "") ?>" required pattern="[a-z0-9][a-z0-9_-]{0,31}" placeholder="personal">
+						</div>
+						<div class="gm-field">
+							<label class="form-label" for="gm-pat-label"><?= tohtml(_("Label")) ?> <span class="optional">(<?= tohtml(_("Optional")) ?>)</span></label>
+							<input type="text" class="form-control" id="gm-pat-label" name="label" placeholder="Personal GitHub / Client Org">
+						</div>
 					</div>
 					<div class="gm-field">
-						<label class="form-label" for="gm-pat-label"><?= tohtml(_("Label")) ?> <span class="optional">(<?= tohtml(_("Optional")) ?>)</span></label>
-						<input type="text" class="form-control" id="gm-pat-label" name="label" placeholder="Organization read-only mirror key">
+						<label class="form-label" for="gm-pat-input" id="gm-pat-form-title"><?= tohtml(_("Fine-Grained Read-Only GitHub PAT")) ?></label>
+						<input type="password" class="form-control" id="gm-pat-input" name="pat" required autocomplete="new-password" placeholder="github_pat_...">
 					</div>
 					<button type="submit" class="button"><i class="fas fa-lock"></i><?= tohtml(_("Encrypt & Save PAT")) ?></button>
 				</form>
@@ -1305,12 +1411,29 @@ dialog.modal.gm-modal.gm-theme-light {
 							<?= tohtml(_("Advanced: SSH deploy key for git@ / ssh:// URLs")) ?>
 							(<?= tohtml($gm_ssh_configured ? _("Configured") : _("Not configured")) ?>)
 						</span>
-						<?= gm_info_btn(_("Not needed if your repositories use HTTPS with the connected GitHub PAT above. Only configure this for git@host:org/repo.git, non-GitHub SSH remotes, or orgs requiring SSH Deploy Keys.")) ?>
+						<?= gm_info_btn(_("Not needed if your repositories use HTTPS with a connected GitHub PAT above. Only configure this for git@host:org/repo.git, non-GitHub SSH remotes, or orgs requiring SSH Deploy Keys.")) ?>
 					</summary>
 					<div class="panel u-mt10">
 						<form method="post" action="/list/backup/github/">
 							<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 							<input type="hidden" name="action" value="ssh_key_set">
+							<div class="gm-field">
+								<label class="form-label" for="gm-ssh-profile"><?= tohtml(_("Target GitHub Connection")) ?></label>
+								<select class="form-select" id="gm-ssh-profile" name="profile">
+									<?php
+									$ssh_has_def = false;
+									foreach ($gm_vault_profiles as $gp) {
+										$gp_id = (string) ($gp["profile"] ?? "default");
+										if ($gp_id === "default") $ssh_has_def = true;
+										$gp_lbl = (string) (($gp["label"] ?? "") ?: ($gp_id === "default" ? _("Admin Default") : $gp_id));
+									?>
+										<option value="<?= tohtml($gp_id) ?>"><?= tohtml($gp_lbl . " (" . $gp_id . ")") ?></option>
+									<?php } ?>
+									<?php if (!$ssh_has_def) { ?>
+										<option value="default">default</option>
+									<?php } ?>
+								</select>
+							</div>
 							<div class="gm-field">
 								<label class="form-label" for="gm-ssh-input"><?= tohtml(_("SSH Private Key (encrypted in vault)")) ?></label>
 								<textarea class="form-control" id="gm-ssh-input" name="ssh_key" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
@@ -1395,15 +1518,70 @@ dialog.modal.gm-modal.gm-theme-light {
 				<div class="hint gm-cron-hint"><?= tohtml(_("Standard 5-field cron (e.g. 30 1 * * * runs daily at 01:30).")) ?></div>
 			</div>
 
-			<div class="gm-field">
-				<label class="form-label" for="gm-set-max-user"><?= tohtml(_("Max Mirrors per User")) ?><?= gm_info_btn(_("Maximum number of mirrors each non-admin user can add using their own GitHub token. Mirrors assigned by the Admin do not count against this limit.")) ?></label>
-				<input type="number" class="form-control" id="gm-set-max-user" name="max_user_mirrors" min="1" max="100" value="<?= tohtml((string) ($gm_settings["max_user_mirrors"] ?? 10)) ?>" style="max-width:220px;">
+			<div class="gm-grid-2">
+				<div class="gm-field">
+					<label class="form-label" for="gm-set-max-user"><?= tohtml(_("Max Mirrors per User (Global)")) ?><?= gm_info_btn(_("Default maximum number of self-service mirrors each non-admin user can add. Admin-assigned mirrors do not count against this limit.")) ?></label>
+					<input type="number" class="form-control" id="gm-set-max-user" name="max_user_mirrors" min="1" max="500" value="<?= tohtml((string) ($gm_settings["max_user_mirrors"] ?? 10)) ?>">
+				</div>
+				<div class="gm-field">
+					<label class="form-label" for="gm-set-max-accounts"><?= tohtml(_("Max GitHub Connections per User (Global)")) ?><?= gm_info_btn(_("Default maximum number of GitHub PAT connections each non-admin user can add to their Vault (1 to 20).")) ?></label>
+					<input type="number" class="form-control" id="gm-set-max-accounts" name="max_user_accounts" min="1" max="20" value="<?= tohtml((string) ($gm_settings["max_user_accounts"] ?? 3)) ?>">
+				</div>
 			</div>
+
+			<details class="gm-adv-collapse u-mb10" id="gm-uq-collapse" <?= count($gm_user_quotas) > 0 ? "open" : "" ?>>
+				<summary>
+					<i class="fas fa-sliders"></i>
+					<span><?= tohtml(_("Per-User Quota Overrides")) ?> (<?= tohtml((string) count($gm_user_quotas)) ?>)</span>
+					<?= gm_info_btn(_("Override global mirror and GitHub connection caps for specific HestiaCP users. Leave a field blank to inherit the global default. Admin-managed mirrors never count against user limits.")) ?>
+				</summary>
+				<div class="panel u-mt10">
+					<div id="gm-uq-list">
+						<?php foreach ($gm_user_quotas as $uq_name => $uq_vals) { ?>
+							<div class="gm-uq-row">
+								<select class="form-select" name="uq_user[]">
+									<?php foreach ($gm_users as $u) { ?>
+										<option value="<?= tohtml((string) $u) ?>" <?= ($u === $uq_name) ? "selected" : "" ?>><?= tohtml((string) $u) ?></option>
+									<?php } ?>
+								</select>
+								<input type="number" class="form-control" name="uq_mirrors[]" min="1" max="500" placeholder="<?= tohtml(_("Mirrors (inherit)")) ?>" value="<?= tohtml(isset($uq_vals["max_mirrors"]) && $uq_vals["max_mirrors"] !== null ? (string) $uq_vals["max_mirrors"] : "") ?>">
+								<input type="number" class="form-control" name="uq_accounts[]" min="1" max="20" placeholder="<?= tohtml(_("Accounts (inherit)")) ?>" value="<?= tohtml(isset($uq_vals["max_accounts"]) && $uq_vals["max_accounts"] !== null ? (string) $uq_vals["max_accounts"] : "") ?>">
+								<button type="button" class="button button-secondary gm-uq-remove" title="<?= tohtml(_("Remove")) ?>"><i class="fas fa-xmark"></i></button>
+							</div>
+						<?php } ?>
+					</div>
+					<template id="gm-uq-row-tpl">
+						<div class="gm-uq-row">
+							<select class="form-select" name="uq_user[]">
+								<?php foreach ($gm_users as $u) { ?>
+									<option value="<?= tohtml((string) $u) ?>"><?= tohtml((string) $u) ?></option>
+								<?php } ?>
+							</select>
+							<input type="number" class="form-control" name="uq_mirrors[]" min="1" max="500" placeholder="<?= tohtml(_("Mirrors (inherit)")) ?>">
+							<input type="number" class="form-control" name="uq_accounts[]" min="1" max="20" placeholder="<?= tohtml(_("Accounts (inherit)")) ?>">
+							<button type="button" class="button button-secondary gm-uq-remove" title="<?= tohtml(_("Remove")) ?>"><i class="fas fa-xmark"></i></button>
+						</div>
+					</template>
+					<button type="button" class="button button-secondary" id="gm-uq-add">
+						<i class="fas fa-plus icon-blue"></i><?= tohtml(_("Add User Override")) ?>
+					</button>
+				</div>
+			</details>
+
 			<div class="gm-field">
 				<label class="form-label" for="gm-ignore-search"><?= tohtml(_("Ignored Repos (Rename-Proof IDs)")) ?><?= gm_info_btn(_("Select organization repositories to exclude from Drift Audit warnings. Repositories selected from GitHub are stored by immutable GitHub ID so renaming a repository does not re-trigger warnings, and any repository added to Mirrors is automatically removed from Ignore.")) ?></label>
 				<input type="hidden" id="gm-set-ignore" name="audit_ignore_repos" value="<?= tohtml((string) ($gm_settings["audit_ignore_repos"] ?? "")) ?>">
 				<div class="gm-chip-list" id="gm-ignore-chips"></div>
 				<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+					<select id="gm-ignore-profile" class="form-select gm-profile-select" aria-label="<?= tohtml(_("Filter ignored repos by GitHub connection")) ?>">
+						<option value="all"><?= tohtml(_("All GitHub accounts")) ?></option>
+						<?php foreach ($gm_pat_profiles as $gp) {
+							$gp_id = (string) ($gp["profile"] ?? "default");
+							$gp_lbl = (string) (($gp["label"] ?? "") ?: (!empty($gp["github_login"]) ? "@" . $gp["github_login"] : ($gp_id === "default" ? _("Default") : $gp_id)));
+						?>
+							<option value="<?= tohtml($gp_id) ?>"><?= tohtml($gp_lbl . ($gp_id !== "default" ? " (" . $gp_id . ")" : "")) ?></option>
+						<?php } ?>
+					</select>
 					<input type="search" class="form-control" id="gm-ignore-search" style="flex:1; min-width:180px;" placeholder="<?= tohtml(_("Filter active unmirrored repos or type owner/repo...")) ?>">
 					<button type="button" class="button button-secondary" id="gm-ignore-add-manual">
 						<i class="fas fa-plus icon-blue"></i><?= tohtml(_("Add")) ?>
@@ -1560,11 +1738,46 @@ document.addEventListener('DOMContentLoaded', function () {
 		});
 	});
 
-	var togglePatBtn = document.getElementById('gm-btn-toggle-pat');
 	var patFormWrap = document.getElementById('gm-pat-form-wrap');
-	if (togglePatBtn && patFormWrap) {
-		togglePatBtn.addEventListener('click', function () {
-			patFormWrap.style.display = (patFormWrap.style.display === 'none') ? 'block' : 'none';
+	var patProfileInput = document.getElementById('gm-pat-profile');
+	var patLabelInput = document.getElementById('gm-pat-label');
+	var patFormTitle = document.getElementById('gm-pat-form-title');
+	var addConnBtn = document.getElementById('gm-btn-add-conn');
+	if (addConnBtn && patFormWrap) {
+		addConnBtn.addEventListener('click', function () {
+			if (patProfileInput) {
+				patProfileInput.readOnly = false;
+				patProfileInput.value = '';
+				delete patProfileInput.dataset.touched;
+			}
+			if (patLabelInput) patLabelInput.value = '';
+			if (patFormTitle) patFormTitle.textContent = 'Add Fine-Grained Read-Only GitHub PAT';
+			patFormWrap.style.display = 'block';
+		});
+	}
+	document.querySelectorAll('.gm-btn-rotate-conn').forEach(function (btn) {
+		btn.addEventListener('click', function () {
+			if (!patFormWrap) return;
+			var prof = btn.getAttribute('data-profile') || 'default';
+			var lbl = btn.getAttribute('data-label') || '';
+			if (patProfileInput) {
+				patProfileInput.value = prof;
+				patProfileInput.readOnly = true;
+				patProfileInput.dataset.touched = '1';
+			}
+			if (patLabelInput) patLabelInput.value = lbl;
+			if (patFormTitle) patFormTitle.textContent = 'Rotate Fine-Grained Read-Only GitHub PAT (' + prof + ')';
+			patFormWrap.style.display = 'block';
+		});
+	});
+	if (patProfileInput && patLabelInput) {
+		patProfileInput.addEventListener('input', function () { patProfileInput.dataset.touched = '1'; });
+		patLabelInput.addEventListener('input', function () {
+			if (!patProfileInput.readOnly && !patProfileInput.dataset.touched) {
+				var slug = patLabelInput.value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
+				if (slug === 'all') slug = 'all-org';
+				patProfileInput.value = slug;
+			}
 		});
 	}
 
@@ -1606,16 +1819,19 @@ document.addEventListener('DOMContentLoaded', function () {
 			return;
 		}
 		var q = (document.getElementById('gm-picker-search').value || '').toLowerCase().trim();
+		var profSel = (document.getElementById('gm-picker-profile') || {}).value || 'all';
 		var hideArch = document.getElementById('gm-filter-hide-archived').checked;
 		var hideForks = document.getElementById('gm-filter-hide-forks').checked;
 		var onlyUnmirrored = document.getElementById('gm-filter-unmirrored').checked;
+		var hasMultiProf = Array.isArray(cachedRepos.profiles) && cachedRepos.profiles.length > 1;
 
 		var items = (cachedRepos.repos || []).filter(function (r) {
+			if (profSel !== 'all' && (r.profile || 'default') !== profSel) return false;
 			if (hideArch && r.archived) return false;
 			if (hideForks && r.fork) return false;
 			if (onlyUnmirrored && r.already_mirrored) return false;
 			if (q) {
-				var hay = (r.full_name + ' ' + (r.description || '')).toLowerCase();
+				var hay = (r.full_name + ' ' + (r.description || '') + ' ' + (r.profile_label || '') + ' ' + (r.profile || '')).toLowerCase();
 				if (hay.indexOf(q) === -1) return false;
 			}
 			return true;
@@ -1651,6 +1867,12 @@ document.addEventListener('DOMContentLoaded', function () {
 			right.style.flexWrap = 'wrap';
 			right.style.justifyContent = 'flex-end';
 
+			if (hasMultiProf || (r.profile && r.profile !== 'default')) {
+				var pTag = document.createElement('span');
+				pTag.className = 'gm-tag';
+				pTag.textContent = r.profile_label || r.profile || 'default';
+				right.appendChild(pTag);
+			}
 			var vis = document.createElement('span');
 			vis.className = 'gm-tag';
 			vis.textContent = r.private ? 'Private' : 'Public';
@@ -1676,6 +1898,8 @@ document.addEventListener('DOMContentLoaded', function () {
 				document.getElementById('gm-input-repo').value = r.clone_url;
 				var hidRepoId = document.getElementById('gm-input-repo-id');
 				if (hidRepoId) hidRepoId.value = r.repo_id ? String(r.repo_id) : '';
+				var profInput = document.getElementById('gm-input-profile');
+				if (profInput) profInput.value = r.profile || 'default';
 				document.getElementById('gm-input-branch').value = r.default_branch || 'main';
 				document.getElementById('gm-input-slug').value = r.name.replace(/[^A-Za-z0-9._-]/g, '-');
 				delete document.getElementById('gm-input-slug').dataset.touched;
@@ -1799,11 +2023,14 @@ document.addEventListener('DOMContentLoaded', function () {
 		var activeIgnSet = {};
 		tokens.forEach(function (t) { activeIgnSet[t.toLowerCase()] = true; });
 		var q = ((document.getElementById('gm-ignore-search') || {}).value || '').toLowerCase().trim();
+		var profIgn = (document.getElementById('gm-ignore-profile') || {}).value || 'all';
+		var hasMultiProfIgn = Array.isArray(cachedRepos.profiles) && cachedRepos.profiles.length > 1;
 
 		var items = (cachedRepos.repos || []).filter(function (r) {
+			if (profIgn !== 'all' && (r.profile || 'default') !== profIgn) return false;
 			if (r.archived || r.fork || r.disabled || r.already_mirrored) return false;
 			if (q) {
-				var hay = (r.full_name + ' ' + (r.description || '') + ' ' + (r.repo_id || '')).toLowerCase();
+				var hay = (r.full_name + ' ' + (r.description || '') + ' ' + (r.repo_id || '') + ' ' + (r.profile_label || '') + ' ' + (r.profile || '')).toLowerCase();
 				if (hay.indexOf(q) === -1) return false;
 			}
 			return true;
@@ -1843,6 +2070,12 @@ document.addEventListener('DOMContentLoaded', function () {
 			right.style.gap = '6px';
 			right.style.alignItems = 'center';
 
+			if (hasMultiProfIgn || (r.profile && r.profile !== 'default')) {
+				var pIgnTag = document.createElement('span');
+				pIgnTag.className = 'gm-tag';
+				pIgnTag.textContent = r.profile_label || r.profile || 'default';
+				right.appendChild(pIgnTag);
+			}
 			if (r.repo_id) {
 				var idTag = document.createElement('span');
 				idTag.className = 'gm-tag';
@@ -1900,6 +2133,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
 	var pickerSearch = document.getElementById('gm-picker-search');
 	if (pickerSearch) pickerSearch.addEventListener('input', renderRepoPicker);
+	var pickerProfSel = document.getElementById('gm-picker-profile');
+	if (pickerProfSel) pickerProfSel.addEventListener('change', renderRepoPicker);
 	['gm-filter-hide-archived', 'gm-filter-hide-forks', 'gm-filter-unmirrored'].forEach(function (fid) {
 		var cb = document.getElementById(fid);
 		if (cb) cb.addEventListener('change', renderRepoPicker);
@@ -2144,6 +2379,12 @@ document.addEventListener('DOMContentLoaded', function () {
 			document.getElementById('gm-input-repo').value = '';
 			var hidRepoIdOpen = document.getElementById('gm-input-repo-id');
 			if (hidRepoIdOpen) hidRepoIdOpen.value = '';
+			var profInputOpen = document.getElementById('gm-input-profile');
+			if (profInputOpen && profInputOpen.options.length > 0) {
+				profInputOpen.value = 'default';
+				if (!profInputOpen.value) profInputOpen.selectedIndex = 0;
+			}
+			if (pickerProfSel) pickerProfSel.value = 'all';
 			document.getElementById('gm-input-branch').value = 'main';
 			document.getElementById('gm-input-slug').value = '';
 			delete document.getElementById('gm-input-slug').dataset.touched;
@@ -2167,6 +2408,11 @@ document.addEventListener('DOMContentLoaded', function () {
 			document.getElementById('gm-picker-section').style.display = 'none';
 			var ridEl = document.getElementById('gm-input-repo-id');
 			if (ridEl) ridEl.value = '';
+			var profEditEl = document.getElementById('gm-input-profile');
+			if (profEditEl) {
+				profEditEl.value = m.github_profile || 'default';
+				if (!profEditEl.value && profEditEl.options.length > 0) profEditEl.selectedIndex = 0;
+			}
 			document.getElementById('gm-input-repo').value = m.repo_url || '';
 			document.getElementById('gm-input-branch').value = m.branch || 'main';
 			if (userInput) {
@@ -2256,8 +2502,31 @@ document.addEventListener('DOMContentLoaded', function () {
 		});
 	}
 	var ignoreSearch = document.getElementById('gm-ignore-search');
+	var ignoreProfSel = document.getElementById('gm-ignore-profile');
 	var ignoreAddBtn = document.getElementById('gm-ignore-add-manual');
 	var ignoreRefreshBtn = document.getElementById('gm-ignore-refresh');
+	if (ignoreProfSel) ignoreProfSel.addEventListener('change', renderIgnorePicker);
+
+	var uqList = document.getElementById('gm-uq-list');
+	var uqTpl = document.getElementById('gm-uq-row-tpl');
+	var uqAddBtn = document.getElementById('gm-uq-add');
+	function bindUqRemove(btn) {
+		btn.addEventListener('click', function () {
+			var r = btn.closest('.gm-uq-row');
+			if (r) r.remove();
+		});
+	}
+	if (uqList) {
+		uqList.querySelectorAll('.gm-uq-remove').forEach(bindUqRemove);
+	}
+	if (uqAddBtn && uqList && uqTpl) {
+		uqAddBtn.addEventListener('click', function () {
+			var frag = uqTpl.content.cloneNode(true);
+			var rm = frag.querySelector('.gm-uq-remove');
+			if (rm) bindUqRemove(rm);
+			uqList.appendChild(frag);
+		});
+	}
 	function addManualIgnoreEntry() {
 		if (!ignoreSearch) return;
 		var raw = (ignoreSearch.value || '').trim();

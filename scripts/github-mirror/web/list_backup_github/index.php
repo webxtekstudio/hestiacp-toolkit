@@ -42,6 +42,20 @@ function gm_run_ctl(array $args, ?string $stdin = null): array {
 /**
  * Verify CSRF token against current session token using constant-time comparison.
  */
+function gm_sanitize_profile(?string $raw, bool $allow_all = false): string {
+	$v = strtolower(trim((string) $raw));
+	if ($v === "" || $v === "default") {
+		return "default";
+	}
+	if ($allow_all && $v === "all") {
+		return "all";
+	}
+	if (preg_match('/^[a-z0-9][a-z0-9_-]{0,31}$/', $v) === 1 && $v !== "all") {
+		return $v;
+	}
+	return "default";
+}
+
 function gm_valid_csrf(?string $provided): bool {
 	$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
 	return is_string($provided) && $session_token !== "" && hash_equals($session_token, $provided);
@@ -283,6 +297,10 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 			exit();
 		}
 		$args = ["repos", "--json", "--actor", $gm_actor];
+		if (isset($_GET["profile"]) && is_string($_GET["profile"])) {
+			$args[] = "--profile";
+			$args[] = gm_sanitize_profile($_GET["profile"], true);
+		}
 		if (!empty($_GET["refresh"]) && $_GET["refresh"] === "1") {
 			$args[] = "--refresh";
 		}
@@ -338,6 +356,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$retention = trim((string) ($_POST["retention_mode"] ?? "overwrite"));
 		$ret_count = trim((string) ($_POST["retention_count"] ?? "1"));
 		$schedule = gm_resolve_schedule_post(trim((string) ($_POST["schedule"] ?? "inherit")), "cron");
+		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
 
 		$dest_path = "git/" . $dest_slug;
 
@@ -350,6 +369,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 				"--repo", $repo_url,
 				"--branch", $branch,
 				"--dest", $dest_path,
+				"--profile", $profile,
 				"--retention", $retention,
 				"--retention-count", $ret_count,
 				"--schedule", $schedule,
@@ -373,6 +393,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 				"--repo", $repo_url,
 				"--branch", $branch,
 				"--dest", $dest_path,
+				"--profile", $profile,
 				"--retention", $retention,
 				"--retention-count", $ret_count,
 				"--schedule", $schedule,
@@ -450,9 +471,10 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	if ($action === "token_set") {
 		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
 		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
+		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
 		$label = trim((string) ($_POST["label"] ?? ""));
 		$pat = (string) ($_POST["pat"] ?? "");
-		$args = ["token-set", "--actor", $gm_actor, "--scope", $scope];
+		$args = ["token-set", "--actor", $gm_actor, "--scope", $scope, "--profile", $profile];
 		if ($label !== "") {
 			$args[] = "--label";
 			$args[] = $label;
@@ -472,9 +494,10 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			http_response_code(403);
 			exit("Permission denied");
 		}
+		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
 		$label = trim((string) ($_POST["label"] ?? ""));
 		$ssh_key = (string) ($_POST["ssh_key"] ?? "");
-		$args = ["ssh-key-set", "--actor", $gm_actor, "--scope", "admin"];
+		$args = ["ssh-key-set", "--actor", $gm_actor, "--scope", "admin", "--profile", $profile];
 		if ($label !== "") {
 			$args[] = "--label";
 			$args[] = $label;
@@ -492,7 +515,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	if ($action === "token_test") {
 		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
 		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
-		$res = gm_run_ctl(["token-test", "--actor", $gm_actor, "--scope", $scope]);
+		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
+		$res = gm_run_ctl(["token-test", "--actor", $gm_actor, "--scope", $scope, "--profile", $profile]);
 		if ($res["rc"] === 0) {
 			$decoded = json_decode($res["stdout"], true);
 			if (!empty($decoded["valid"])) {
@@ -516,8 +540,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	if ($action === "token_clear") {
 		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
 		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
+		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
 		$field = trim((string) ($_POST["field"] ?? "all"));
-		$res = gm_run_ctl(["token-clear", "--actor", $gm_actor, "--scope", $scope, "--field", $field]);
+		$res = gm_run_ctl(["token-clear", "--actor", $gm_actor, "--scope", $scope, "--profile", $profile, "--field", $field]);
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("Vault credential cleared.");
 		} else {
@@ -559,7 +584,28 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			"--token-expiry-warn-days", trim((string) ($_POST["token_expiry_warn_days"] ?? "14")),
 			"--allow-user-mirrors", !empty($_POST["allow_user_mirrors"]) ? "true" : "false",
 			"--max-user-mirrors", trim((string) ($_POST["max_user_mirrors"] ?? "10")),
+			"--max-user-accounts", trim((string) ($_POST["max_user_accounts"] ?? "3")),
 		];
+		$uq_users = is_array($_POST["uq_user"] ?? null) ? $_POST["uq_user"] : [];
+		$uq_mirrors = is_array($_POST["uq_mirrors"] ?? null) ? $_POST["uq_mirrors"] : [];
+		$uq_accounts = is_array($_POST["uq_accounts"] ?? null) ? $_POST["uq_accounts"] : [];
+		$uq_map = [];
+		$uq_total = min(count($uq_users), 200);
+		for ($qi = 0; $qi < $uq_total; $qi++) {
+			$qu = trim((string) ($uq_users[$qi] ?? ""));
+			if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/', $qu) !== 1 || str_contains($qu, "..")) {
+				continue;
+			}
+			$qm_raw = trim((string) ($uq_mirrors[$qi] ?? ""));
+			$qa_raw = trim((string) ($uq_accounts[$qi] ?? ""));
+			$qm = ($qm_raw !== "" && ctype_digit($qm_raw) && (int) $qm_raw >= 1 && (int) $qm_raw <= 500) ? (int) $qm_raw : null;
+			$qa = ($qa_raw !== "" && ctype_digit($qa_raw) && (int) $qa_raw >= 1 && (int) $qa_raw <= 20) ? (int) $qa_raw : null;
+			if ($qm !== null || $qa !== null) {
+				$uq_map[$qu] = ["max_mirrors" => $qm, "max_accounts" => $qa];
+			}
+		}
+		$args[] = "--user-quotas-json";
+		$args[] = json_encode($uq_map ?: new \stdClass());
 		$allowed_scheds = $_POST["user_allowed_schedules"] ?? ["daily", "weekly", "manual"];
 		if (is_array($allowed_scheds) && count($allowed_scheds) > 0) {
 			$args[] = "--user-allowed-schedules";
@@ -686,6 +732,8 @@ if (!empty($_GET["q"]) && is_string($_GET["q"]) && trim($_GET["q"]) !== "") {
 				(string) ($m["dest_path"] ?? ""),
 				(string) ($m["branch"] ?? ""),
 				(string) ($m["status"] ?? ""),
+				(string) ($m["github_profile"] ?? ""),
+				(string) ($m["github_profile_label"] ?? ""),
 			]);
 			return stripos($haystack, $gm_q) !== false;
 		}
