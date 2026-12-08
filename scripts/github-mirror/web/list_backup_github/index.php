@@ -233,16 +233,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$target_user = trim((string) ($_POST["target_user"] ?? $gm_actor));
 		$repo_url = trim((string) ($_POST["repo_url"] ?? ""));
 		$branch = trim((string) ($_POST["branch"] ?? "main"));
-		$dest_type = trim((string) ($_POST["dest_type"] ?? "git"));
 		$dest_slug = trim((string) ($_POST["dest_slug"] ?? ""));
-		$dest_domain = trim((string) ($_POST["dest_domain"] ?? ""));
 		$retention = trim((string) ($_POST["retention_mode"] ?? "overwrite"));
 		$ret_count = trim((string) ($_POST["retention_count"] ?? "1"));
 		$schedule = gm_resolve_schedule_post(trim((string) ($_POST["schedule"] ?? "inherit")), "cron");
 
-		$dest_path = ($dest_type === "private" && $dest_domain !== "")
-			? "web/" . $dest_domain . "/private/" . $dest_slug
-			: "git/" . $dest_slug;
+		$dest_path = "git/" . $dest_slug;
 
 		if ($action === "add") {
 			$res = gm_run_ctl([

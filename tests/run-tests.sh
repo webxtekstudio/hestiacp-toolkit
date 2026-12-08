@@ -363,6 +363,8 @@ GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
     sed -n '/^_is_mirror_due()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_load_readonly_token()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_load_scope_token()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_sanitize_user_git_repo()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_harden_mirror_working_tree()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^audit_github_drift()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
 } > "$GM_FN_SCRIPT"
 
@@ -593,6 +595,90 @@ PYEOF
         fi
     fi
 
+    if command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        GM_HARDEN_DIR="$GM_TEST_DIR/wt_harden_test"
+        mkdir -p "$GM_HARDEN_DIR/src/bin" "$GM_HARDEN_DIR/home/git"
+        chmod 0755 "$GM_HARDEN_DIR/home"
+        printf '#!/bin/sh\necho pwn\n' > "$GM_HARDEN_DIR/home/outside_exec.sh"
+        chmod 0755 "$GM_HARDEN_DIR/home/outside_exec.sh"
+
+        if bash -c "
+            set -e
+            grep -q -- '-c core.symlinks=false -c core.fileMode=false' '$REPO_ROOT/scripts/github-mirror/v-github-mirror'
+            cd '$GM_HARDEN_DIR/src'
+            git init -q
+            git checkout -q -b main
+            printf '#!/bin/sh\necho hi\n' > bin/payload.sh
+            chmod 0755 bin/payload.sh
+            printf 'hello\n' > README.md
+            chmod 0644 README.md
+            ln -s /etc/passwd evil_link
+            git -c user.name='Test' -c user.email='test@example.com' add evil_link bin/payload.sh README.md
+            git -c user.name='Test' -c user.email='test@example.com' commit -q -m 'add test repo'
+
+            git clone --bare -q '$GM_HARDEN_DIR/src' '$GM_HARDEN_DIR/stage.git'
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c core.fileMode=false -c protocol.allow=never -c protocol.file.allow=always clone --no-local -q -b main '$GM_HARDEN_DIR/stage.git' '$GM_HARDEN_DIR/home/git/demo'
+            ln -s ../../outside_exec.sh '$GM_HARDEN_DIR/home/git/demo/escape_link'
+
+            source '$GM_FN_SCRIPT'
+            curr_user=\$(id -un)
+            _sanitize_user_git_repo '$GM_HARDEN_DIR/home' 'git/demo' \"\$curr_user\" 'main'
+            _harden_mirror_working_tree '$GM_HARDEN_DIR/home' 'git/demo' \"\$curr_user\"
+        " && python3 - "$GM_HARDEN_DIR" "$REPO_ROOT/scripts/github-mirror/v-github-mirror" << 'PYEOF'
+import os, stat, sys
+
+hdir, script_path = sys.argv[1:3]
+dest = os.path.join(hdir, "home", "git", "demo")
+
+with open(script_path, "r", encoding="utf-8") as fh:
+    src = fh.read()
+for fn_name in ("_run_user_git", "_run_user_local_fetch_or_clone"):
+    marker = fn_name + "()"
+    idx = src.index(marker)
+    block = src[idx:src.index("\n}", idx)]
+    assert "-c core.symlinks=false" in block, f"Missing core.symlinks=false in {fn_name}"
+    assert "-c core.fileMode=false" in block, f"Missing core.fileMode=false in {fn_name}"
+
+evil = os.path.join(dest, "evil_link")
+assert not os.path.islink(evil), "evil_link must not be a symlink when core.symlinks=false"
+evil_st = os.lstat(evil)
+assert stat.S_ISREG(evil_st.st_mode), "evil_link must be checked out as a regular file"
+assert (stat.S_IMODE(evil_st.st_mode) & 0o7111) == 0, "evil_link must not have +x/special bits"
+with open(evil, "r", encoding="utf-8") as fh:
+    assert fh.read() == "/etc/passwd"
+
+payload = os.path.join(dest, "bin", "payload.sh")
+p_mode = stat.S_IMODE(os.lstat(payload).st_mode)
+assert (p_mode & 0o7111) == 0, f"payload.sh kept execute/special bits: {oct(p_mode)}"
+assert (p_mode & 0o400) == 0o400, f"payload.sh lost read bit: {oct(p_mode)}"
+
+bin_mode = stat.S_IMODE(os.lstat(os.path.join(dest, "bin")).st_mode)
+assert (bin_mode & 0o700) == 0o700, f"bin directory not traversable: {oct(bin_mode)}"
+
+with open(os.path.join(dest, ".git", "config"), "r", encoding="utf-8") as fh:
+    cfg = fh.read()
+assert "symlinks = false" in cfg, "Missing symlinks = false in .git/config"
+assert "filemode = false" in cfg, "Missing filemode = false in .git/config"
+
+hooks_dir = os.path.join(dest, ".git", "hooks")
+if os.path.isdir(hooks_dir):
+    for name in os.listdir(hooks_dir):
+        hp = os.path.join(hooks_dir, name)
+        hst = os.lstat(hp)
+        if stat.S_ISREG(hst.st_mode):
+            assert (stat.S_IMODE(hst.st_mode) & 0o7111) == 0, f"Hook file kept +x: {hp}"
+
+outside = os.path.join(hdir, "home", "outside_exec.sh")
+assert stat.S_IMODE(os.lstat(outside).st_mode) == 0o755, "Symlink target outside repo was modified!"
+assert stat.S_IMODE(os.lstat(os.path.join(hdir, "home")).st_mode) == 0o755, "Parent home mode modified!"
+PYEOF
+        then
+            pass "v-github-mirror disables symlinks and strips +x bits safely without following symlinks"
+        else
+            fail "v-github-mirror working-tree hardening regression test failed"
+        fi
+    fi
+
     if command -v openssl >/dev/null 2>&1; then
         GM_VAULT_TEST_DIR="$GM_TEST_DIR/vault_test"
         mkdir -p "$GM_VAULT_TEST_DIR"
@@ -718,14 +804,15 @@ assert m[\"managed_by\"] == \"admin\" and m[\"can_edit\"] is False and m[\"can_d
                 ! "$CTL" delete --actor user1 --id "$admin_id" >/dev/null 2>&1
                 ! "$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/x.git --branch main --dest git/admin-repo >/dev/null 2>&1
 
-                # User1 cannot escape private paths, target user2, or use SSH/SSRF URLs
+                # User1 cannot escape exclusive git/ paths, target user2, or use SSH/SSRF URLs
                 ! "$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/x.git --branch main --dest web/example.com/public_html/x >/dev/null 2>&1
+                ! "$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/x.git --branch main --dest web/example.com/private/ok-repo >/dev/null 2>&1
                 ! "$CTL" add --actor user1 --user user2 --repo https://github.com/example-org/x.git --branch main --dest git/x >/dev/null 2>&1
                 ! "$CTL" add --actor user1 --user user1 --repo git@github.com:example-org/x.git --branch main --dest git/x >/dev/null 2>&1
                 ! "$CTL" add --actor user1 --user user1 --repo https://127.0.0.1/example-org/x.git --branch main --dest git/x >/dev/null 2>&1
 
-                # User1 can add own mirror into git/ or owned web/<domain>/private/
-                u1_add=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/ok-repo.git --branch main --dest web/example.com/private/ok-repo --schedule daily)
+                # User1 can add own mirror exclusively into git/<repo>
+                u1_add=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/ok-repo.git --branch main --dest git/ok-repo --schedule daily)
                 u1_id=$(printf "%s" "$u1_add" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
 
                 # Logs are strictly scoped to user1

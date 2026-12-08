@@ -306,17 +306,7 @@ def validate_dest_path(target_user: str, dest_path: str) -> str:
             fail(f"Invalid repository folder name '{parts[1]}'")
         return d
 
-    if len(parts) == 4 and parts[0] == "web" and parts[2] == "private":
-        domain = parts[1].lower()
-        slug = parts[3]
-        if not DOMAIN_RE.match(domain) or not SLUG_RE.match(slug):
-            fail(f"Invalid web private destination '{dest_path}'")
-        owned = get_user_domains(target_user)
-        if domain not in owned:
-            fail(f"Domain '{domain}' is not owned by user '{target_user}'")
-        return f"web/{parts[1]}/private/{slug}"
-
-    fail("Destination path must be 'git/<repo-name>' or 'web/<owned-domain>/private/<repo-name>'")
+    fail("Destination path must be 'git/<repo-name>'")
     return d
 
 

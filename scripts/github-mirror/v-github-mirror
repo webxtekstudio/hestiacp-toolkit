@@ -948,7 +948,7 @@ _run_root_git_net() {
 }
 
 # Execute offline local git as target HestiaCP user with sanitized env, closed lock FD,
-# and zero access to ~/.gitconfig, /etc/gitconfig, hooks, fsmonitor, or network.
+# and zero access to ~/.gitconfig, /etc/gitconfig, hooks, fsmonitor, symlinks, fileMode, or network.
 _run_user_git() {
     local user="$1"
     shift
@@ -959,7 +959,7 @@ _run_user_git() {
         GIT_CONFIG_GLOBAL=/dev/null \
         GIT_TERMINAL_PROMPT=0 \
         GIT_SSH_COMMAND=/bin/false \
-        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never "$@" 9>&-
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c core.fileMode=false -c protocol.allow=never "$@" 9>&-
 }
 
 _write_stage_gitconfig() {
@@ -982,7 +982,7 @@ _run_user_local_fetch_or_clone() {
         GIT_CONFIG_GLOBAL="${global_cfg:-/dev/null}" \
         GIT_TERMINAL_PROMPT=0 \
         GIT_SSH_COMMAND=/bin/false \
-        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never -c protocol.file.allow=always "$@" 9>&-
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c core.fileMode=false -c protocol.allow=never -c protocol.file.allow=always "$@" 9>&-
 }
 
 _parse_ls_remote_output() {
@@ -1160,9 +1160,10 @@ try:
         clean_cfg = (
             "[core]\n"
             "\trepositoryformatversion = 0\n"
-            "\tfilemode = true\n"
+            "\tfilemode = false\n"
             "\tbare = false\n"
             "\tlogallrefupdates = true\n"
+            "\tsymlinks = false\n"
             f'[branch "{branch}"]\n'
             f"\tmerge = refs/heads/{branch}\n"
         ).encode("utf-8")
@@ -1201,6 +1202,95 @@ try:
             pass
     finally:
         os.close(git_fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+# Descriptor-pinned O_NOFOLLOW working-tree hardener:
+# Strips execute and special mode bits (u/g/o +x, suid, sgid, sticky) from regular files
+# inside the mirror directory without ever following symlinks or touching parent dirs.
+_harden_mirror_working_tree() {
+    local user_home="$1"
+    local dest_rel="$2"
+    local user="$3"
+    local target_uid
+    target_uid=$(id -u "$user" 2>/dev/null) || return 1
+
+    python3 - "$user_home" "$dest_rel" "$target_uid" << 'PYEOF' 9>&- 2>/dev/null
+import os
+import stat
+import sys
+
+user_home, dest_rel, uid_s = sys.argv[1:4]
+uid = int(uid_s)
+SKIP_TOP = {"logs", "stats", "document_errors"}
+
+parts = [p for p in dest_rel.split("/") if p]
+if not parts or any(p in (".", "..") for p in parts):
+    sys.exit(1)
+
+cur_fd = os.open(user_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for part in parts:
+        nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+
+    st_root = os.fstat(cur_fd)
+    if not stat.S_ISDIR(st_root.st_mode):
+        sys.exit(1)
+
+    def walk_fd(dfd, top=False):
+        with os.scandir(dfd) as it:
+            for entry in it:
+                if top and entry.name in SKIP_TOP:
+                    continue
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    try:
+                        cfd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                    except OSError:
+                        continue
+                    try:
+                        cst = os.fstat(cfd)
+                        if cst.st_uid != uid:
+                            continue
+                        dmode = stat.S_IMODE(cst.st_mode)
+                        if (dmode & 0o6000) != 0:
+                            try:
+                                os.fchmod(cfd, dmode & ~0o6000)
+                            except OSError:
+                                pass
+                        walk_fd(cfd, False)
+                    finally:
+                        os.close(cfd)
+                elif stat.S_ISREG(est.st_mode):
+                    if est.st_uid != uid or (stat.S_IMODE(est.st_mode) & 0o7111) == 0:
+                        continue
+                    try:
+                        ffd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                    except OSError:
+                        continue
+                    try:
+                        fst = os.fstat(ffd)
+                        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != uid:
+                            continue
+                        fmode = stat.S_IMODE(fst.st_mode)
+                        new_mode = fmode & ~0o7111
+                        if new_mode != fmode:
+                            os.fchmod(ffd, new_mode)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(ffd)
+
+    walk_fd(cur_fd, True)
 finally:
     os.close(cur_fd)
 PYEOF
@@ -1326,6 +1416,10 @@ sync_overwrite_existing() {
             LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
             return 1
         fi
+        if ! _harden_mirror_working_tree "$user_home" "$dest_rel" "$user"; then
+            LAST_GIT_ERR="Failed to harden working tree permissions for $dest_rel"
+            return 1
+        fi
         return 0
     fi
 
@@ -1403,6 +1497,10 @@ sync_overwrite_existing() {
     log_git_output "$out"
     if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
         LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
+        return 1
+    fi
+    if ! _harden_mirror_working_tree "$user_home" "$dest_rel" "$user"; then
+        LAST_GIT_ERR="Failed to harden working tree permissions for $dest_rel"
         return 1
     fi
     return 0
@@ -1491,6 +1589,10 @@ clone_repo_staged() {
     if [ -n "$dest_rel" ]; then
         if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
             LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
+            return 1
+        fi
+        if ! _harden_mirror_working_tree "$user_home" "$dest_rel" "$user"; then
+            LAST_GIT_ERR="Failed to harden working tree permissions for $dest_rel"
             return 1
         fi
     fi
@@ -1991,25 +2093,25 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
             ;;
     esac
 
-    if [ "$scope" = "user" ]; then
-        case "$dest_path" in
-            git/*|web/*/private/*) ;;
-            *)
-                msg="Invalid destination path '$dest_path' for user scope (must be git/<repo> or web/<domain>/private/<repo>)."
+    case "$dest_path" in
+        git/*)
+            dest_slug="${dest_path#git/}"
+            if [ -z "$dest_slug" ] || [[ "$dest_slug" == */* ]] || [[ "$dest_path" == *"public_html"* ]]; then
+                msg="Invalid destination path '$dest_path' (must be 'git/<repo-name>')."
                 log "$log_prefix ERROR: $msg"
                 REPOS_FAILED+=("$user/$safe_repo: $msg")
                 _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
                 continue
-                ;;
-        esac
-        if [[ "$dest_path" == *"public_html"* ]]; then
-            msg="Invalid destination path '$dest_path': public_html is disallowed."
+            fi
+            ;;
+        *)
+            msg="Invalid destination path '$dest_path' (must be 'git/<repo-name>', outside web/ and PHP open_basedir)."
             log "$log_prefix ERROR: $msg"
             REPOS_FAILED+=("$user/$safe_repo: $msg")
             _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
             continue
-        fi
-    fi
+            ;;
+    esac
 
     USER_HOME=$(getent passwd "$user" | cut -d: -f6)
     [ -z "$USER_HOME" ] && USER_HOME="/home/$user"

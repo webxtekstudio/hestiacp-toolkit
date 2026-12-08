@@ -8,10 +8,10 @@ Zero-trust pull-only Git repository mirroring with a native **Backups -> GitHub 
 
 GitHub is a collaboration platform, not an immutable backup vault. Account lockouts, compromised tokens, accidental `git push --force`, or repository deletions can wipe remote history in seconds.
 
-By mirroring repositories pull-only into `/home/<user>/git/<repo>` (or `/home/<user>/web/<domain>/private/<repo>`):
+By mirroring repositories pull-only into the exclusive per-account `/home/<user>/git/<repo>` directory (outside `web/` and PHP-FPM `open_basedir`):
 1. **Incremental & Immutable Off-Site Code Backups:** Every scheduled HestiaCP backup (`v-backup-users`, Restic incremental snapshots, and Backblaze B2 archives) automatically includes your latest source code as `User Directory: git` alongside databases, web files, and mail.
 2. **Block-Level Deduplication:** Because mirrors stay synced daily (default `daily`) without duplicating credentials or `public_html` files, Restic deduplicates unchanged Git objects efficiently.
-3. **Zero Exposure to Web Roots:** Repositories live strictly in private directories (`0700 <user>:<user>`), never inside `public_html`.
+3. **Zero Exposure to Web Roots:** Repositories live exclusively inside `/home/<user>/git/<repo>` (`0700 <user>:<user>`), outside all `web/` and PHP-FPM `open_basedir` trees.
 
 ---
 
@@ -23,7 +23,7 @@ By mirroring repositories pull-only into `/home/<user>/git/<repo>` (or `/home/<u
 | **Add / Edit / Delete Admin mirrors** | Full CRUD across any user | Read-only (`Admin Managed` lock; edit/delete/collision blocked) |
 | **Add / Edit / Delete User mirrors** | Full CRUD | Own account only (up to `MAX_USER_MIRRORS`, default `10`) |
 | **Allowed URLs** | `https://`, `git@host:org/repo.git`, `ssh://` | `https://` only (private/loopback SSRF hosts blocked) |
-| **Allowed Destinations** | `git/<slug>` or `web/<domain>/private/<slug>` | `git/<slug>` or `web/<owned-domain>/private/<slug>` |
+| **Allowed Destinations** | `git/<slug>` (exclusive) | `git/<slug>` (exclusive) |
 | **Credentials Used** | Admin vault slot (`admin.enc`, legacy `.token`, or `/root/.ssh`) | Strictly user vault slot (`user-<user>.enc`) or public HTTPS |
 | **Logs & Drift Audit** | Full server log + full org/user drift audit | Filtered strictly to `[user=<actor>]` and own PAT |
 
@@ -84,7 +84,7 @@ Open **Backups -> GitHub Mirrors** in the HestiaCP panel to:
 ```text
 # USER|REPO_URL|BRANCH|DESTINATION_PATH|RETENTION_MODE|RETENTION_COUNT|SCHEDULE
 admin|https://github.com/example-org/repo.git|main|git/repo|overwrite|1|inherit
-user1|https://github.com/example-org/site-src.git|production|web/example.com/private/site-src|versioned|5|daily
+user1|https://github.com/example-org/site-src.git|production|git/site-src|versioned|5|daily
 ```
 Supported schedules: `inherit` (uses `DEFAULT_SCHEDULE="daily"`), `daily`, `12h`, `6h`, `weekly`, `manual`, or custom 5-field cron `cron:<min>_<hour>_<dom>_<mon>_<dow>` (e.g. `cron:30_1_*_*_*`).
 
@@ -108,5 +108,6 @@ v-github-mirror-ctl export --id <mirror_id> > mirror.tar.gz
 
 ## Zero-Trust Security Model
 1. **Pull-Only Root Staging:** Network `git ls-remote`, `git fetch`, and `git clone --bare` run strictly as `root` inside `/var/lib/hestiacp-github-mirror`, with credentials injected transiently via `GIT_CONFIG_VALUE_0` HTTP headers (or ephemeral `0600` stage SSH key cleaned immediately on exit).
-2. **Offline Tenant Repositories:** Local fetches/resets inside `/home/<user>/...` run as the unprivileged HestiaCP user with `protocol.allow=never`, `GIT_SSH_COMMAND=/bin/false`, and `core.hooksPath=/dev/null`.
-3. **Sanitized `.git/config` (`0700`):** Before and after every local git operation, `_sanitize_user_git_repo` atomically rewrites `.git/config` using `O_NOFOLLOW` file descriptors, stripping all remote URLs, credentials, hooks, filters, and `fsmonitor` directives.
+2. **Offline Tenant Repositories:** Local fetches/resets inside `/home/<user>/...` run as the unprivileged HestiaCP user with `protocol.allow=never`, `GIT_SSH_COMMAND=/bin/false`, `core.hooksPath=/dev/null`, `core.symlinks=false`, and `core.fileMode=false`.
+3. **Sanitized `.git/config` (`0700`):** Before and after every local git operation, `_sanitize_user_git_repo` atomically rewrites `.git/config` using `O_NOFOLLOW` file descriptors, setting `symlinks = false` and `filemode = false` while stripping all remote URLs, credentials, hooks, filters, and `fsmonitor` directives.
+4. **Non-Executable Working Tree (`& ~0o7111`):** After every clone or hard reset, `_harden_mirror_working_tree` uses descriptor-pinned `O_NOFOLLOW` traversal to strip execute and special mode bits (`0o7111`) from regular files inside the mirror directory (including `.git/hooks/*.sample`) without following symlinks or modifying parent directories.

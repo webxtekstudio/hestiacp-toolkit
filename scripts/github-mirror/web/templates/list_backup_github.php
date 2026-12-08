@@ -789,16 +789,8 @@ dialog.modal.gm-modal.gm-theme-light {
 
 			<div class="gm-grid-2">
 				<div class="gm-field">
-					<label class="form-label" for="gm-input-dest-type"><?= tohtml(_("Private Destination")) ?><?= gm_info_btn(_("Always stored outside public_html so .git objects and source code are never HTTP-accessible, while remaining included in HestiaCP/Restic user backups.")) ?></label>
-					<select class="form-select" id="gm-input-dest-type" name="dest_type">
-						<option value="git"><?= tohtml(_("git/<repo> (Recommended)")) ?></option>
-						<option value="private"><?= tohtml(_("web/<domain>/private/<repo>")) ?></option>
-					</select>
-				</div>
-
-				<div class="gm-field" id="gm-domain-wrap" style="display:none;">
-					<label class="form-label" for="gm-input-domain"><?= tohtml(_("Owned Domain")) ?></label>
-					<select class="form-select" id="gm-input-domain" name="dest_domain"></select>
+					<label class="form-label" for="gm-input-dest-root"><?= tohtml(_("Destination Directory")) ?><?= gm_info_btn(_("Exclusive per-account directory (/home/<user>/git/<repo>, mode 0700), stored outside web/ and PHP-FPM open_basedir with symlinks disabled and non-executable files, while remaining included in HestiaCP/Restic user backups.")) ?></label>
+					<input type="text" class="form-control" id="gm-input-dest-root" value="git/<folder>" readonly tabindex="-1">
 				</div>
 
 				<div class="gm-field">
@@ -1172,36 +1164,7 @@ document.addEventListener('DOMContentLoaded', function () {
 		});
 	}
 
-	function refreshDomains() {
-		var userEl = document.getElementById('gm-input-user');
-		var typeEl = document.getElementById('gm-input-dest-type');
-		var wrapEl = document.getElementById('gm-domain-wrap');
-		var domEl = document.getElementById('gm-input-domain');
-		if (!userEl || !typeEl || !wrapEl || !domEl) return;
-		var show = typeEl.value === 'private';
-		wrapEl.style.display = show ? 'block' : 'none';
-		if (!show) return;
-		var doms = userDomains[userEl.value] || [];
-		domEl.innerHTML = '';
-		if (doms.length === 0) {
-			var opt = document.createElement('option');
-			opt.value = '';
-			opt.textContent = 'No web domains for this user';
-			domEl.appendChild(opt);
-		} else {
-			doms.forEach(function (d) {
-				var opt = document.createElement('option');
-				opt.value = d;
-				opt.textContent = d;
-				domEl.appendChild(opt);
-			});
-		}
-	}
-
 	var userInput = document.getElementById('gm-input-user');
-	var typeInput = document.getElementById('gm-input-dest-type');
-	if (userInput) userInput.addEventListener('change', refreshDomains);
-	if (typeInput) typeInput.addEventListener('change', refreshDomains);
 
 	var repoInput = document.getElementById('gm-input-repo');
 	var slugInput = document.getElementById('gm-input-slug');
@@ -1453,12 +1416,10 @@ document.addEventListener('DOMContentLoaded', function () {
 			document.getElementById('gm-input-branch').value = 'main';
 			document.getElementById('gm-input-slug').value = '';
 			delete document.getElementById('gm-input-slug').dataset.touched;
-			document.getElementById('gm-input-dest-type').value = 'git';
 			syncCronPanel('gm-input-schedule', 'gm-mirror-cron-panel', 'gm-cron-', 'inherit');
 			document.getElementById('gm-input-ret').value = 'overwrite';
 			document.getElementById('gm-input-ret-count').value = '1';
 			if (userInput && userInput.tagName === 'SELECT') userInput.disabled = false;
-			refreshDomains();
 			openDialog('gm-modal-mirror');
 			if (!pickerLoaded) loadGitHubCatalog(false);
 		});
@@ -1480,17 +1441,7 @@ document.addEventListener('DOMContentLoaded', function () {
 				if (userInput.tagName === 'SELECT') userInput.disabled = true;
 			}
 			var dp = m.dest_path || '';
-			var privMatch = dp.match(/^web\/([^/]+)\/private\/(.+)$/);
-			if (privMatch) {
-				document.getElementById('gm-input-dest-type').value = 'private';
-				refreshDomains();
-				document.getElementById('gm-input-domain').value = privMatch[1];
-				document.getElementById('gm-input-slug').value = privMatch[2];
-			} else {
-				document.getElementById('gm-input-dest-type').value = 'git';
-				refreshDomains();
-				document.getElementById('gm-input-slug').value = dp.replace(/^git\//, '');
-			}
+			document.getElementById('gm-input-slug').value = dp.replace(/^git\//, '');
 			document.getElementById('gm-input-slug').dataset.touched = '1';
 			syncCronPanel('gm-input-schedule', 'gm-mirror-cron-panel', 'gm-cron-', m.schedule || 'inherit');
 			document.getElementById('gm-input-ret').value = m.retention_mode || 'overwrite';
