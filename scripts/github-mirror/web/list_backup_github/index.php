@@ -39,8 +39,11 @@ function gm_run_ctl(array $args, ?string $stdin = null): array {
 	];
 }
 
-$gm_actor = (string) ($_SESSION["user"] ?? "");
 $gm_is_admin_ctx = (($_SESSION["userContext"] ?? "") === "admin");
+$gm_is_impersonating = !empty($_SESSION["look"]) && !$gm_is_admin_ctx;
+$gm_actor = $gm_is_impersonating
+	? (string) $_SESSION["look"]
+	: (string) ($_SESSION["user"] ?? "");
 $gm_view_user = !empty($_SESSION["look"])
 	? (string) $_SESSION["look"]
 	: ($gm_is_admin_ctx ? "all" : $gm_actor);
@@ -136,6 +139,14 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 	}
 
 	if ($ajax_mode === "logs") {
+		$get_token = is_string($_GET["token"] ?? null) ? $_GET["token"] : "";
+		$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
+		if ($session_token === "" || !hash_equals($session_token, $get_token)) {
+			http_response_code(403);
+			header("Content-Type: application/json; charset=UTF-8");
+			echo json_encode(["lines" => [], "error" => "Invalid CSRF token"]);
+			exit();
+		}
 		$is_download = !empty($_GET["download"]) && $_GET["download"] === "1";
 		$args = ["logs", "--actor", $gm_actor, "--lines", $is_download ? "1000" : "200"];
 		$raw_id = (!empty($_GET["id"]) && is_string($_GET["id"])) ? trim($_GET["id"]) : "";
@@ -185,6 +196,13 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 	}
 
 	if ($ajax_mode === "repos") {
+		$get_token = is_string($_GET["token"] ?? null) ? $_GET["token"] : "";
+		$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
+		if ($session_token === "" || !hash_equals($session_token, $get_token)) {
+			http_response_code(403);
+			echo json_encode(["configured" => false, "repos" => [], "error" => "Invalid CSRF token"]);
+			exit();
+		}
 		$args = ["repos", "--json", "--actor", $gm_actor];
 		if (!empty($_GET["refresh"]) && $_GET["refresh"] === "1") {
 			$args[] = "--refresh";

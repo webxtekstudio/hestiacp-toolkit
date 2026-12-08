@@ -42,6 +42,7 @@ LOG_FILE = os.environ.get("LOG_FILE", "/var/log/hestia/github-mirror.log")
 MIRROR_BIN = os.environ.get("MIRROR_BIN", f"{HESTIA}/bin/v-github-mirror")
 HOME_ROOT = os.environ.get("HOME_ROOT", "/home").rstrip("/")
 GITHUB_API_BASE = os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/")
+MIRROR_LOCK_FILE = os.environ.get("MIRROR_LOCK_FILE", "/var/run/v-github-mirror.lock")
 TEST_MODE = os.environ.get("HESTIA_MIRROR_CTL_TEST_MODE", "") == "1"
 
 VALID_SCHEDULES = ("inherit", "daily", "12h", "6h", "weekly", "manual")
@@ -214,7 +215,7 @@ def save_settings(cfg: dict) -> None:
         f'NOTIFY_ON_WARNINGS="{"true" if cfg["notify_on_warnings"] else "false"}"',
         f'GITHUB_API_AUDIT="{"true" if cfg["github_api_audit"] else "false"}"',
         f'AUDIT_UNMIRRORED_ORG_REPOS="{"true" if cfg["audit_unmirrored_org_repos"] else "false"}"',
-        f'AUDIT_IGNORE_REPOS="{cfg["audit_ignore_repos"].replace(chr(34), "")}"',
+        f'AUDIT_IGNORE_REPOS="{re.sub(r"[^A-Za-z0-9._/, -]", "", str(cfg.get("audit_ignore_repos", ""))).strip()}"',
         f'TOKEN_EXPIRY_WARN_DAYS={int(cfg["token_expiry_warn_days"])}',
         f'DEFAULT_SCHEDULE="{cfg["default_schedule"]}"',
         f'ALLOW_USER_MIRRORS="{"true" if cfg["allow_user_mirrors"] else "false"}"',
@@ -259,6 +260,8 @@ def validate_repo_url(url: str, is_admin_scope: bool) -> str:
     u = url.strip()
     if not u or len(u) > 512 or any(c in u for c in ("|", "\n", "\r", "\t", " ")):
         fail("Repository URL contains invalid whitespace or separator characters")
+    if u.startswith("-") or u.lower().startswith(("ext::", "file://")):
+        fail("Unsupported or unsafe repository URL protocol")
     if re.match(r"^https?://[^/@]+@", u, re.IGNORECASE):
         fail("Embedded credentials in repository URL are disallowed; store tokens in the encrypted vault instead")
 
@@ -267,16 +270,10 @@ def validate_repo_url(url: str, is_admin_scope: bool) -> str:
             fail("User-managed mirrors require an https:// repository URL")
         parsed = urllib.parse.urlparse(u)
         host = (parsed.hostname or "").lower()
-        if not host or host in ("localhost", "localhost.localdomain"):
-            fail("Private or loopback repository hosts are disallowed")
-        try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                fail("Private or loopback IP repository hosts are disallowed")
-        except ValueError:
-            pass
-        if not parsed.path or parsed.path == "/":
-            fail("Repository URL must include an owner and repository path")
+        if host != "github.com" or parsed.port is not None:
+            fail("User-managed mirrors must target https://github.com/<owner>/<repo>")
+        if not re.match(r"^/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:\.git)?$", parsed.path or ""):
+            fail("User-managed mirrors must target https://github.com/<owner>/<repo>")
         return u
 
     if u.lower().startswith("https://"):
@@ -1313,6 +1310,18 @@ def cmd_sync(args: list[str]) -> None:
             targets = [m for m in all_mirrors if m["managed_by"] == "user" and m["user"] == actor]
 
     if async_mode:
+        if not TEST_MODE:
+            try:
+                lfd = os.open(MIRROR_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    fail("Another GitHub Mirror sync is already running; please wait a moment and retry.")
+                finally:
+                    os.close(lfd)
+            except OSError:
+                pass
         def _mark_syncing(st):
             for t in targets:
                 prev = st["mirrors"].get(t["id"]) or {
@@ -1593,7 +1602,7 @@ def cmd_settings(args: list[str], write_mode: bool) -> None:
         if "audit-unmirrored" in updates:
             cfg["audit_unmirrored_org_repos"] = updates["audit-unmirrored"].lower() == "true"
         if "audit-ignore-repos" in updates:
-            cfg["audit_ignore_repos"] = re.sub(r'["\'`$\\\r\n]', "", updates["audit-ignore-repos"]).strip()
+            cfg["audit_ignore_repos"] = re.sub(r"[^A-Za-z0-9._/, -]", "", updates["audit-ignore-repos"]).strip()
         if "token-expiry-warn-days" in updates:
             try:
                 d = int(updates["token-expiry-warn-days"])

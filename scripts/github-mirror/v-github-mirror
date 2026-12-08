@@ -59,8 +59,16 @@ MONTHLY_BACKUPS_COUNT=3
 # ==============================================================================
 # LOAD EXTERNAL SETTINGS
 # ==============================================================================
-if [ -f "$SETTINGS_FILE" ]; then
-    source "$SETTINGS_FILE"
+if [ -f "$SETTINGS_FILE" ] && [ ! -L "$SETTINGS_FILE" ]; then
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        _sf_uid=$(stat -c '%u' "$SETTINGS_FILE" 2>/dev/null || echo "")
+        _sf_mode=$(stat -c '%a' "$SETTINGS_FILE" 2>/dev/null || echo "777")
+        if [ "$_sf_uid" = "0" ] && [ $(( 8#${_sf_mode} & 0022 )) -eq 0 ]; then
+            source "$SETTINGS_FILE"
+        fi
+    else
+        source "$SETTINGS_FILE"
+    fi
 fi
 # ==============================================================================
 
@@ -968,18 +976,26 @@ resolve_remote_ref() {
     LAST_GIT_ERR=""
 
     effective_repo="$repo"
+    if [[ "$effective_repo" == -* ]] || [[ "${effective_repo,,}" == ext::* ]]; then
+        LAST_GIT_ERR="Unsafe repository URL protocol or leading dash rejected"
+        return 1
+    fi
+    if [[ "${effective_repo,,}" == file://* ]] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; then
+        LAST_GIT_ERR="file:// repository URLs are disallowed"
+        return 1
+    fi
     if [ "$scope" = "user" ]; then
-        if [[ ! "$effective_repo" =~ ^https:// ]]; then
-            LAST_GIT_ERR="User-managed mirrors require HTTPS repository URLs"
+        effective_repo=$(strip_https_userinfo "$effective_repo")
+        if [[ ! "$effective_repo" =~ ^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(\.git)?$ ]]; then
+            LAST_GIT_ERR="User-managed mirrors must target https://github.com/<owner>/<repo>"
             return 1
         fi
-        effective_repo=$(strip_https_userinfo "$effective_repo")
         if tok=$(_load_scope_token "user" "$target_user"); then
             auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git ls-remote "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
         else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git ls-remote "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
         fi
     elif tok=$(_load_scope_token "admin" ""); then
@@ -988,16 +1004,19 @@ resolve_remote_ref() {
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
             effective_repo="https://github.com/${BASH_REMATCH[1]}"
         fi
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git ls-remote "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c protocol.allow=never -c protocol.https.allow=always ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+        rc=$?
+    elif [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
         if _prepare_admin_vault_ssh_key "$vault_ssh"; then
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git ls-remote "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
             rm -f "$vault_ssh" 2>/dev/null || true
         else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git ls-remote "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
         fi
     fi
@@ -1217,6 +1236,12 @@ sync_zip_archive() {
 
     if [ "$(id -u)" -eq 0 ]; then
         install -d -m 0711 -o root -g root "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
+        local free_mb
+        free_mb=$(df -Pm "$STAGE_BASE" 2>/dev/null | awk 'NR==2 {print $4}')
+        if [[ "$free_mb" =~ ^[0-9]+$ ]] && [ "$free_mb" -lt "${MIN_STAGE_FREE_MB:-1024}" ]; then
+            LAST_GIT_ERR="Insufficient free disk space in staging directory $STAGE_BASE (${free_mb} MB free)"
+            return 1
+        fi
     else
         mkdir -p "$STAGE_BASE" && chmod 0700 "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
     fi
@@ -1226,20 +1251,33 @@ sync_zip_archive() {
     stage_zip="$stage_dir/archive.zip"
     git init --bare -q "$stage_git" || { LAST_GIT_ERR="Failed to initialize temporary bare staging repo"; rm -rf "$stage_dir"; return 1; }
 
+    local t_prefix=()
+    command -v timeout >/dev/null 2>&1 && t_prefix=(timeout "${GIT_FETCH_TIMEOUT:-300}")
+
     effective_repo="$repo"
+    if [[ "$effective_repo" == -* ]] || [[ "${effective_repo,,}" == ext::* ]]; then
+        LAST_GIT_ERR="Unsafe repository URL protocol or leading dash rejected"
+        rm -rf "$stage_dir"
+        return 1
+    fi
+    if [[ "${effective_repo,,}" == file://* ]] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; then
+        LAST_GIT_ERR="file:// repository URLs are disallowed"
+        rm -rf "$stage_dir"
+        return 1
+    fi
     if [ "$scope" = "user" ]; then
-        if [[ ! "$effective_repo" =~ ^https:// ]]; then
-            LAST_GIT_ERR="User-managed mirrors require HTTPS repository URLs"
+        effective_repo=$(strip_https_userinfo "$effective_repo")
+        if [[ ! "$effective_repo" =~ ^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(\.git)?$ ]]; then
+            LAST_GIT_ERR="User-managed mirrors must target https://github.com/<owner>/<repo>"
             rm -rf "$stage_dir"
             return 1
         fi
-        effective_repo=$(strip_https_userinfo "$effective_repo")
         if tok=$(_load_scope_token "user" "$user"); then
             auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         fi
     elif tok=$(_load_scope_token "admin" ""); then
@@ -1248,16 +1286,19 @@ sync_zip_archive() {
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
             effective_repo="https://github.com/${BASH_REMATCH[1]}"
         fi
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+        rc=$?
+    elif [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.file.allow=always fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
         if _prepare_admin_vault_ssh_key "$vault_ssh"; then
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
             rm -f "$vault_ssh" 2>/dev/null || true
         else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         fi
     fi
@@ -1782,6 +1823,22 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
     if ! id "$user" >/dev/null 2>&1; then
         msg="User $user does not exist. Skipping $safe_repo."
         log "$log_prefix WARNING: $msg"
+        REPOS_FAILED+=("$user/$safe_repo: $msg")
+        _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
+        continue
+    fi
+
+    # Validate repository URL and branch before any Git invocation (defense in depth)
+    if [ -z "$repo" ] || [[ "$repo" == -* ]] || [[ "${repo,,}" == ext::* ]] || { [[ "${repo,,}" == file://* ]] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; }; then
+        msg="Invalid or unsafe repository URL '$safe_repo'."
+        log "$log_prefix ERROR: $msg"
+        REPOS_FAILED+=("$user/$safe_repo: $msg")
+        _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
+        continue
+    fi
+    if [[ ! "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$branch" == -* ]] || [[ "$branch" == /* ]] || [[ "$branch" == */ ]] || [[ "$branch" == *..* ]]; then
+        msg="Invalid branch or tag name '$branch'."
+        log "$log_prefix ERROR: $msg"
         REPOS_FAILED+=("$user/$safe_repo: $msg")
         _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "0" "$msg"
         continue

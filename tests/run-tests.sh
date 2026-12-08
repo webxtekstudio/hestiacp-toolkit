@@ -640,6 +640,14 @@ PYEOF
             curr_user=\$(id -un)
             curr_group=\$(id -gn)
             _ensure_user_top_dir '$GM_ZIP_DIR/home' 'git/demo' \"\$curr_user\"
+
+            # Reject unsafe file://, ext::, and non-github.com user URLs when not in test mode
+            HESTIA_MIRROR_TEST_MODE=0
+            ! sync_zip_archive \"\$curr_user\" \"\$curr_group\" '$GM_ZIP_DIR/home' \"file://$GM_ZIP_DIR/src\" 'main' 'git/demo.zip' 'demo' 'admin' 'true'
+            ! sync_zip_archive \"\$curr_user\" \"\$curr_group\" '$GM_ZIP_DIR/home' 'ext::sh -c id' 'main' 'git/demo.zip' 'demo' 'admin' 'true'
+            ! sync_zip_archive \"\$curr_user\" \"\$curr_group\" '$GM_ZIP_DIR/home' 'https://evil.example/org/repo.git' 'main' 'git/demo.zip' 'demo' 'user' 'true'
+
+            export HESTIA_MIRROR_TEST_MODE=1
             sync_zip_archive \"\$curr_user\" \"\$curr_group\" '$GM_ZIP_DIR/home' \"file://$GM_ZIP_DIR/src\" 'main' 'git/demo.zip' 'demo' 'admin' 'true'
             [ \"\$SYNC_SKIPPED\" = 'false' ]
             [ \"\$SYNC_COMMIT_SHA\" = \"\$SRC_SHA\" ]
@@ -812,6 +820,13 @@ assert m[\"managed_by\"] == \"admin\" and m[\"can_edit\"] is False and m[\"can_d
                 ! "$CTL" add --actor user1 --user user2 --repo https://github.com/example-org/x.git --branch main --dest git/x >/dev/null 2>&1
                 ! "$CTL" add --actor user1 --user user1 --repo git@github.com:example-org/x.git --branch main --dest git/x >/dev/null 2>&1
                 ! "$CTL" add --actor user1 --user user1 --repo https://127.0.0.1/example-org/x.git --branch main --dest git/x >/dev/null 2>&1
+                ! "$CTL" add --actor user1 --user user1 --repo https://127.0.0.1.nip.io/example-org/x.git --branch main --dest git/x >/dev/null 2>&1
+                ! "$CTL" add --actor user1 --user user1 --repo https://evil.example/example-org/x.git --branch main --dest git/x >/dev/null 2>&1
+                ! "$CTL" add --actor admin --user user1 --repo "ext::sh -c id" --branch main --dest git/x >/dev/null 2>&1
+
+                # settings-set strips shell metacharacters from audit_ignore_repos
+                cfg_out=$("$CTL" settings-set --actor admin --audit-ignore-repos "org/a,\$(id),\`whoami\`")
+                printf "%s" "$cfg_out" | python3 -c "import json, sys; v=json.load(sys.stdin)[\"settings\"][\"audit_ignore_repos\"]; assert \"$\" not in v and \"\`\" not in v"
 
                 # User1 can add own mirror exclusively into git/<repo>
                 u1_add=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/ok-repo.git --branch main --dest git/ok-repo --schedule daily)

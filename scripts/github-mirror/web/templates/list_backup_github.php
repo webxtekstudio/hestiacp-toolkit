@@ -1100,7 +1100,7 @@ dialog.modal.gm-modal.gm-theme-light {
 				<button type="button" class="button button-secondary" id="gm-logs-refresh">
 					<i class="fas fa-arrows-rotate icon-blue"></i><?= tohtml(_("Refresh")) ?>
 				</button>
-				<a class="button button-secondary" id="gm-logs-download" href="/list/backup/github/?ajax=logs&download=1">
+				<a class="button button-secondary" id="gm-logs-download" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "logs", "download" => "1", "token" => $gm_csrf])) ?>">
 					<i class="fas fa-file-arrow-down icon-lightblue"></i><?= tohtml(_("Download")) ?>
 				</a>
 			</div>
@@ -1115,7 +1115,7 @@ dialog.modal.gm-modal.gm-theme-light {
 
 <script>
 document.addEventListener('DOMContentLoaded', function () {
-	var userDomains = <?= json_encode($gm_user_domains, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?: "{}" ?>;
+	var csrfToken = <?= json_encode($gm_csrf, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?: '""' ?>;
 	var cachedRepos = null;
 	var pickerLoaded = false;
 
@@ -1268,7 +1268,7 @@ document.addEventListener('DOMContentLoaded', function () {
 	function loadGitHubCatalog(refresh) {
 		var listEl = document.getElementById('gm-picker-list');
 		if (listEl) listEl.innerHTML = '<div class="u-text-center u-p15 hint">Syncing repository list from GitHub...</div>';
-		var url = '/list/backup/github/?ajax=repos' + (refresh ? '&refresh=1' : '');
+		var url = '/list/backup/github/?ajax=repos&token=' + encodeURIComponent(csrfToken) + (refresh ? '&refresh=1' : '');
 		fetch(url, { credentials: 'same-origin' })
 			.then(function (r) { return r.json(); })
 			.then(function (data) {
@@ -1469,14 +1469,14 @@ document.addEventListener('DOMContentLoaded', function () {
 	function updateLogDownloadHref(id) {
 		var dl = document.getElementById('gm-logs-download');
 		if (!dl) return;
-		dl.href = '/list/backup/github/?ajax=logs&download=1' + (id ? '&id=' + encodeURIComponent(id) : '');
+		dl.href = '/list/backup/github/?ajax=logs&download=1&token=' + encodeURIComponent(csrfToken) + (id ? '&id=' + encodeURIComponent(id) : '');
 	}
 
 	function fetchLogs(id) {
 		updateLogDownloadHref(id);
 		var pre = document.getElementById('gm-logs-content');
 		if (pre) pre.textContent = 'Loading logs...';
-		var url = '/list/backup/github/?ajax=logs' + (id ? '&id=' + encodeURIComponent(id) : '');
+		var url = '/list/backup/github/?ajax=logs&token=' + encodeURIComponent(csrfToken) + (id ? '&id=' + encodeURIComponent(id) : '');
 		fetch(url, { credentials: 'same-origin' })
 			.then(function (r) { return r.json(); })
 			.then(function (data) {
