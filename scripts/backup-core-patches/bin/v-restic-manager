@@ -287,6 +287,60 @@ write_verify_failed_status() {
     mv -f -- "$tmp_status" "$VERIFY_STATUS_FILE" 2>/dev/null || rm -f -- "$tmp_status" 2>/dev/null || true
 }
 
+html_escape() {
+    local s="$1" _restore_patsub=0
+    if shopt -q patsub_replacement 2>/dev/null; then
+        shopt -u patsub_replacement
+        _restore_patsub=1
+    fi
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    s="${s//\"/&quot;}"
+    s="${s//\'/&#39;}"
+    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
+    printf '%s' "$s"
+}
+
+resolve_admin_user() {
+    local root_cand="${ROOT_USER:-}"
+    if [ -n "$root_cand" ] && [ -f "$HESTIA/data/users/$root_cand/user.conf" ] && \
+       ! grep -q "^SUSPENDED='yes'" "$HESTIA/data/users/$root_cand/user.conf" 2>/dev/null; then
+        printf '%s' "$root_cand"
+        return 0
+    fi
+    local uc
+    for uc in "$HESTIA/data/users"/*/user.conf; do
+        [ -f "$uc" ] || continue
+        if grep -q "^ROLE='admin'" "$uc" 2>/dev/null && ! grep -q "^SUSPENDED='yes'" "$uc" 2>/dev/null; then
+            basename "$(dirname "$uc")"
+            return 0
+        fi
+    done
+    for uc in "$HESTIA/data/users"/*/user.conf; do
+        [ -f "$uc" ] || continue
+        if grep -q "^ROLE='admin'" "$uc" 2>/dev/null; then
+            basename "$(dirname "$uc")"
+            return 0
+        fi
+    done
+    [ -n "$root_cand" ] && printf '%s' "$root_cand"
+    return 0
+}
+
+emit_panel_notification() {
+    local topic="$1"
+    local notice="$2"
+    local admin_user
+    admin_user="$(resolve_admin_user)"
+    [ -n "$admin_user" ] || return 0
+    [ -x "$BIN/v-add-user-notification" ] || return 0
+    topic="$(printf '%s' "$topic" | tr -d '\r\n' | cut -c1-240)"
+    notice="$(printf '%s' "$notice" | tr -d '\r\n' | cut -c1-3800)"
+    [ -n "$topic" ] && [ -n "$notice" ] || return 0
+    "$BIN/v-add-user-notification" "$admin_user" "$topic" "$notice" >/dev/null 2>&1 || true
+}
+
 emit_failure_alerts() {
     local failed_list="$1"
     local verify_rc="$2"
@@ -298,8 +352,17 @@ emit_failure_alerts() {
         "$RESTIC_FAILURE_HOOK" "${failed_list:-none}" "$verify_rc" >/dev/null 2>&1 || true
     fi
 
-    # 2. Send alert email to HestiaCP admin contact
-    local root_acct="${ROOT_USER:-admin}"
+    # 2. Dispatch admin panel bell notification
+    local root_acct
+    root_acct="$(resolve_admin_user)"
+    [ -n "$root_acct" ] || root_acct="${ROOT_USER:-admin}"
+    local safe_failed safe_rc
+    safe_failed="$(html_escape "${failed_list:-none}")"
+    safe_rc="$(html_escape "$verify_rc")"
+    emit_panel_notification "Restic daily backup failed" \
+        "<p><span class=\"u-text-bold\">Failed:</span> <code>${safe_failed}</code> | <span class=\"u-text-bold\">Verify exit:</span> <code>${safe_rc}</code></p>"
+
+    # 3. Send alert email to HestiaCP admin contact
     local admin_email=""
     if [ -f "$HESTIA/data/users/$root_acct/user.conf" ]; then
         admin_email="$(grep "^CONTACT=" "$HESTIA/data/users/$root_acct/user.conf" | cut -d"'" -f2 || true)"
@@ -430,6 +493,8 @@ do_run_daily() {
         exit 1
     fi
 
+    emit_panel_notification "Restic daily backup completed" \
+        "<p><span class=\"u-text-bold\">Users backed up:</span> ${ok_users} | <span class=\"u-text-bold\">Verification:</span> OK</p>"
     echo "$(date '+%F %T') [SUCCESS] Restic daily backup & verification passed for all $ok_users active user(s)."
     exit 0
 }

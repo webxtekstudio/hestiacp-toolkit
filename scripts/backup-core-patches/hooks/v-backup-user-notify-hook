@@ -17,6 +17,14 @@ SUBJ=$(printf '%s' "${2:-Backup Completed}" | tr -d '\r\n')
 ADMIN_EMAIL=$(printf '%s' "$3" | tr -d '\r\n')
 NOTIFY="$4"
 LOG_FILE="$5"
+BACKUP_TYPE=$(printf '%s' "${6:-classic}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')
+[ "$BACKUP_TYPE" = "restic" ] || BACKUP_TYPE="classic"
+
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    SENDMAIL_BIN="/usr/sbin/sendmail"
+else
+    SENDMAIL_BIN="${SENDMAIL_BIN:-/usr/sbin/sendmail}"
+fi
 
 [ -z "$ADMIN_EMAIL" ] && exit 0
 [ "$NOTIFY" != "yes" ] && exit 0
@@ -42,17 +50,38 @@ elif grep -qEi "repairing|corrupt|warning" "$LOG_FILE"; then
 else
     STATUS="SUCCESS"
     STATUS_COLOR="#4CAF50"
-    STATUS_TEXT="[✓] BACKUP SUCCESSFUL"
+    if [ "$BACKUP_TYPE" = "restic" ]; then
+        STATUS_TEXT="[✓] SNAPSHOT SUCCESSFUL"
+    else
+        STATUS_TEXT="[✓] BACKUP SUCCESSFUL"
+    fi
+fi
+
+if [ "$BACKUP_TYPE" = "restic" ]; then
+    FOOTER_LABEL="HestiaCP Restic Backup"
+else
+    FOOTER_LABEL="HestiaCP Native Override"
 fi
 
 # Get size and runtime if available from summary
-SIZE=$(grep -i "Size:" "$LOG_FILE" | cut -d: -f4 | xargs 2>/dev/null || echo "Unknown")
-RUNTIME=$(grep -i "Runtime:" "$LOG_FILE" | cut -d: -f4 | xargs 2>/dev/null || echo "Unknown")
-if [ "$SIZE" = "Unknown" ]; then
-    SIZE=$(grep -i "Size:" "$LOG_FILE" | awk '{print $4, $5}')
+SIZE=$(grep -i "Size:" "$LOG_FILE" 2>/dev/null | tail -n 1 | awk '{print $4, $5}' | xargs 2>/dev/null || true)
+if [ -z "$SIZE" ]; then
+    SIZE=$(grep -i "Size:" "$LOG_FILE" 2>/dev/null | tail -n 1 | cut -d: -f4- | xargs 2>/dev/null || true)
 fi
-if [ "$RUNTIME" = "Unknown" ]; then
-    RUNTIME=$(grep -i "Runtime:" "$LOG_FILE" | awk '{print $4, $5}')
+if [ -z "$SIZE" ] || [ "$SIZE" = "Unknown" ]; then
+    if [ "$BACKUP_TYPE" = "restic" ]; then
+        SIZE="Incremental"
+    else
+        SIZE="N/A"
+    fi
+fi
+
+RUNTIME=$(grep -i "Runtime:" "$LOG_FILE" 2>/dev/null | tail -n 1 | awk '{print $4, $5}' | xargs 2>/dev/null || true)
+if [ -z "$RUNTIME" ]; then
+    RUNTIME=$(grep -i "Runtime:" "$LOG_FILE" 2>/dev/null | tail -n 1 | cut -d: -f4- | xargs 2>/dev/null || true)
+fi
+if [ -z "$RUNTIME" ] || [ "$RUNTIME" = "Unknown" ]; then
+    RUNTIME="N/A"
 fi
 SIZE=$(html_escape "$SIZE")
 RUNTIME=$(html_escape "$RUNTIME")
@@ -99,7 +128,7 @@ HTML_BODY="<!DOCTYPE html>
     </div>
   </div>
   <div style=\"background:#2C2C2C; padding:12px; text-align:center; font-size:11px; color:#A0A0A0; border-top:1px solid #555;\">
-    HestiaCP Native Override • ${TIMESTAMP}
+    ${FOOTER_LABEL} • ${TIMESTAMP}
   </div>
 </div>
 </body>
@@ -132,7 +161,7 @@ echo "--$BOUNDARY--"
 ) > "$TEMP_MAIL"
 
 # Send via direct Exim/Sendmail to preserve MIME headers
-cat "$TEMP_MAIL" | /usr/sbin/sendmail -f "$MAIL_FROM" -t 2>/dev/null
+cat "$TEMP_MAIL" | "$SENDMAIL_BIN" -f "$MAIL_FROM" -t 2>/dev/null
 
 rm -f "$TEMP_MAIL" 2>/dev/null
 exit 0

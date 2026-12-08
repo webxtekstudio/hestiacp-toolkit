@@ -2,34 +2,59 @@
 # HestiaCP Backup Global Master Notification Hook
 # Compiles a summary of all backups executed today into a beautiful HTML email
 
-HESTIA="/usr/local/hestia"
-source $HESTIA/conf/hestia.conf 2>/dev/null
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    HESTIA="/usr/local/hestia"
+    SENDMAIL_BIN="/usr/sbin/sendmail"
+else
+    HESTIA="${HESTIA:-/usr/local/hestia}"
+    SENDMAIL_BIN="${SENDMAIL_BIN:-/usr/sbin/sendmail}"
+fi
+source "$HESTIA/conf/hestia.conf" 2>/dev/null
 
 html_escape() {
-    local s="$1"
+    local s="$1" _restore_patsub=0
+    if shopt -q patsub_replacement 2>/dev/null; then
+        shopt -u patsub_replacement
+        _restore_patsub=1
+    fi
     s="${s//&/&amp;}"
     s="${s//</&lt;}"
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
+    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
     printf '%s' "$s"
 }
 
-# Detect admin email: prefer active non-suspended ROLE='admin', fallback to hestia.conf
+# Detect admin account and email: prefer active ROOT_USER, then active non-suspended ROLE='admin', fallback to hestia.conf
+ADMIN_USER=""
 ADMIN_EMAIL=""
-for user_conf in "$HESTIA/data/users"/*/user.conf; do
-    [ -f "$user_conf" ] || continue
-    if grep -q "^ROLE='admin'" "$user_conf" 2>/dev/null && ! grep -q "^SUSPENDED='yes'" "$user_conf" 2>/dev/null; then
-        ADMIN_EMAIL=$(grep "^CONTACT=" "$user_conf" 2>/dev/null | cut -d"'" -f2)
-        [ -n "$ADMIN_EMAIL" ] && break
-    fi
-done
-if [ -z "$ADMIN_EMAIL" ]; then
+if [ -n "${ROOT_USER:-}" ] && [ -f "$HESTIA/data/users/$ROOT_USER/user.conf" ] && \
+   ! grep -q "^SUSPENDED='yes'" "$HESTIA/data/users/$ROOT_USER/user.conf" 2>/dev/null; then
+    ADMIN_USER="$ROOT_USER"
+    ADMIN_EMAIL=$(grep "^CONTACT=" "$HESTIA/data/users/$ROOT_USER/user.conf" 2>/dev/null | cut -d"'" -f2)
+fi
+if [ -z "$ADMIN_USER" ] || [ -z "$ADMIN_EMAIL" ]; then
+    for user_conf in "$HESTIA/data/users"/*/user.conf; do
+        [ -f "$user_conf" ] || continue
+        if grep -q "^ROLE='admin'" "$user_conf" 2>/dev/null && ! grep -q "^SUSPENDED='yes'" "$user_conf" 2>/dev/null; then
+            [ -z "$ADMIN_USER" ] && ADMIN_USER=$(basename "$(dirname "$user_conf")")
+            if [ -z "$ADMIN_EMAIL" ]; then
+                ADMIN_EMAIL=$(grep "^CONTACT=" "$user_conf" 2>/dev/null | cut -d"'" -f2)
+            fi
+            [ -n "$ADMIN_USER" ] && [ -n "$ADMIN_EMAIL" ] && break
+        fi
+    done
+fi
+if [ -z "$ADMIN_USER" ] || [ -z "$ADMIN_EMAIL" ]; then
     for user_conf in "$HESTIA/data/users"/*/user.conf; do
         [ -f "$user_conf" ] || continue
         if grep -q "^ROLE='admin'" "$user_conf" 2>/dev/null; then
-            ADMIN_EMAIL=$(grep "^CONTACT=" "$user_conf" 2>/dev/null | cut -d"'" -f2)
-            [ -n "$ADMIN_EMAIL" ] && break
+            [ -z "$ADMIN_USER" ] && ADMIN_USER=$(basename "$(dirname "$user_conf")")
+            if [ -z "$ADMIN_EMAIL" ]; then
+                ADMIN_EMAIL=$(grep "^CONTACT=" "$user_conf" 2>/dev/null | cut -d"'" -f2)
+            fi
+            [ -n "$ADMIN_USER" ] && [ -n "$ADMIN_EMAIL" ] && break
         fi
     done
 fi
@@ -47,7 +72,8 @@ REPORT_DATE="$TODAY"
 TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
 MAIL_FROM=$(printf '%s' "${MAIL_FROM:-root@$RAW_HOSTNAME}" | tr -d '\r\n')
 MAIL_FROM_NAME=$(printf '%s' "${MAIL_FROM_NAME:-HestiaCP Backup}" | tr -d '\r\n')
-LOG_FILE="/usr/local/hestia/log/backup.log"
+LOG_FILE="${HESTIA}/log/backup.log"
+BACKUP_DIR="${BACKUP:-/backup}"
 
 upload_global_log_to_b2() {
     [ -f "$LOG_FILE" ] || return 0
@@ -121,10 +147,10 @@ collect_backups_for_date() {
                 <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#A0A0A0;\">${B_TIME} min</span></td>
             </tr>"
         else
-            if [ -f "/backup/$USER.log" ]; then
-                LOG_DATE=$(stat -c %y "/backup/$USER.log" 2>/dev/null | cut -d' ' -f1)
+            if [ -f "$BACKUP_DIR/$USER.log" ]; then
+                LOG_DATE=$(stat -c %y "$BACKUP_DIR/$USER.log" 2>/dev/null | cut -d' ' -f1)
                 if [ "$LOG_DATE" = "$target_date" ]; then
-                    if grep -qiE "error|fail" "/backup/$USER.log"; then
+                    if grep -qiE "error|fail" "$BACKUP_DIR/$USER.log"; then
                         FAIL_COUNT=$((FAIL_COUNT + 1))
                         BACKUP_ROWS="${BACKUP_ROWS}<tr>
                             <td style=\"padding:8px 12px; border-bottom:1px solid #555;\"><span style=\"color:#E0E0E0;\">${USER_HTML}</span></td>
@@ -217,6 +243,19 @@ HTML_BODY="<!DOCTYPE html>
 </body>
 </html>"
 
+if [ -n "$ADMIN_USER" ] && [ -x "$HESTIA/bin/v-add-user-notification" ]; then
+    if [ "$FAIL_COUNT" -gt 0 ]; then
+        PANEL_TOPIC="Global backup completed with errors"
+        PANEL_NOTICE="<p><span class=\"u-text-bold\">Date:</span> <code>${REPORT_DATE}</code> | <span class=\"u-text-bold\">OK:</span> ${SUCCESS_COUNT} | <span class=\"u-text-bold\">Failed:</span> ${FAIL_COUNT} | <span class=\"u-text-bold\">Size:</span> ${TOTAL_SIZE} MB</p>"
+    else
+        PANEL_TOPIC="Global backup completed successfully"
+        PANEL_NOTICE="<p><span class=\"u-text-bold\">Date:</span> <code>${REPORT_DATE}</code> | <span class=\"u-text-bold\">Users:</span> ${SUCCESS_COUNT} | <span class=\"u-text-bold\">Size:</span> ${TOTAL_SIZE} MB | <span class=\"u-text-bold\">Time:</span> ${TOTAL_TIME} min</p>"
+    fi
+    PANEL_TOPIC=$(printf '%s' "$PANEL_TOPIC" | tr -d '\r\n')
+    PANEL_NOTICE=$(printf '%s' "$PANEL_NOTICE" | tr -d '\r\n')
+    "$HESTIA/bin/v-add-user-notification" "$ADMIN_USER" "$PANEL_TOPIC" "$PANEL_NOTICE" >/dev/null 2>&1 || true
+fi
+
 [ -z "$ADMIN_EMAIL" ] && exit 0
 
 BOUNDARY="--==_boundary_$(date +%Y%m%d%H%M%S)_$$==--"
@@ -254,7 +293,7 @@ echo "--$BOUNDARY--"
 ) > "$TEMP_MAIL"
 
 # Send via direct Exim/Sendmail to preserve MIME headers
-cat "$TEMP_MAIL" | /usr/sbin/sendmail -f "$MAIL_FROM" -t 2>/dev/null
+cat "$TEMP_MAIL" | "$SENDMAIL_BIN" -f "$MAIL_FROM" -t 2>/dev/null
 
 rm -f "$TEMP_MAIL" 2>/dev/null
 exit 0

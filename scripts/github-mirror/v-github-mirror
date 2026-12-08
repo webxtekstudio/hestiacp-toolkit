@@ -23,6 +23,7 @@ if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     GITHUB_API_BASE="https://api.github.com"
     HESTIA_MIRROR_TEST_MODE="0"
 else
+    HESTIA="${HESTIA:-/usr/local/hestia}"
     CONFIG_FILE="${CONFIG_FILE:-/etc/hestiacp-github-mirror.conf}"
     SETTINGS_FILE="${SETTINGS_FILE:-/etc/hestiacp-github-mirror.settings}"
     QUOTAS_FILE="${QUOTAS_FILE:-/etc/hestiacp-github-mirror.d/quotas.json}"
@@ -104,7 +105,7 @@ fi
 # ==============================================================================
 
 _gm_usage() {
-    echo "Usage: v-github-mirror [--test-email | --force-notification | --audit | --scheduled | --mirror-id <id[,id2...]>] [--scope <all|admin|user:NAME>] [--help]"
+    echo "Usage: v-github-mirror [--test-email | --force-notification | --audit | --scheduled | --mirror-id <id[,id2...]>] [--scope <all|admin|user:NAME>] [--notify-user USER] [--help]"
 }
 
 OPT_TEST_EMAIL="false"
@@ -113,6 +114,7 @@ OPT_AUDIT_ONLY="false"
 OPT_SCHEDULED_ONLY="false"
 OPT_MIRROR_ID=""
 OPT_SCOPE="all"
+OPT_NOTIFY_USER=""
 OPT_INHERITED_LOCK="false"
 OPT_SYNC_NONCE=""
 
@@ -152,6 +154,11 @@ while [ "$#" -gt 0 ]; do
             OPT_SCOPE="$2"
             shift 2
             ;;
+        --notify-user)
+            [ "$#" -ge 2 ] || { echo "ERROR: --notify-user requires an argument" >&2; _gm_usage >&2; exit 2; }
+            OPT_NOTIFY_USER="$2"
+            shift 2
+            ;;
         --inherited-lock)
             OPT_INHERITED_LOCK="true"
             shift
@@ -183,6 +190,13 @@ case "$OPT_SCOPE" in
         exit 2
         ;;
 esac
+
+if [ -n "$OPT_NOTIFY_USER" ]; then
+    if [[ ! "$OPT_NOTIFY_USER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$OPT_NOTIFY_USER" == *".."* ]]; then
+        echo "ERROR: Invalid --notify-user username: $OPT_NOTIFY_USER" >&2
+        exit 2
+    fi
+fi
 
 if [ -n "$OPT_MIRROR_ID" ]; then
     _norm_ids=""
@@ -219,7 +233,7 @@ chmod 640 "$LOG_FILE"
 # Initialize HestiaCP environment
 source /etc/profile
 cd / || exit 1
-HESTIA=/usr/local/hestia
+HESTIA="${HESTIA:-/usr/local/hestia}"
 if [ -f "$HESTIA/func/main.sh" ]; then
     source $HESTIA/func/main.sh 2>/dev/null
     source $HESTIA/conf/hestia.conf 2>/dev/null
@@ -269,6 +283,15 @@ _send_fatal_email_mirror() {
     local line="$2"
     [ "$exit_code" -eq 0 ] 2>/dev/null && return 0
     [ "$FATAL_HANDLED" = "true" ] && return 0
+    local puser
+    puser=$(_resolve_panel_notify_user 2>/dev/null || true)
+    if [ -n "$puser" ]; then
+        local safe_code safe_line
+        safe_code=$(html_escape "$exit_code")
+        safe_line=$(html_escape "$line")
+        _emit_panel_notification "$puser" "GitHub Mirror sync crashed" \
+            "<p><span class=\"u-text-bold\">Exit:</span> <code>${safe_code}</code> (line ${safe_line}). Check logs.</p>"
+    fi
     [ -z "$ADMIN_EMAIL" ] && return 0
     local hostname
     hostname=$(hostname -f 2>/dev/null || echo "HestiaCP Server")
@@ -555,6 +578,127 @@ send_html_email() {
 
 sanitize_repo_url() {
     printf '%s' "$1" | sed -E 's#(https?://)[^/@[:space:]]+@#\1***@#g'
+}
+
+_resolve_admin_user() {
+    local h_root="${HESTIA:-/usr/local/hestia}"
+    local root_cand="${ROOT_USER:-}"
+    if [ -z "$root_cand" ] && [ -f "$h_root/conf/hestia.conf" ]; then
+        root_cand=$(grep "^ROOT_USER=" "$h_root/conf/hestia.conf" 2>/dev/null | head -n 1 | cut -d"'" -f2)
+    fi
+    if [ -n "$root_cand" ] && [ -f "$h_root/data/users/$root_cand/user.conf" ] && \
+       ! grep -q "^SUSPENDED='yes'" "$h_root/data/users/$root_cand/user.conf" 2>/dev/null; then
+        printf '%s' "$root_cand"
+        return 0
+    fi
+    local uc
+    for uc in "$h_root/data/users"/*/user.conf; do
+        [ -f "$uc" ] || continue
+        if grep -q "^ROLE='admin'" "$uc" 2>/dev/null && ! grep -q "^SUSPENDED='yes'" "$uc" 2>/dev/null; then
+            basename "$(dirname "$uc")"
+            return 0
+        fi
+    done
+    for uc in "$h_root/data/users"/*/user.conf; do
+        [ -f "$uc" ] || continue
+        if grep -q "^ROLE='admin'" "$uc" 2>/dev/null; then
+            basename "$(dirname "$uc")"
+            return 0
+        fi
+    done
+    return 0
+}
+
+_resolve_panel_notify_user() {
+    local h_root="${HESTIA:-/usr/local/hestia}"
+    local req="${OPT_NOTIFY_USER:-}"
+    if [ -n "$req" ]; then
+        if [ -d "$h_root/data/users/$req" ]; then
+            printf '%s' "$req"
+            return 0
+        elif [ "$req" = "admin" ]; then
+            _resolve_admin_user
+            return 0
+        fi
+        return 0
+    fi
+    _resolve_admin_user
+}
+
+_emit_panel_notification() {
+    local target_user="$1"
+    local topic="$2"
+    local notice="$3"
+    local h_root="${HESTIA:-/usr/local/hestia}"
+    [ -n "$target_user" ] || return 0
+    [ -x "$h_root/bin/v-add-user-notification" ] || return 0
+    topic=$(printf '%s' "$topic" | tr -d '\r\n' | cut -c1-240)
+    notice=$(printf '%s' "$notice" | tr -d '\r\n' | cut -c1-3800)
+    [ -n "$topic" ] && [ -n "$notice" ] || return 0
+    "$h_root/bin/v-add-user-notification" "$target_user" "$topic" "$notice" >/dev/null 2>&1 || true
+}
+
+_dispatch_panel_notification() {
+    local final_status="${1:-SUCCESS}"
+    local should_notify="false"
+    local notify_on_success_l notify_on_warnings_l
+    notify_on_success_l=$(printf '%s' "${NOTIFY_ON_SUCCESS:-false}" | tr '[:upper:]' '[:lower:]')
+    notify_on_warnings_l=$(printf '%s' "${NOTIFY_ON_WARNINGS:-true}" | tr '[:upper:]' '[:lower:]')
+
+    if [ -n "${OPT_NOTIFY_USER:-}" ]; then
+        should_notify="true"
+    elif [ "$final_status" = "FAILED" ]; then
+        should_notify="true"
+    elif [ "$final_status" = "WARNING" ] && [ "$notify_on_warnings_l" = "true" ]; then
+        should_notify="true"
+    elif [ "$final_status" = "SUCCESS" ] && [ "$notify_on_success_l" = "true" ]; then
+        should_notify="true"
+    fi
+
+    [ "$should_notify" = "true" ] || return 0
+
+    local target_user
+    target_user=$(_resolve_panel_notify_user)
+    [ -n "$target_user" ] || return 0
+
+    local ok_cnt=${#REPOS_SUCCESS[@]}
+    local warn_cnt=${#REPOS_WARNINGS[@]}
+    local fail_cnt=${#REPOS_FAILED[@]}
+    local topic="" notice="" detail=""
+
+    if [ "$final_status" = "FAILED" ]; then
+        topic="GitHub Mirror sync failed"
+        if [ "$fail_cnt" -gt 0 ]; then
+            detail=$(sanitize_repo_url "${REPOS_FAILED[0]}")
+            detail=$(printf '%s' "$detail" | tr -d '\r\n' | cut -c1-300)
+            detail=$(html_escape "$detail")
+            notice="<p><span class=\"u-text-bold\">Failed:</span> ${fail_cnt} | <span class=\"u-text-bold\">Synced:</span> ${ok_cnt} | <code>${detail}</code></p>"
+        else
+            notice="<p><span class=\"u-text-bold\">Failed:</span> ${fail_cnt} | <span class=\"u-text-bold\">Synced:</span> ${ok_cnt}</p>"
+        fi
+    elif [ "$final_status" = "WARNING" ]; then
+        topic="GitHub Mirror sync completed with warnings"
+        if [ "$warn_cnt" -gt 0 ]; then
+            detail=$(sanitize_repo_url "${REPOS_WARNINGS[0]}")
+            detail=$(printf '%s' "$detail" | tr -d '\r\n' | cut -c1-300)
+            detail=$(html_escape "$detail")
+            notice="<p><span class=\"u-text-bold\">Synced:</span> ${ok_cnt} | <span class=\"u-text-bold\">Warnings:</span> ${warn_cnt} | <code>${detail}</code></p>"
+        else
+            notice="<p><span class=\"u-text-bold\">Synced:</span> ${ok_cnt} | <span class=\"u-text-bold\">Warnings:</span> ${warn_cnt}</p>"
+        fi
+    else
+        topic="GitHub Mirror sync completed"
+        if [ "$ok_cnt" -eq 1 ]; then
+            detail=$(sanitize_repo_url "${REPOS_SUCCESS[0]}")
+            detail=$(printf '%s' "$detail" | tr -d '\r\n' | cut -c1-300)
+            detail=$(html_escape "$detail")
+            notice="<p><span class=\"u-text-bold\">Repository:</span> <code>${detail}</code></p>"
+        else
+            notice="<p><span class=\"u-text-bold\">Synced:</span> ${ok_cnt} repository(ies).</p>"
+        fi
+    fi
+
+    _emit_panel_notification "$target_user" "$topic" "$notice"
 }
 
 _summarize_git_err() {
@@ -2204,6 +2348,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
     log "$msg"
     REPOS_FAILED+=("Config: $msg")
     send_html_email "FAILED" "$ADMIN_EMAIL"
+    _dispatch_panel_notification "FAILED"
     FATAL_HANDLED="true"
     exit 1
 fi
@@ -2632,6 +2777,8 @@ if [ -n "$ADMIN_EMAIL" ] && { [ -z "$OPT_MIRROR_ID" ] || [ "$FINAL_STATUS" = "FA
         log "Skipping email report (Status=$FINAL_STATUS, NOTIFY_ON_SUCCESS=$NOTIFY_ON_SUCCESS, NOTIFY_ON_WARNINGS=$NOTIFY_ON_WARNINGS)"
     fi
 fi
+
+_dispatch_panel_notification "$FINAL_STATUS"
 
 FATAL_HANDLED="true"
 if [ "$FINAL_STATUS" = "FAILED" ]; then

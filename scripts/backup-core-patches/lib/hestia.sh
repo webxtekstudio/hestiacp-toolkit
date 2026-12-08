@@ -424,6 +424,45 @@ PATCH_EOF
     return 1
 }
 
+# ── Phase 2.1: Patch v-backup-user-restic (Individual HTML Email) ─────
+patch_v_backup_user_restic_notify() {
+    local script="$HESTIA/bin/v-backup-user-restic"
+    [ ! -f "$script" ] && return 0
+    grep -q "hestia-custom-notify-hook" "$script" 2>/dev/null && return 0
+
+    if [ ! -f "${script}.original" ]; then
+        cp -f "$script" "${script}.original" 2>/dev/null || true
+    fi
+
+    local patch_tmp_root="/run"
+    [ -d "$patch_tmp_root" ] && [ -w "$patch_tmp_root" ] || patch_tmp_root="${TMPDIR:-/tmp}"
+    local temp
+    temp=$(umask 077 && mktemp "$patch_tmp_root/patch-restic-notify.XXXXXX") || return 1
+    local line_num
+    line_num=$(grep -n 'cat \$BACKUP/\$user\.log | \$SENDMAIL -s "\$subj" "\$email" "\$notify"' "$script" | cut -d: -f1 | head -1)
+
+    if [ -n "$line_num" ]; then
+        sed -n "1,$((line_num-1))p" "$script" > "$temp"
+        cat >> "$temp" << 'PATCH_EOF'
+	# hestia-custom-notify-hook
+	if [ -f "/usr/local/hestia/bin/v-backup-user-notify-hook" ]; then
+		bash /usr/local/hestia/bin/v-backup-user-notify-hook "$user" "$subj" "$email" "$notify" "$BACKUP/$user.log" "restic"
+	else
+		cat $BACKUP/$user.log | $SENDMAIL -s "$subj" "$email" "$notify"
+	fi
+PATCH_EOF
+        sed -n "$((line_num+1)),\$p" "$script" >> "$temp"
+
+        if grep -q "hestia-custom-notify-hook" "$temp" 2>/dev/null && bash -n "$temp" 2>/dev/null; then
+            mv -f -- "$temp" "$script" && chmod 755 "$script"
+            _log "[$(date)] : Patched v-backup-user-restic (Individual HTML Email)"
+            return 0
+        fi
+    fi
+    rm -f -- "$temp" 2>/dev/null
+    return 1
+}
+
 # ── Phase 3: Patch v-backup-users (Global Master HTML Email) ────────
 patch_v_backup_users_notify() {
     local script="$HESTIA/bin/v-backup-users"
@@ -976,6 +1015,7 @@ apply_hestia_patches() {
     patch_v_backup_user_db_repair || true
     patch_v_backup_user || true
     patch_v_backup_user_notify || true
+    patch_v_backup_user_restic_notify || true
     patch_v_backup_users_interactive || true
     patch_v_backup_users_notify || true
     patch_v_backup_users_retention || true

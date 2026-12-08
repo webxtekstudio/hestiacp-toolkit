@@ -57,7 +57,10 @@ Manual SSH runs of `v-backup-users` stream live output through `tee`. Cron runs 
 
 ### 4. HTML Notifications & Monthly Logs
 
-The notification hook replaces plain-text backup emails with multipart HTML reports and attaches the backup log where useful.
+The notification hook replaces plain-text backup emails with multipart HTML reports and attaches the backup log where useful:
+
+- **Individual classic & Restic backups (`v-backup-user` / `v-backup-user-restic`):** When triggered with `notify=yes` (manual Web Panel runs), `v-backup-user-notify-hook` sends multipart HTML emails with runtime/size metrics and attached per-user logs (labeling Restic snapshots as `Incremental` / `SNAPSHOT SUCCESSFUL`).
+- **Global nightly batch (`v-backup-users`):** `v-backup-users-notify-hook` sends the master HTML summary email to the active administrator and records a summary bell notification (`v-add-user-notification`) in the HestiaCP Web Panel for both successful and failed runs.
 
 When B2 is configured, the global `v-backup-users` log is uploaded to the month folder:
 
@@ -289,11 +292,11 @@ restic --password-file /path/to/master.key restore latest --target /restore/<use
 
 The `install.sh` script applies idempotent patches to these files:
 
-1. **`v-backup-user`** -> Runs database auto-repair, triggers folder organization, and replaces the basic notifier with the HTML notification hook.
-2. **`v-backup-users`** -> Adds interactive terminal output, triggers the global backup report, and runs the optional retention hook on loop exit.
+1. **`v-backup-user` & `v-backup-user-restic`** -> Runs database auto-repair (`.tar`), triggers folder organization, and replaces the basic plaintext notifier on manual runs with `v-backup-user-notify-hook` HTML emails.
+2. **`v-backup-users`** -> Adds interactive terminal output, triggers the global HTML email + admin panel bell report, and runs the optional retention hook on loop exit.
 3. **`backup.sh`** -> Updates Hestia's B2 upload (with 3-attempt exponential-backoff retry and temp cleanup on failure), download, delete, and rotation paths.
 4. **`v-delete-user-backup`** -> Makes deletion follow organized backup symlinks safely.
 5. **`v-prune-backups`** -> Adds the dry-run-first retention engine used by the native `v-backup-users` hook.
 6. **`v-verify-backups`** -> Verifies remote (`b2` / `rclone`) and local `.tar` archives against `backup.conf` plus Restic incremental snapshots (`<= 36h`) after batch runs and single-user B2 retries.
-7. **`v-restic-manager`** -> Manages secondary recovery password generation (`--init-master-key`), dual-key enrollment (`--enroll`), `0600` `restic.conf` hardening, `/home/<user>/backup` cleanup, and failure-only alert daily runs (`--run-daily`).
+7. **`v-restic-manager`** -> Manages secondary recovery password generation (`--init-master-key`), dual-key enrollment (`--enroll`), `0600` `restic.conf` hardening, `/home/<user>/backup` cleanup, and daily runs (`--run-daily`) with admin panel bell notifications on completion/failure plus failure email alerts.
 8. **Version-Gated APT Auto-Healer (`/etc/apt/apt.conf.d/99hestia-custom-patches` & `scripts/lib/version-gate.sh`)** -> Invokes `install.sh --apt-hook` via `DPkg::Post-Invoke` whenever `apt`/`dpkg` updates HestiaCP packages. When HestiaCP matches the verified pinned release (`1.10.10`), core patches and `.original` backups are refreshed automatically; if HestiaCP upgrades to an untested release, `--apt-hook` safely places core Hestia file mutations on hold (logging to `/var/log/hestia/custom-patches-version.log`, recording `/var/log/hestia/hestia-tools-version-hold.state`, and sending one panel notification + admin email alert) while still updating standalone scripts (`v-harden-server`, `v-restic-manager`, `v-verify-backups`, `v-security-audit`, `v-clean-garbage`). Manual runs refuse mismatched versions unless `--allow-untested-hestia` is passed.

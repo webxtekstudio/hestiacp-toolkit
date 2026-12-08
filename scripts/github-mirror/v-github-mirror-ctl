@@ -1908,7 +1908,7 @@ def cmd_sync(args: list[str]) -> None:
 
         mutate_state(_mark_syncing)
         spawn_cmd = list(cmd)
-        spawn_cmd.extend(["--sync-nonce", sync_nonce])
+        spawn_cmd.extend(["--sync-nonce", sync_nonce, "--notify-user", actor])
         popen_kwargs: dict = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
