@@ -389,13 +389,16 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
 	if ($action === "delete") {
 		$mirror_id = trim((string) ($_POST["mirror_id"] ?? ""));
+		$purge_files = !empty($_POST["purge_files"]) && $_POST["purge_files"] === "1";
 		$args = ["delete", "--actor", $gm_actor, "--id", $mirror_id];
-		if (!empty($_POST["purge_files"]) && $_POST["purge_files"] === "1") {
+		if ($purge_files) {
 			$args[] = "--purge-files";
 		}
 		$res = gm_run_ctl($args);
 		if ($res["rc"] === 0) {
-			$_SESSION["ok_msg"] = _("Mirror removed successfully.");
+			$_SESSION["ok_msg"] = $purge_files
+				? _("Mirror removed and local archive files deleted.")
+				: _("Mirror removed (local archive files kept on disk).");
 		} else {
 			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to remove mirror."));
 		}
@@ -607,6 +610,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		}, $selected_ids), function ($v) {
 			return preg_match('/^[a-fA-F0-9]{6,32}$/', $v) === 1;
 		})));
+		$purge_files = !empty($_POST["purge_files"]) && $_POST["purge_files"] === "1";
 		if (count($selected_ids) === 0) {
 			$_SESSION["gm_error_msg"] = _("No mirrors selected.");
 		} else {
@@ -614,7 +618,11 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			$denied = 0;
 			$last_err = "";
 			foreach ($selected_ids as $mid) {
-				$res = gm_run_ctl(["delete", "--actor", $gm_actor, "--id", $mid]);
+				$del_args = ["delete", "--actor", $gm_actor, "--id", $mid];
+				if ($purge_files) {
+					$del_args[] = "--purge-files";
+				}
+				$res = gm_run_ctl($del_args);
 				if ($res["rc"] === 0) {
 					$deleted++;
 				} else {
@@ -623,7 +631,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 				}
 			}
 			if ($deleted > 0) {
-				$_SESSION["ok_msg"] = sprintf(_("Removed %d mirror(s)."), $deleted);
+				$_SESSION["ok_msg"] = $purge_files
+					? sprintf(_("Removed %d mirror(s) and deleted local archive files."), $deleted)
+					: sprintf(_("Removed %d mirror(s) (local archive files kept on disk)."), $deleted);
 			}
 			if ($denied > 0) {
 				$fallback = sprintf(_("Skipped %d mirror(s) due to permissions."), $denied);

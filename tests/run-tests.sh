@@ -1397,6 +1397,74 @@ PYEOF
     else
         fail "Rename-proof ID drift-ignore or mutual exclusivity regression test failed"
     fi
+
+    # 9. Mirror deletion purge behavior and Web UI default-checked delete confirmation
+    if env \
+        HESTIA_MIRROR_CTL_TEST_MODE=1 \
+        HESTIA="$GM_SEC_DIR/hestia" \
+        VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+        SETTINGS_FILE="$GM_SEC_DIR/purge.settings" \
+        CONFIG_FILE="$GM_SEC_DIR/purge.conf" \
+        USER_CONF_DIR="$GM_SEC_DIR/purge.d" \
+        STATE_FILE="$GM_SEC_DIR/state/purge-state.json" \
+        CACHE_DIR="$GM_SEC_DIR/cache" \
+        LOG_FILE="$GM_SEC_DIR/state/purge.log" \
+        VAULT_DIR="$GM_SEC_DIR/vault" \
+        VAULT_KEY_FILE="$GM_SEC_DIR/vault/.master.key" \
+        HOME_ROOT="$GM_SEC_DIR/home" \
+        GM_CTL_SRC="$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" \
+        GM_UI_INDEX="$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" \
+        GM_UI_TPL="$REPO_ROOT/scripts/github-mirror/web/templates/list_backup_github.php" \
+        python3 - << 'PYEOF'
+import json, os, subprocess
+
+ctl = os.environ["GM_CTL_SRC"]
+git_dir = os.path.join(os.environ["HOME_ROOT"], "user1", "git")
+os.makedirs(git_dir, exist_ok=True)
+os.makedirs(os.environ["USER_CONF_DIR"], exist_ok=True)
+
+add_p = json.loads(subprocess.check_output([
+    ctl, "add", "--actor", "admin", "--user", "user1",
+    "--repo", "https://github.com/acme-org/purge-target.git",
+    "--branch", "main", "--dest", "git/purge-target"
+], text=True))
+add_k = json.loads(subprocess.check_output([
+    ctl, "add", "--actor", "admin", "--user", "user1",
+    "--repo", "https://github.com/acme-org/keep-target.git",
+    "--branch", "main", "--dest", "git/keep-target"
+], text=True))
+
+for slug in ("purge-target", "keep-target"):
+    for fn in (f"{slug}.zip", f"{slug}_20261208_100000.zip"):
+        with open(os.path.join(git_dir, fn), "wb") as f:
+            f.write(b"PK\x03\x04mock")
+
+del_p = json.loads(subprocess.check_output([
+    ctl, "delete", "--actor", "admin", "--id", add_p["mirror"]["id"], "--purge-files"
+], text=True))
+assert del_p["purged"] is True, del_p
+assert not os.path.exists(os.path.join(git_dir, "purge-target.zip"))
+assert not os.path.exists(os.path.join(git_dir, "purge-target_20261208_100000.zip"))
+
+del_k = json.loads(subprocess.check_output([
+    ctl, "delete", "--actor", "admin", "--id", add_k["mirror"]["id"]
+], text=True))
+assert del_k["purged"] is False, del_k
+assert os.path.exists(os.path.join(git_dir, "keep-target.zip"))
+assert os.path.exists(os.path.join(git_dir, "keep-target_20261208_100000.zip"))
+
+tpl = open(os.environ["GM_UI_TPL"], "r", encoding="utf-8").read()
+idx = open(os.environ["GM_UI_INDEX"], "r", encoding="utf-8").read()
+assert 'id="gm-del-purge" name="purge_files" value="1" checked' in tpl
+assert "bulkAction.value !== 'bulk_delete'" in tpl
+assert "evt.stopImmediatePropagation()" in tpl
+assert idx.count('"--purge-files"') >= 2
+PYEOF
+    then
+        pass "Mirror delete --purge-files cleans primary/versioned archives while Web UI defaults purge_files=1 for single and bulk delete"
+    else
+        fail "Mirror delete purge or Web UI confirmation check failed"
+    fi
 fi
 
 # Test v-verify-backups monthly .tar schedule auto-detection + Restic snapshot verification

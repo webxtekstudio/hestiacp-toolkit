@@ -1513,7 +1513,7 @@ def cmd_delete(args: list[str]) -> None:
         fail(f"Mirror '{mid}' not found")
 
     removed = with_conf_lock(_do)
-    print(json.dumps({"status": "ok", "deleted": removed}))
+    print(json.dumps({"status": "ok", "deleted": removed, "purged": purge}))
 
 
 def cmd_sync(args: list[str]) -> None:

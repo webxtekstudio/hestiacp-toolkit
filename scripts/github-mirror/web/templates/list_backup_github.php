@@ -595,9 +595,9 @@ dialog.modal.gm-modal.gm-theme-light {
 					</li>
 				</ul>
 				<?php if ($gm_can_add) { ?>
-					<form x-data x-bind="BulkEdit" action="/list/backup/github/" method="post">
+					<form x-data x-bind="BulkEdit" id="gm-bulk-form" action="/list/backup/github/" method="post">
 						<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
-						<select class="form-select" name="action">
+						<select class="form-select" id="gm-bulk-action" name="action">
 							<option value=""><?= tohtml(_("Apply to selected")) ?></option>
 							<option value="bulk_sync"><?= tohtml(_("Sync")) ?></option>
 							<option value="sync_all"><?= tohtml($gm_is_admin ? _("Sync All") : _("Sync Mine")) ?></option>
@@ -1035,8 +1035,9 @@ dialog.modal.gm-modal.gm-theme-light {
 <dialog class="modal gm-modal gm-modal-sm" id="gm-modal-delete">
 	<form class="gm-modal-frame" method="post" action="/list/backup/github/">
 		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
-		<input type="hidden" name="action" value="delete">
+		<input type="hidden" name="action" id="gm-del-action" value="delete">
 		<input type="hidden" name="mirror_id" id="gm-del-id" value="">
+		<div id="gm-del-bulk-ids"></div>
 
 		<div class="gm-modal-head">
 			<h2 class="modal-title"><?= tohtml(_("Delete Mirror")) ?></h2>
@@ -1048,9 +1049,10 @@ dialog.modal.gm-modal.gm-theme-light {
 		<div class="gm-modal-body">
 			<p id="gm-del-desc" class="u-mb10"></p>
 			<div class="form-check">
-				<input class="form-check-input" type="checkbox" id="gm-del-purge" name="purge_files" value="1">
-				<label for="gm-del-purge"><?= tohtml(_("Also delete mirrored directory files from disk")) ?></label>
+				<input class="form-check-input" type="checkbox" id="gm-del-purge" name="purge_files" value="1" checked>
+				<label for="gm-del-purge"><?= tohtml(_("Also delete local mirrored archive files from disk")) ?></label>
 			</div>
+			<p class="hint u-mt5"><?= tohtml(_("Uncheck only if you want to keep the existing .zip backup file(s) on disk.")) ?></p>
 		</div>
 
 		<div class="modal-options">
@@ -1930,11 +1932,62 @@ document.addEventListener('DOMContentLoaded', function () {
 		btn.addEventListener('click', function () {
 			var row = btn.closest('.gm-mirror-row');
 			var m = JSON.parse(row.getAttribute('data-json') || '{}');
+			var actEl = document.getElementById('gm-del-action');
+			var bulkEl = document.getElementById('gm-del-bulk-ids');
+			var purgeEl = document.getElementById('gm-del-purge');
+			if (actEl) actEl.value = 'delete';
+			if (bulkEl) bulkEl.innerHTML = '';
 			document.getElementById('gm-del-id').value = m.id || '';
+			if (purgeEl) purgeEl.checked = true;
 			document.getElementById('gm-del-desc').textContent = 'Remove mirror "' + (m.slug || m.repo_url) + '" (' + m.user + ' -> ' + m.dest_path + ')?';
 			openDialog('gm-modal-delete');
 		});
 	});
+
+	var bulkForm = document.getElementById('gm-bulk-form');
+	var bulkAction = document.getElementById('gm-bulk-action');
+	if (bulkForm && bulkAction) {
+		bulkForm.addEventListener('submit', function (evt) {
+			if (bulkAction.value !== 'bulk_delete') return;
+			var checked = Array.prototype.slice.call(document.querySelectorAll('.js-unit-checkbox:checked'));
+			if (!checked.length) return;
+			evt.preventDefault();
+			evt.stopImmediatePropagation();
+			evt.stopPropagation();
+			var actEl = document.getElementById('gm-del-action');
+			var idEl = document.getElementById('gm-del-id');
+			var bulkEl = document.getElementById('gm-del-bulk-ids');
+			var purgeEl = document.getElementById('gm-del-purge');
+			if (actEl) actEl.value = 'bulk_delete';
+			if (idEl) idEl.value = '';
+			if (bulkEl) {
+				bulkEl.innerHTML = '';
+				checked.forEach(function (cb) {
+					var inp = document.createElement('input');
+					inp.type = 'hidden';
+					inp.name = 'mirror[]';
+					inp.value = cb.value;
+					bulkEl.appendChild(inp);
+				});
+			}
+			var names = [];
+			checked.slice(0, 3).forEach(function (cb) {
+				var row = cb.closest('.gm-mirror-row');
+				if (!row) return;
+				try {
+					var m = JSON.parse(row.getAttribute('data-json') || '{}');
+					if (m.slug || m.repo_url) names.push(m.slug || m.repo_url);
+				} catch (e) {}
+			});
+			var desc = 'Remove ' + checked.length + ' selected mirror(s)?';
+			if (names.length) {
+				desc += ' (' + names.join(', ') + (checked.length > 3 ? ', ...' : '') + ')';
+			}
+			document.getElementById('gm-del-desc').textContent = desc;
+			if (purgeEl) purgeEl.checked = true;
+			openDialog('gm-modal-delete');
+		}, true);
+	}
 
 	var vaultBtn = document.getElementById('gm-btn-vault');
 	if (vaultBtn) vaultBtn.addEventListener('click', function () { openDialog('gm-modal-vault'); });
