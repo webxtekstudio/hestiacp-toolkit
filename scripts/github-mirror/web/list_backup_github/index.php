@@ -40,9 +40,10 @@ function gm_run_ctl(array $args, ?string $stdin = null): array {
 }
 
 /**
- * Verify CSRF token against current session token using constant-time comparison.
+ * Sanitize and validate a GitHub connection profile ID.
+ * Returns null if a non-empty input fails strict slug validation (fail closed).
  */
-function gm_sanitize_profile(?string $raw, bool $allow_all = false): string {
+function gm_sanitize_profile(?string $raw, bool $allow_all = false): ?string {
 	$v = strtolower(trim((string) $raw));
 	if ($v === "" || $v === "default") {
 		return "default";
@@ -53,8 +54,12 @@ function gm_sanitize_profile(?string $raw, bool $allow_all = false): string {
 	if (preg_match('/^[a-z0-9][a-z0-9_-]{0,31}$/', $v) === 1 && $v !== "all") {
 		return $v;
 	}
-	return "default";
+	return null;
 }
+
+/**
+ * Verify CSRF token against current session token using constant-time comparison.
+ */
 
 function gm_valid_csrf(?string $provided): bool {
 	$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
@@ -298,8 +303,14 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		}
 		$args = ["repos", "--json", "--actor", $gm_actor];
 		if (isset($_GET["profile"]) && is_string($_GET["profile"])) {
+			$req_prof = gm_sanitize_profile($_GET["profile"], true);
+			if ($req_prof === null) {
+				http_response_code(400);
+				echo json_encode(["configured" => false, "repos" => [], "error" => "Invalid GitHub connection profile ID."]);
+				exit();
+			}
 			$args[] = "--profile";
-			$args[] = gm_sanitize_profile($_GET["profile"], true);
+			$args[] = $req_prof;
 		}
 		if (!empty($_GET["refresh"]) && $_GET["refresh"] === "1") {
 			$args[] = "--refresh";
@@ -356,11 +367,16 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$retention = trim((string) ($_POST["retention_mode"] ?? "overwrite"));
 		$ret_count = trim((string) ($_POST["retention_count"] ?? "1"));
 		$schedule = gm_resolve_schedule_post(trim((string) ($_POST["schedule"] ?? "inherit")), "cron");
-		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
 
 		$dest_path = "git/" . $dest_slug;
 
 		if ($action === "add") {
+			$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
+			if ($profile === null) {
+				$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
+				header("Location: " . $redirect_url, true, 303);
+				exit();
+			}
 			$repo_id_post = trim((string) ($_POST["repo_id"] ?? ""));
 			$add_args = [
 				"add",
@@ -386,18 +402,28 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			}
 		} else {
 			$mirror_id = trim((string) ($_POST["mirror_id"] ?? ""));
-			$res = gm_run_ctl([
+			$edit_args = [
 				"edit",
 				"--actor", $gm_actor,
 				"--id", $mirror_id,
 				"--repo", $repo_url,
 				"--branch", $branch,
 				"--dest", $dest_path,
-				"--profile", $profile,
 				"--retention", $retention,
 				"--retention-count", $ret_count,
 				"--schedule", $schedule,
-			]);
+			];
+			if (isset($_POST["profile"])) {
+				$edit_profile = gm_sanitize_profile(is_string($_POST["profile"]) ? $_POST["profile"] : null);
+				if ($edit_profile === null) {
+					$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
+					header("Location: " . $redirect_url, true, 303);
+					exit();
+				}
+				$edit_args[] = "--profile";
+				$edit_args[] = $edit_profile;
+			}
+			$res = gm_run_ctl($edit_args);
 			if ($res["rc"] === 0) {
 				$_SESSION["ok_msg"] = _("Mirror updated successfully.");
 			} else {
@@ -472,9 +498,17 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
 		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
 		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
+		if ($profile === null) {
+			$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
+			header("Location: " . $redirect_url, true, 303);
+			exit();
+		}
 		$label = trim((string) ($_POST["label"] ?? ""));
 		$pat = (string) ($_POST["pat"] ?? "");
 		$args = ["token-set", "--actor", $gm_actor, "--scope", $scope, "--profile", $profile];
+		if (!empty($_POST["create_only"]) && $_POST["create_only"] === "1") {
+			$args[] = "--create-only";
+		}
 		if ($label !== "") {
 			$args[] = "--label";
 			$args[] = $label;
@@ -495,6 +529,11 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			exit("Permission denied");
 		}
 		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
+		if ($profile === null) {
+			$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
+			header("Location: " . $redirect_url, true, 303);
+			exit();
+		}
 		$label = trim((string) ($_POST["label"] ?? ""));
 		$ssh_key = (string) ($_POST["ssh_key"] ?? "");
 		$args = ["ssh-key-set", "--actor", $gm_actor, "--scope", "admin", "--profile", $profile];
@@ -516,6 +555,11 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
 		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
 		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
+		if ($profile === null) {
+			$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
+			header("Location: " . $redirect_url, true, 303);
+			exit();
+		}
 		$res = gm_run_ctl(["token-test", "--actor", $gm_actor, "--scope", $scope, "--profile", $profile]);
 		if ($res["rc"] === 0) {
 			$decoded = json_decode($res["stdout"], true);
@@ -541,6 +585,11 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
 		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
 		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
+		if ($profile === null) {
+			$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
+			header("Location: " . $redirect_url, true, 303);
+			exit();
+		}
 		$field = trim((string) ($_POST["field"] ?? "all"));
 		$res = gm_run_ctl(["token-clear", "--actor", $gm_actor, "--scope", $scope, "--profile", $profile, "--field", $field]);
 		if ($res["rc"] === 0) {
@@ -589,20 +638,48 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$uq_users = is_array($_POST["uq_user"] ?? null) ? $_POST["uq_user"] : [];
 		$uq_mirrors = is_array($_POST["uq_mirrors"] ?? null) ? $_POST["uq_mirrors"] : [];
 		$uq_accounts = is_array($_POST["uq_accounts"] ?? null) ? $_POST["uq_accounts"] : [];
+		$uq_count = count($uq_users);
+		if ($uq_count > 2000) {
+			$_SESSION["gm_error_msg"] = _("Too many user quota overrides submitted (maximum 2000).");
+			header("Location: " . $redirect_url, true, 303);
+			exit();
+		}
 		$uq_map = [];
-		$uq_total = min(count($uq_users), 200);
-		for ($qi = 0; $qi < $uq_total; $qi++) {
+		for ($qi = 0; $qi < $uq_count; $qi++) {
 			$qu = trim((string) ($uq_users[$qi] ?? ""));
-			if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/', $qu) !== 1 || str_contains($qu, "..")) {
-				continue;
-			}
 			$qm_raw = trim((string) ($uq_mirrors[$qi] ?? ""));
 			$qa_raw = trim((string) ($uq_accounts[$qi] ?? ""));
-			$qm = ($qm_raw !== "" && ctype_digit($qm_raw) && (int) $qm_raw >= 1 && (int) $qm_raw <= 500) ? (int) $qm_raw : null;
-			$qa = ($qa_raw !== "" && ctype_digit($qa_raw) && (int) $qa_raw >= 1 && (int) $qa_raw <= 20) ? (int) $qa_raw : null;
-			if ($qm !== null || $qa !== null) {
-				$uq_map[$qu] = ["max_mirrors" => $qm, "max_accounts" => $qa];
+			if ($qu === "" && $qm_raw === "" && $qa_raw === "") {
+				continue;
 			}
+			if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/', $qu) !== 1 || str_contains($qu, "..")) {
+				$_SESSION["gm_error_msg"] = _("Invalid username in per-user quota overrides.");
+				header("Location: " . $redirect_url, true, 303);
+				exit();
+			}
+			if (isset($uq_map[$qu])) {
+				$_SESSION["gm_error_msg"] = sprintf(_("Duplicate user quota override for '%s'."), $qu);
+				header("Location: " . $redirect_url, true, 303);
+				exit();
+			}
+			if ($qm_raw !== "" && (!ctype_digit($qm_raw) || (int) $qm_raw < 1 || (int) $qm_raw > 500)) {
+				$_SESSION["gm_error_msg"] = sprintf(_("Invalid Max Mirrors value for '%s' (must be 1..500 or blank)."), $qu);
+				header("Location: " . $redirect_url, true, 303);
+				exit();
+			}
+			if ($qa_raw !== "" && (!ctype_digit($qa_raw) || (int) $qa_raw < 1 || (int) $qa_raw > 20)) {
+				$_SESSION["gm_error_msg"] = sprintf(_("Invalid Max Accounts value for '%s' (must be 1..20 or blank)."), $qu);
+				header("Location: " . $redirect_url, true, 303);
+				exit();
+			}
+			$qm = $qm_raw !== "" ? (int) $qm_raw : null;
+			$qa = $qa_raw !== "" ? (int) $qa_raw : null;
+			if ($qm === null && $qa === null) {
+				$_SESSION["gm_error_msg"] = sprintf(_("Specify at least one quota limit (Max Mirrors or Max Accounts) for '%s'."), $qu);
+				header("Location: " . $redirect_url, true, 303);
+				exit();
+			}
+			$uq_map[$qu] = ["max_mirrors" => $qm, "max_accounts" => $qa];
 		}
 		$args[] = "--user-quotas-json";
 		$args[] = json_encode($uq_map ?: new \stdClass());
@@ -741,7 +818,6 @@ if (!empty($_GET["q"]) && is_string($_GET["q"]) && trim($_GET["q"]) !== "") {
 }
 
 $gm_users = [];
-$gm_user_domains = [];
 
 if ($gm_is_effective_admin && !empty($gm_payload["is_admin"])) {
 	exec(HESTIA_CMD . "v-list-users json", $u_out, $u_rc);
@@ -751,18 +827,8 @@ if ($gm_is_effective_admin && !empty($gm_payload["is_admin"])) {
 		$gm_users = array_keys($u_json);
 		sort($gm_users, SORT_NATURAL | SORT_FLAG_CASE);
 	}
-	foreach ($gm_users as $uname) {
-		exec(HESTIA_CMD . "v-list-web-domains " . quoteshellarg($uname) . " json", $d_out, $d_rc);
-		$d_json = json_decode(implode("", $d_out), true);
-		unset($d_out);
-		$gm_user_domains[$uname] = is_array($d_json) ? array_keys($d_json) : [];
-	}
 } else {
 	$gm_users = [$gm_actor];
-	exec(HESTIA_CMD . "v-list-web-domains " . quoteshellarg($gm_actor) . " json", $d_out, $d_rc);
-	$d_json = json_decode(implode("", $d_out), true);
-	unset($d_out);
-	$gm_user_domains[$gm_actor] = is_array($d_json) ? array_keys($d_json) : [];
 }
 
 $gm_selected_account = "";
@@ -776,7 +842,6 @@ if ($gm_is_effective_admin && !empty($_GET["account"]) && is_string($_GET["accou
 $gm_page_data = [
 	"payload" => $gm_payload,
 	"users" => $gm_users,
-	"userDomains" => $gm_user_domains,
 	"isEffectiveAdmin" => $gm_is_effective_admin,
 	"readOnly" => $gm_is_read_only,
 	"selectedAccount" => $gm_selected_account,

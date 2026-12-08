@@ -1462,7 +1462,7 @@ assert "evt.stopImmediatePropagation()" in tpl
 assert idx.count('"--purge-files"') >= 2
 assert ".gm-th-label" in tpl and "gm-info-glyph" in tpl
 assert "pinnedInfoBtn" in tpl and "mouseenter" in tpl
-assert 'id="gm-account-filter-bar"' in tpl and ".gm-account-pill" in tpl and "gm-row-hidden" in tpl
+assert 'id="gm-account-filter-bar"' in tpl and ".gm-account-option" in tpl and 'id="gm-account-filter-search"' in tpl and "gm-row-hidden" in tpl
 assert '"selectedAccount"' in idx and '$_GET["account"]' in idx
 PYEOF
     then
@@ -1495,7 +1495,7 @@ PYEOF
         GM_UI_INDEX="$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" \
         GM_UI_TPL="$REPO_ROOT/scripts/github-mirror/web/templates/list_backup_github.php" \
         python3 - << 'PYEOF'
-import datetime, http.server, importlib.util, json, os, shutil, subprocess, sys, threading
+import datetime, http.server, importlib.util, json, os, re, shutil, subprocess, sys, threading
 
 ctl = os.environ["GM_CTL_SRC"]
 mirror_bin = os.environ["GM_MIRROR_SRC"]
@@ -1630,8 +1630,20 @@ try:
     assert [r["full_name"] for r in repos_p2["repos"]] == ["org-two/beta"] and repos_p2["repos"][0]["profile"] == "org2"
 
     # Option A: blocking removal of org2 while beta mirror uses it; succeeds once beta is removed
+    dup_chk = subprocess.run([ctl, "token-set", "--actor", "admin", "--scope", "admin", "--profile", "org2", "--label", "OrgTwo", "--create-only"], input="tok_org2_dup\n", text=True, env=env_p, capture_output=True)
+    assert dup_chk.returncode != 0 and "already exists" in (dup_chk.stderr + dup_chk.stdout).lower(), dup_chk.stderr
+    subprocess.run([ctl, "token-set", "--actor", "admin", "--scope", "admin", "--profile", "org2", "--label", "OrgTwo"], input="tok_org2\n", text=True, env=env_p, check=True, stdout=subprocess.DEVNULL)
+
     clr_blk = subprocess.run([ctl, "token-clear", "--actor", "admin", "--scope", "admin", "--profile", "org2", "--field", "pat"], env=env_p, capture_output=True, text=True)
     assert clr_blk.returncode != 0 and "still used by 1 active mirror" in clr_blk.stderr, clr_blk.stderr
+
+    # Non-admin tenant isolation: list strips audit_ignore_repos and repos does not mark admin-ignored repos
+    subprocess.check_call([ctl, "settings-set", "--actor", "admin", "--audit-ignore-repos", "org-one/alpha"], env=env_p, stdout=subprocess.DEVNULL)
+    u1_list = json.loads(subprocess.check_output([ctl, "list", "--json", "--actor", "user1"], env=env_p, text=True))
+    assert "audit_ignore_repos" not in u1_list["settings"], u1_list["settings"]
+    u1_repos = json.loads(subprocess.check_output([ctl, "repos", "--refresh", "--actor", "user1"], env=env_p, text=True))
+    assert not any(r.get("already_ignored") for r in u1_repos.get("repos", [])), u1_repos
+    subprocess.check_call([ctl, "settings-set", "--actor", "admin", "--audit-ignore-repos", ""], env=env_p, stdout=subprocess.DEVNULL)
 
     # 4. Run multi-profile drift audit with both tokens -> independent expiry warn & cross-profile unmirrored deduplication
     audit_env = dict(env_p)
@@ -1648,18 +1660,54 @@ try:
     log_txt = audit_res.stdout
     assert "[account=OrgTwo]" in log_txt and "expires in" in log_txt, log_txt
     assert "org-one/missing-one" in log_txt, log_txt
+    assert log_txt.count("Unmirrored active org repository: 'org-one/missing-one'") == 1, log_txt
     assert "'org-two/beta'" not in log_txt, f"Mirror on org2 should deduplicate against unmirrored org-one scan: {log_txt}"
 
-    # Verify Option A clear works once mirror is deleted
+    # Unused PAT profile with 0 configured mirrors still runs /user expiry audit; Option A clear works once mirror is deleted
     subprocess.check_call([ctl, "delete", "--actor", "admin", "--id", add_a2["mirror"]["id"]], env=env_p, stdout=subprocess.DEVNULL)
+    unused_audit = subprocess.run(
+        ["bash", "-c", 'set -e; source "$GM_FN_SCRIPT"; REPOS_WARNINGS=(); log() { printf "%s\\n" "$*"; }; audit_github_drift admin'],
+        env=audit_env,
+        capture_output=True,
+        text=True,
+    )
+    assert unused_audit.returncode == 0 and "[account=OrgTwo]" in unused_audit.stdout and "expires in" in unused_audit.stdout, unused_audit.stdout
+    # Also verify cross-profile identical WARN| deduplication when two profiles return the same unmirrored org warning
+    subprocess.run([ctl, "token-set", "--actor", "admin", "--scope", "admin", "--profile", "def2", "--label", "DefTwo"], input="tok_default\n", text=True, env=env_p, check=True, stdout=subprocess.DEVNULL)
+    dedup_audit = subprocess.run(
+        ["bash", "-c", 'set -e; source "$GM_FN_SCRIPT"; REPOS_WARNINGS=(); log() { printf "%s\\n" "$*"; }; audit_github_drift admin'],
+        env=audit_env,
+        capture_output=True,
+        text=True,
+    )
+    assert dedup_audit.returncode == 0 and dedup_audit.stdout.count("Unmirrored active org repository: 'org-one/missing-one'") == 1, dedup_audit.stdout
+    subprocess.check_call([ctl, "token-clear", "--actor", "admin", "--scope", "admin", "--profile", "def2", "--field", "all"], env=env_p, stdout=subprocess.DEVNULL)
     subprocess.check_call([ctl, "token-clear", "--actor", "admin", "--scope", "admin", "--profile", "org2", "--field", "pat"], env=env_p, stdout=subprocess.DEVNULL)
 
-    # UI regression checks for multi-connection Vault, quota overrides, and Add/Ignore profile selectors
+    # UI, N+1 removal, datalist, searchable combobox, locking, and fail-closed PHP gm_sanitize_profile checks
     tpl = open(os.environ["GM_UI_TPL"], "r", encoding="utf-8").read()
     idx = open(os.environ["GM_UI_INDEX"], "r", encoding="utf-8").read()
+    ctl_src = open(ctl, "r", encoding="utf-8").read()
     assert 'id="gm-picker-profile"' in tpl and 'id="gm-ignore-profile"' in tpl and 'id="gm-input-profile"' in tpl
     assert 'id="gm-uq-list"' in tpl and 'id="gm-set-max-accounts"' in tpl and 'id="gm-pat-profile"' in tpl
-    assert '"--max-user-accounts"' in idx and '"--user-quotas-json"' in idx and '"--profile"' in idx
+    assert 'id="gm-users-datalist"' in tpl and 'list="gm-users-datalist"' in tpl and '<select class="form-select" name="uq_user[]">' not in tpl
+    assert 'id="gm-account-filter-search"' in tpl and 'id="gm-pat-create-only"' in tpl and 'name="field" value="all"' in tpl
+    assert '"--max-user-accounts"' in idx and '"--user-quotas-json"' in idx and '"--profile"' in idx and '"--create-only"' in idx
+    assert "v-list-web-domains" not in idx
+    ts_block = ctl_src.split("def cmd_token_set", 1)[1].split("def cmd_token_test", 1)[0]
+    tc_block = ctl_src.split("def cmd_token_clear", 1)[1].split("def cmd_vault_migrate", 1)[0]
+    assert "with_conf_lock(" in ts_block and "with_conf_lock(" in tc_block
+    fn_match = re.search(r"(function gm_sanitize_profile\([\s\S]*?\n\})", idx)
+    assert fn_match, "gm_sanitize_profile missing"
+    php_check = "<?php\n" + fn_match.group(1) + "\n" + (
+        'assert(gm_sanitize_profile("") === "default");\n'
+        'assert(gm_sanitize_profile("bad id!") === null);\n'
+        'assert(gm_sanitize_profile("all", false) === null);\n'
+        'assert(gm_sanitize_profile("all", true) === "all");\n'
+        'assert(gm_sanitize_profile("Client-1_a") === "client-1_a");\n'
+    )
+    if shutil.which("php"):
+        subprocess.run(["php", "-d", "zend.assertions=1", "-d", "assert.exception=1"], input=php_check, text=True, check=True)
 finally:
     srv.shutdown()
 PYEOF

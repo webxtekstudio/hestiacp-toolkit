@@ -20,7 +20,6 @@ $gm_vault = $gm_payload["vault"] ?? [];
 $gm_vault_active = $gm_vault["active"] ?? [];
 $gm_mirrors = $gm_payload["mirrors"] ?? [];
 $gm_users = $gm_data["users"] ?? [$gm_actor];
-$gm_user_domains = $gm_data["userDomains"] ?? [];
 $gm_allow_user = !empty($gm_settings["allow_user_mirrors"]);
 $gm_can_add = !$gm_read_only && ($gm_is_admin || $gm_allow_user);
 $gm_csrf = (string) ($_SESSION["token"] ?? "");
@@ -38,6 +37,10 @@ $gm_pat_profiles = array_values(array_filter($gm_vault_profiles, function ($p) {
 	return !empty($p["has_pat"]);
 }));
 $gm_pat_configured = count($gm_pat_profiles) > 0 || $gm_pat_configured;
+$gm_ssh_profiles = array_values(array_filter($gm_vault_profiles, function ($p) {
+	return !empty($p["has_ssh_key"]);
+}));
+$gm_ssh_configured = count($gm_ssh_profiles) > 0 || $gm_ssh_configured;
 $gm_user_quotas = ($gm_is_admin && is_array($gm_payload["user_quotas"] ?? null)) ? $gm_payload["user_quotas"] : [];
 $gm_effective_quotas = is_array($gm_payload["effective_quotas"] ?? null)
 	? $gm_payload["effective_quotas"]
@@ -550,7 +553,7 @@ dialog.modal.gm-modal.gm-theme-light {
 	display: flex;
 	align-items: center;
 	flex-wrap: wrap;
-	gap: 6px;
+	gap: 8px;
 	margin: 12px 20px 10px;
 }
 @media (min-width: 1024px) {
@@ -562,46 +565,163 @@ dialog.modal.gm-modal.gm-theme-light {
 	font-size: 0.78rem;
 	font-weight: 600;
 	opacity: 0.68;
-	margin-right: 4px;
 	display: inline-flex;
 	align-items: center;
 	gap: 5px;
 }
-.gm-account-pill {
+.gm-account-filter {
+	position: relative;
 	display: inline-flex;
 	align-items: center;
-	gap: 6px;
-	padding: 4px 10px;
-	border-radius: 999px;
-	border: 1px solid rgba(128, 128, 128, 0.30);
+	gap: 4px;
+	max-width: 100%;
+}
+.gm-account-filter-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	padding: 5px 10px;
+	border-radius: var(--border-radius-base, 4px);
+	border: 1px solid rgba(128, 128, 128, 0.34);
 	background: transparent;
 	color: inherit;
-	font-size: 0.78rem;
+	font-size: 0.8rem;
 	font-weight: 600;
 	line-height: 1.3;
 	cursor: pointer;
+	max-width: 320px;
 	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
-.gm-account-pill:hover,
-.gm-account-pill:focus-visible {
+.gm-account-filter-btn:hover,
+.gm-account-filter-btn:focus-visible,
+.gm-account-filter-btn[aria-expanded="true"] {
 	border-color: var(--color-text-link, #4fabe9);
 	color: var(--color-text-link, #4fabe9);
 	outline: none;
 }
-.gm-account-pill.is-active {
-	background: rgba(79, 171, 233, 0.14);
+.gm-account-filter-btn.is-filtered {
+	background: rgba(79, 171, 233, 0.12);
 	border-color: var(--color-text-link, #4fabe9);
 	color: var(--color-text-link, #4fabe9);
 }
+#gm-account-filter-text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.gm-account-filter-caret {
+	font-size: 0.7rem;
+	opacity: 0.75;
+}
+.gm-account-filter-clear {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	padding: 0;
+	border-radius: 999px;
+	border: 1px solid rgba(128, 128, 128, 0.30);
+	background: transparent;
+	color: inherit;
+	font-size: 0.72rem;
+	cursor: pointer;
+	opacity: 0.78;
+}
+.gm-account-filter-clear:hover,
+.gm-account-filter-clear:focus-visible {
+	opacity: 1;
+	border-color: var(--color-text-link, #4fabe9);
+	color: var(--color-text-link, #4fabe9);
+	outline: none;
+}
+.gm-account-filter-clear[hidden],
+.gm-account-filter-menu[hidden],
+.gm-account-filter-empty[hidden] {
+	display: none !important;
+}
+.gm-account-filter-menu {
+	position: absolute;
+	top: calc(100% + 4px);
+	left: 0;
+	z-index: 60;
+	width: 280px;
+	max-width: calc(100vw - 32px);
+	border-radius: var(--border-radius-base, 4px);
+	border: 1px solid #cccccc;
+	background: #ffffff;
+	color: #353535;
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+	overflow: hidden;
+}
+.gm-theme-dark .gm-account-filter-menu {
+	background: #2c2c2c;
+	color: #e8e8e8;
+	border-color: #555;
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.gm-account-filter-search-wrap {
+	padding: 8px;
+	border-bottom: 1px solid rgba(128, 128, 128, 0.22);
+}
+.gm-account-filter-search-wrap .form-control {
+	width: 100%;
+	padding: 5px 8px;
+	font-size: 0.8rem;
+}
+.gm-account-filter-options {
+	max-height: 260px;
+	overflow-y: auto;
+	padding: 4px;
+}
+.gm-account-option {
+	width: 100%;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 6px 8px;
+	border: 0;
+	border-radius: var(--border-radius-base, 4px);
+	background: transparent;
+	color: inherit;
+	font-size: 0.8rem;
+	font-weight: 500;
+	text-align: left;
+	cursor: pointer;
+}
+.gm-account-option:hover,
+.gm-account-option:focus-visible {
+	background: rgba(79, 171, 233, 0.12);
+	color: var(--color-text-link, #4fabe9);
+	outline: none;
+}
+.gm-account-option.is-active {
+	background: rgba(79, 171, 233, 0.18);
+	color: var(--color-text-link, #4fabe9);
+	font-weight: 600;
+}
+.gm-account-option-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.gm-account-filter-empty {
+	padding: 10px 8px;
+	text-align: center;
+	font-size: 0.78rem;
+}
 .gm-account-pill-count {
+	flex: none;
 	font-size: 0.72rem;
 	font-weight: 600;
-	opacity: 0.75;
-	padding: 0 5px;
+	opacity: 0.78;
+	padding: 0 6px;
 	border-radius: 999px;
 	background: rgba(128, 128, 128, 0.16);
 }
-.gm-account-pill.is-active .gm-account-pill-count {
+.gm-account-option.is-active .gm-account-pill-count,
+.gm-account-filter-btn.is-filtered .gm-account-pill-count {
 	background: rgba(79, 171, 233, 0.22);
 	opacity: 1;
 }
@@ -829,21 +949,54 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 	<?php } ?>
 
-	<?php if ($gm_is_admin && count($gm_account_counts) > 1) { ?>
-		<div class="gm-account-filter-bar" id="gm-account-filter-bar" role="group" aria-label="<?= tohtml(_("Filter by account")) ?>">
+	<?php if ($gm_is_admin && count($gm_account_counts) > 1) {
+		$gm_total_mirrors = count($gm_mirrors);
+		$gm_active_acc_label = _("All accounts");
+		$gm_active_acc_cnt = $gm_total_mirrors;
+		if ($gm_selected_account !== "") {
+			$gm_active_acc_label = $gm_selected_account;
+			$gm_active_acc_cnt = 0;
+			foreach ($gm_account_counts as $gm_acc_name => $gm_acc_cnt) {
+				if (strcasecmp($gm_selected_account, $gm_acc_name) === 0) {
+					$gm_active_acc_label = $gm_acc_name;
+					$gm_active_acc_cnt = (int) $gm_acc_cnt;
+					break;
+				}
+			}
+		}
+	?>
+		<div class="gm-account-filter-bar" id="gm-account-filter-bar">
 			<span class="gm-account-filter-label"><i class="fas fa-filter"></i><?= tohtml(_("Account")) ?>:</span>
-			<button type="button" class="gm-account-pill <?= $gm_selected_account === "" ? "is-active" : "" ?>" data-account="" aria-pressed="<?= $gm_selected_account === "" ? "true" : "false" ?>">
-				<span><?= tohtml(_("All")) ?></span>
-				<span class="gm-account-pill-count"><?= tohtml((string) count($gm_mirrors)) ?></span>
-			</button>
-			<?php foreach ($gm_account_counts as $gm_acc_name => $gm_acc_cnt) {
-				$gm_acc_active = (strcasecmp($gm_selected_account, $gm_acc_name) === 0);
-			?>
-				<button type="button" class="gm-account-pill <?= $gm_acc_active ? "is-active" : "" ?>" data-account="<?= tohtml(strtolower($gm_acc_name)) ?>" data-account-label="<?= tohtml($gm_acc_name) ?>" aria-pressed="<?= $gm_acc_active ? "true" : "false" ?>">
-					<span><?= tohtml($gm_acc_name) ?></span>
-					<span class="gm-account-pill-count"><?= tohtml((string) $gm_acc_cnt) ?></span>
+			<div class="gm-account-filter" id="gm-account-filter">
+				<button type="button" class="gm-account-filter-btn <?= $gm_selected_account !== "" ? "is-filtered" : "" ?>" id="gm-account-filter-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="gm-account-filter-menu">
+					<span id="gm-account-filter-text"><?= tohtml($gm_active_acc_label) ?></span>
+					<span class="gm-account-pill-count" id="gm-account-filter-count"><?= tohtml((string) $gm_active_acc_cnt) ?></span>
+					<i class="fas fa-chevron-down gm-account-filter-caret" aria-hidden="true"></i>
 				</button>
-			<?php } ?>
+				<button type="button" class="gm-account-filter-clear" id="gm-account-filter-clear" title="<?= tohtml(_("Clear account filter")) ?>" aria-label="<?= tohtml(_("Clear account filter")) ?>" <?= $gm_selected_account === "" ? "hidden" : "" ?>>
+					<i class="fas fa-xmark" aria-hidden="true"></i>
+				</button>
+				<div class="gm-account-filter-menu" id="gm-account-filter-menu" hidden>
+					<div class="gm-account-filter-search-wrap">
+						<input type="search" class="form-control" id="gm-account-filter-search" placeholder="<?= tohtml(_("Search account...")) ?>" autocomplete="off" aria-label="<?= tohtml(_("Search account")) ?>">
+					</div>
+					<div class="gm-account-filter-options" id="gm-account-filter-options" role="listbox" aria-label="<?= tohtml(_("Filter by account")) ?>">
+						<button type="button" class="gm-account-option <?= $gm_selected_account === "" ? "is-active" : "" ?>" role="option" data-account="" data-account-label="" data-count="<?= tohtml((string) $gm_total_mirrors) ?>" aria-selected="<?= $gm_selected_account === "" ? "true" : "false" ?>">
+							<span class="gm-account-option-name"><?= tohtml(_("All accounts")) ?></span>
+							<span class="gm-account-pill-count"><?= tohtml((string) $gm_total_mirrors) ?></span>
+						</button>
+						<?php foreach ($gm_account_counts as $gm_acc_name => $gm_acc_cnt) {
+							$gm_acc_active = (strcasecmp($gm_selected_account, $gm_acc_name) === 0);
+						?>
+							<button type="button" class="gm-account-option <?= $gm_acc_active ? "is-active" : "" ?>" role="option" data-account="<?= tohtml(strtolower($gm_acc_name)) ?>" data-account-label="<?= tohtml($gm_acc_name) ?>" data-count="<?= tohtml((string) $gm_acc_cnt) ?>" aria-selected="<?= $gm_acc_active ? "true" : "false" ?>">
+								<span class="gm-account-option-name"><?= tohtml($gm_acc_name) ?></span>
+								<span class="gm-account-pill-count"><?= tohtml((string) $gm_acc_cnt) ?></span>
+							</button>
+						<?php } ?>
+					</div>
+					<div class="gm-account-filter-empty hint" id="gm-account-filter-empty" hidden><?= tohtml(_("No matching accounts")) ?></div>
+				</div>
+			</div>
 		</div>
 	<?php } ?>
 
@@ -1349,7 +1502,7 @@ dialog.modal.gm-modal.gm-theme-light {
 									<input type="hidden" name="action" value="token_clear">
 									<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
 									<input type="hidden" name="profile" value="<?= tohtml($vp_id) ?>">
-									<input type="hidden" name="field" value="pat">
+									<input type="hidden" name="field" value="all">
 									<button type="submit" class="button button-secondary button-danger" <?= $vp_mirrors > 0 ? 'disabled title="' . tohtml(_("Reassign or remove active mirrors using this connection first.")) . '"' : "" ?>><i class="fas fa-eraser icon-red"></i><?= tohtml(_("Remove")) ?></button>
 								</form>
 							</div>
@@ -1385,6 +1538,7 @@ dialog.modal.gm-modal.gm-theme-light {
 					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 					<input type="hidden" name="action" value="token_set">
 					<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+					<input type="hidden" name="create_only" id="gm-pat-create-only" value="<?= empty($gm_vault_profiles) ? "1" : "0" ?>">
 					<div class="gm-grid-2">
 						<div class="gm-field">
 							<label class="form-label" for="gm-pat-profile"><?= tohtml(_("Connection ID")) ?><?= gm_info_btn(_("Short identifier (lowercase letters, numbers, hyphens or underscores, e.g. default, personal, client-a).")) ?></label>
@@ -1536,14 +1690,15 @@ dialog.modal.gm-modal.gm-theme-light {
 					<?= gm_info_btn(_("Override global mirror and GitHub connection caps for specific HestiaCP users. Leave a field blank to inherit the global default. Admin-managed mirrors never count against user limits.")) ?>
 				</summary>
 				<div class="panel u-mt10">
+					<datalist id="gm-users-datalist">
+						<?php foreach ($gm_users as $u) { ?>
+							<option value="<?= tohtml((string) $u) ?>">
+						<?php } ?>
+					</datalist>
 					<div id="gm-uq-list">
 						<?php foreach ($gm_user_quotas as $uq_name => $uq_vals) { ?>
 							<div class="gm-uq-row">
-								<select class="form-select" name="uq_user[]">
-									<?php foreach ($gm_users as $u) { ?>
-										<option value="<?= tohtml((string) $u) ?>" <?= ($u === $uq_name) ? "selected" : "" ?>><?= tohtml((string) $u) ?></option>
-									<?php } ?>
-								</select>
+								<input type="text" class="form-control" name="uq_user[]" list="gm-users-datalist" placeholder="<?= tohtml(_("Username")) ?>" autocomplete="off" required value="<?= tohtml((string) $uq_name) ?>">
 								<input type="number" class="form-control" name="uq_mirrors[]" min="1" max="500" placeholder="<?= tohtml(_("Mirrors (inherit)")) ?>" value="<?= tohtml(isset($uq_vals["max_mirrors"]) && $uq_vals["max_mirrors"] !== null ? (string) $uq_vals["max_mirrors"] : "") ?>">
 								<input type="number" class="form-control" name="uq_accounts[]" min="1" max="20" placeholder="<?= tohtml(_("Accounts (inherit)")) ?>" value="<?= tohtml(isset($uq_vals["max_accounts"]) && $uq_vals["max_accounts"] !== null ? (string) $uq_vals["max_accounts"] : "") ?>">
 								<button type="button" class="button button-secondary gm-uq-remove" title="<?= tohtml(_("Remove")) ?>"><i class="fas fa-xmark"></i></button>
@@ -1552,11 +1707,7 @@ dialog.modal.gm-modal.gm-theme-light {
 					</div>
 					<template id="gm-uq-row-tpl">
 						<div class="gm-uq-row">
-							<select class="form-select" name="uq_user[]">
-								<?php foreach ($gm_users as $u) { ?>
-									<option value="<?= tohtml((string) $u) ?>"><?= tohtml((string) $u) ?></option>
-								<?php } ?>
-							</select>
+							<input type="text" class="form-control" name="uq_user[]" list="gm-users-datalist" placeholder="<?= tohtml(_("Username")) ?>" autocomplete="off" required>
 							<input type="number" class="form-control" name="uq_mirrors[]" min="1" max="500" placeholder="<?= tohtml(_("Mirrors (inherit)")) ?>">
 							<input type="number" class="form-control" name="uq_accounts[]" min="1" max="20" placeholder="<?= tohtml(_("Accounts (inherit)")) ?>">
 							<button type="button" class="button button-secondary gm-uq-remove" title="<?= tohtml(_("Remove")) ?>"><i class="fas fa-xmark"></i></button>
@@ -1663,6 +1814,7 @@ dialog.modal.gm-modal.gm-theme-light {
 <script>
 document.addEventListener('DOMContentLoaded', function () {
 	var csrfToken = <?= json_encode($gm_csrf, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?: '""' ?>;
+	var gmIsAdmin = <?= $gm_is_admin ? "true" : "false" ?>;
 	var cachedRepos = null;
 	var pickerLoaded = false;
 
@@ -1742,9 +1894,11 @@ document.addEventListener('DOMContentLoaded', function () {
 	var patProfileInput = document.getElementById('gm-pat-profile');
 	var patLabelInput = document.getElementById('gm-pat-label');
 	var patFormTitle = document.getElementById('gm-pat-form-title');
+	var patCreateOnlyInput = document.getElementById('gm-pat-create-only');
 	var addConnBtn = document.getElementById('gm-btn-add-conn');
 	if (addConnBtn && patFormWrap) {
 		addConnBtn.addEventListener('click', function () {
+			if (patCreateOnlyInput) patCreateOnlyInput.value = '1';
 			if (patProfileInput) {
 				patProfileInput.readOnly = false;
 				patProfileInput.value = '';
@@ -1758,6 +1912,7 @@ document.addEventListener('DOMContentLoaded', function () {
 	document.querySelectorAll('.gm-btn-rotate-conn').forEach(function (btn) {
 		btn.addEventListener('click', function () {
 			if (!patFormWrap) return;
+			if (patCreateOnlyInput) patCreateOnlyInput.value = '0';
 			var prof = btn.getAttribute('data-profile') || 'default';
 			var lbl = btn.getAttribute('data-label') || '';
 			if (patProfileInput) {
@@ -1816,7 +1971,9 @@ document.addEventListener('DOMContentLoaded', function () {
 			errDiv.appendChild(errIcon);
 			errDiv.appendChild(errSpan);
 			listEl.appendChild(errDiv);
-			return;
+			if (!Array.isArray(cachedRepos.repos) || cachedRepos.repos.length === 0) {
+				return;
+			}
 		}
 		var q = (document.getElementById('gm-picker-search').value || '').toLowerCase().trim();
 		var profSel = (document.getElementById('gm-picker-profile') || {}).value || 'all';
@@ -2016,7 +2173,9 @@ document.addEventListener('DOMContentLoaded', function () {
 			errDiv.appendChild(errIcon);
 			errDiv.appendChild(errSpan);
 			listEl.appendChild(errDiv);
-			return;
+			if (!Array.isArray(cachedRepos.repos) || cachedRepos.repos.length === 0) {
+				return;
+			}
 		}
 
 		var tokens = parseIgnoreTokens();
@@ -2026,12 +2185,18 @@ document.addEventListener('DOMContentLoaded', function () {
 		var profIgn = (document.getElementById('gm-ignore-profile') || {}).value || 'all';
 		var hasMultiProfIgn = Array.isArray(cachedRepos.profiles) && cachedRepos.profiles.length > 1;
 
+		var seenIgn = {};
 		var items = (cachedRepos.repos || []).filter(function (r) {
 			if (profIgn !== 'all' && (r.profile || 'default') !== profIgn) return false;
 			if (r.archived || r.fork || r.disabled || r.already_mirrored) return false;
 			if (q) {
 				var hay = (r.full_name + ' ' + (r.description || '') + ' ' + (r.repo_id || '') + ' ' + (r.profile_label || '') + ' ' + (r.profile || '')).toLowerCase();
 				if (hay.indexOf(q) === -1) return false;
+			}
+			if (profIgn === 'all') {
+				var dedupeKey = r.repo_id ? ('id:' + String(r.repo_id)) : String(r.full_name || '').toLowerCase();
+				if (seenIgn[dedupeKey]) return false;
+				seenIgn[dedupeKey] = true;
 			}
 			return true;
 		});
@@ -2302,19 +2467,49 @@ document.addEventListener('DOMContentLoaded', function () {
 		if (evt.key === 'Escape' && activeInfoBtn) hideInfoPop();
 	});
 
-	// Per-account filter pill bar in admin global view
+	// Searchable per-account filter combobox in admin global view
 	var filterBar = document.getElementById('gm-account-filter-bar');
+	var filterWrap = document.getElementById('gm-account-filter');
+	var filterBtn = document.getElementById('gm-account-filter-btn');
+	var filterText = document.getElementById('gm-account-filter-text');
+	var filterCountBadge = document.getElementById('gm-account-filter-count');
+	var filterClearBtn = document.getElementById('gm-account-filter-clear');
+	var filterMenu = document.getElementById('gm-account-filter-menu');
+	var filterSearch = document.getElementById('gm-account-filter-search');
+	var filterEmpty = document.getElementById('gm-account-filter-empty');
 	var searchAccountInput = document.getElementById('gm-search-account');
 	var footerCountEl = document.getElementById('gm-table-footer-count');
 	var toggleAllCb = document.querySelector('#gm-mirrors-table .js-toggle-all-checkbox');
 
-	function applyAccountFilter(accLower, accLabel, updateUrl) {
+	function closeAccountMenu() {
+		if (!filterMenu || !filterBtn) return;
+		filterMenu.hidden = true;
+		filterBtn.setAttribute('aria-expanded', 'false');
+	}
+
+	function filterAccountOptions(query) {
+		if (!filterMenu) return;
+		var q = String(query || '').toLowerCase().trim();
+		var matched = 0;
+		filterMenu.querySelectorAll('.gm-account-option').forEach(function (opt) {
+			var acc = (opt.getAttribute('data-account') || '').toLowerCase();
+			var lbl = (opt.getAttribute('data-account-label') || '').toLowerCase();
+			var show = (!q || acc === '' || acc.indexOf(q) !== -1 || lbl.indexOf(q) !== -1);
+			opt.hidden = !show;
+			if (show && acc !== '') matched++;
+		});
+		if (filterEmpty) {
+			filterEmpty.hidden = !(q && matched === 0);
+		}
+	}
+
+	function applyAccountFilter(accLower, accLabel, accCount, updateUrl) {
 		if (!filterBar) return;
-		filterBar.querySelectorAll('.gm-account-pill').forEach(function (pill) {
-			var pAcc = (pill.getAttribute('data-account') || '').toLowerCase();
-			var active = (pAcc === accLower);
-			pill.classList.toggle('is-active', active);
-			pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+		filterBar.querySelectorAll('.gm-account-option').forEach(function (opt) {
+			var oAcc = (opt.getAttribute('data-account') || '').toLowerCase();
+			var active = (oAcc === accLower);
+			opt.classList.toggle('is-active', active);
+			opt.setAttribute('aria-selected', active ? 'true' : 'false');
 		});
 		var visible = 0;
 		document.querySelectorAll('#gm-mirrors-table .gm-mirror-row').forEach(function (row) {
@@ -2329,6 +2524,10 @@ document.addEventListener('DOMContentLoaded', function () {
 				visible++;
 			}
 		});
+		if (filterBtn) filterBtn.classList.toggle('is-filtered', Boolean(accLower));
+		if (filterText) filterText.textContent = accLabel || 'All accounts';
+		if (filterCountBadge) filterCountBadge.textContent = String(typeof accCount === 'number' ? accCount : visible);
+		if (filterClearBtn) filterClearBtn.hidden = !accLower;
 		if (toggleAllCb) toggleAllCb.checked = false;
 		if (searchAccountInput) searchAccountInput.value = accLabel || '';
 		if (footerCountEl) {
@@ -2344,13 +2543,54 @@ document.addEventListener('DOMContentLoaded', function () {
 		}
 	}
 
-	if (filterBar) {
-		filterBar.querySelectorAll('.gm-account-pill').forEach(function (pill) {
-			pill.addEventListener('click', function () {
-				var accLower = (pill.getAttribute('data-account') || '').toLowerCase();
-				var accLabel = pill.getAttribute('data-account-label') || '';
-				applyAccountFilter(accLower, accLabel, true);
+	if (filterBar && filterBtn && filterMenu) {
+		filterBtn.addEventListener('click', function () {
+			var opening = Boolean(filterMenu.hidden);
+			filterMenu.hidden = !opening;
+			filterBtn.setAttribute('aria-expanded', opening ? 'true' : 'false');
+			if (opening && filterSearch) {
+				filterSearch.value = '';
+				filterAccountOptions('');
+				setTimeout(function () { filterSearch.focus(); }, 0);
+			}
+		});
+		if (filterSearch) {
+			filterSearch.addEventListener('input', function () {
+				filterAccountOptions(filterSearch.value);
 			});
+			filterSearch.addEventListener('keydown', function (evt) {
+				if (evt.key === 'Escape') {
+					evt.preventDefault();
+					closeAccountMenu();
+					filterBtn.focus();
+				}
+			});
+		}
+		filterMenu.querySelectorAll('.gm-account-option').forEach(function (opt) {
+			opt.addEventListener('click', function () {
+				var accLower = (opt.getAttribute('data-account') || '').toLowerCase();
+				var accLabel = opt.getAttribute('data-account-label') || '';
+				var accCount = parseInt(opt.getAttribute('data-count') || '0', 10);
+				applyAccountFilter(accLower, accLabel, isNaN(accCount) ? undefined : accCount, true);
+				closeAccountMenu();
+			});
+		});
+		if (filterClearBtn) {
+			filterClearBtn.addEventListener('click', function () {
+				applyAccountFilter('', '', undefined, true);
+				closeAccountMenu();
+			});
+		}
+		document.addEventListener('click', function (evt) {
+			if (filterWrap && !filterMenu.hidden && !filterWrap.contains(evt.target)) {
+				closeAccountMenu();
+			}
+		});
+		document.addEventListener('keydown', function (evt) {
+			if (evt.key === 'Escape' && !filterMenu.hidden) {
+				closeAccountMenu();
+				filterBtn.focus();
+			}
 		});
 	}
 	if (toggleAllCb) {
@@ -2380,9 +2620,13 @@ document.addEventListener('DOMContentLoaded', function () {
 			var hidRepoIdOpen = document.getElementById('gm-input-repo-id');
 			if (hidRepoIdOpen) hidRepoIdOpen.value = '';
 			var profInputOpen = document.getElementById('gm-input-profile');
-			if (profInputOpen && profInputOpen.options.length > 0) {
-				profInputOpen.value = 'default';
-				if (!profInputOpen.value) profInputOpen.selectedIndex = 0;
+			if (profInputOpen) {
+				profInputOpen.querySelectorAll('option[data-temp-user-profile="1"]').forEach(function (o) { o.remove(); });
+				profInputOpen.disabled = false;
+				if (profInputOpen.options.length > 0) {
+					profInputOpen.value = 'default';
+					if (!profInputOpen.value) profInputOpen.selectedIndex = 0;
+				}
 			}
 			if (pickerProfSel) pickerProfSel.value = 'all';
 			document.getElementById('gm-input-branch').value = 'main';
@@ -2410,8 +2654,21 @@ document.addEventListener('DOMContentLoaded', function () {
 			if (ridEl) ridEl.value = '';
 			var profEditEl = document.getElementById('gm-input-profile');
 			if (profEditEl) {
-				profEditEl.value = m.github_profile || 'default';
-				if (!profEditEl.value && profEditEl.options.length > 0) profEditEl.selectedIndex = 0;
+				profEditEl.querySelectorAll('option[data-temp-user-profile="1"]').forEach(function (o) { o.remove(); });
+				var curProf = m.github_profile || 'default';
+				if (gmIsAdmin && m.managed_by === 'user') {
+					var tempOpt = document.createElement('option');
+					tempOpt.value = curProf;
+					tempOpt.textContent = (m.github_profile_label || curProf) + ' (user vault)';
+					tempOpt.setAttribute('data-temp-user-profile', '1');
+					profEditEl.appendChild(tempOpt);
+					profEditEl.value = curProf;
+					profEditEl.disabled = true;
+				} else {
+					profEditEl.disabled = false;
+					profEditEl.value = curProf;
+					if (!profEditEl.value && profEditEl.options.length > 0) profEditEl.selectedIndex = 0;
+				}
 			}
 			document.getElementById('gm-input-repo').value = m.repo_url || '';
 			document.getElementById('gm-input-branch').value = m.branch || 'main';

@@ -916,11 +916,12 @@ def cmd_list(args: list[str]) -> None:
         vault_info["profiles"] = actor_user_profiles
 
     eff_m, eff_a = effective_user_quotas(actor, settings, quotas)
+    out_settings = settings if is_admin else {k: v for k, v in settings.items() if k != "audit_ignore_repos"}
     payload_out = {
         "actor": actor,
         "is_admin": is_admin,
         "view_user": view_user,
-        "settings": settings,
+        "settings": out_settings,
         "effective_quotas": {"max_mirrors": eff_m, "max_accounts": eff_a},
         "vault": vault_info,
         "mirrors": mirrors_out,
@@ -1160,7 +1161,7 @@ def _fetch_or_load_profile_catalog(
 
         repos_list = sorted(seen.values(), key=lambda r: r["full_name"].lower())
         cached_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        tmp_c = os.path.join(CACHE_DIR, f".cache.tmp.{os.getpid()}")
+        tmp_c = os.path.join(CACHE_DIR, f".cache.tmp.{os.getpid()}.{secrets.token_hex(4)}")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -1262,7 +1263,7 @@ def cmd_repos(args: list[str]) -> None:
             if m["user"] not in mirrored_map[s]:
                 mirrored_map[s].append(m["user"])
 
-    ignore_set = {t.lower() for t in parse_ignore_repos(settings.get("audit_ignore_repos", ""))}
+    ignore_set = {t.lower() for t in parse_ignore_repos(settings.get("audit_ignore_repos", ""))} if is_admin else set()
 
     merged_repos.sort(key=lambda r: (r["full_name"].lower(), r.get("profile", "default")))
     annotated = []
@@ -2032,6 +2033,7 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
     scope = ""
     label = ""
     profile_raw = "default"
+    create_only = False
     actor_arg = None
     i = 0
     while i < len(args):
@@ -2044,6 +2046,9 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
         elif args[i] == "--profile" and i + 1 < len(args):
             profile_raw = args[i + 1].strip()
             i += 2
+        elif args[i] == "--create-only":
+            create_only = True
+            i += 1
         elif args[i] == "--actor" and i + 1 < len(args):
             actor_arg = args[i + 1]
             i += 2
@@ -2051,13 +2056,13 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
             fail(f"Unknown option: {args[i]}", 2)
 
     actor, is_admin = resolve_actor(actor_arg)
-    settings = load_settings()
+    settings_init = load_settings()
 
     if not scope:
         scope = "admin" if is_admin else "user"
     if scope == "admin" and not is_admin:
         fail("Permission denied: only admin can set the admin credential")
-    if scope == "user" and not is_admin and not settings["allow_user_mirrors"]:
+    if scope == "user" and not is_admin and not settings_init["allow_user_mirrors"]:
         fail("User self-service mirrors are disabled by administrator")
     if is_ssh and scope != "admin":
         fail("SSH deploy keys are supported for admin scope only")
@@ -2068,22 +2073,6 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
         fail(str(exc), 2)
 
     slot_user = None if scope == "admin" else actor
-    if scope == "user" and not is_admin:
-        existing_profiles = [
-            p["profile"]
-            for p in vault.list_profiles(
-                "user",
-                actor,
-                vault_dir=VAULT_DIR,
-                master_key_file=VAULT_KEY_FILE,
-                legacy_token_file="",
-            )
-        ]
-        if profile not in existing_profiles:
-            _, eff_max_accounts = effective_user_quotas(actor, settings)
-            if len(existing_profiles) >= eff_max_accounts:
-                fail(f"User GitHub connection limit reached ({eff_max_accounts})")
-
     raw_secret = sys.stdin.read()
     legacy_tf = TOKEN_FILE if (scope == "admin" and profile == "default") else ""
 
@@ -2092,7 +2081,6 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
         if "PRIVATE KEY" not in key_text or len(key_text) < 64:
             fail("Invalid SSH private key format")
         def_label = "Admin Deploy Key" if profile == "default" else f"Admin Deploy Key ({profile})"
-        st = vault.write_slot(scope, slot_user, profile=profile, ssh_key=key_text, label=label or def_label, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
     else:
         pat = raw_secret.splitlines()[0].strip() if raw_secret.strip() else ""
         if not pat or any(c.isspace() for c in pat) or len(pat) > 512:
@@ -2101,14 +2089,39 @@ def cmd_token_set(args: list[str], is_ssh: bool = False) -> None:
             def_label = "Admin PAT" if profile == "default" else f"Admin ({profile})"
         else:
             def_label = f"{actor} PAT" if profile == "default" else f"{actor} ({profile})"
-        st = vault.write_slot(scope, slot_user, profile=profile, pat=pat, label=label or def_label, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
 
-    cache_file = _cache_path_for(scope, actor, profile)
-    if os.path.exists(cache_file):
-        try:
-            os.unlink(cache_file)
-        except OSError:
-            pass
+    def _do_token_write():
+        settings = load_settings()
+        if scope == "user" and not is_admin and not settings["allow_user_mirrors"]:
+            fail("User self-service mirrors are disabled by administrator")
+        existing_all = vault.list_profiles(
+            scope,
+            slot_user,
+            vault_dir=VAULT_DIR,
+            master_key_file=VAULT_KEY_FILE,
+            legacy_token_file=TOKEN_FILE if scope == "admin" else "",
+        )
+        if create_only and not is_ssh and any(p["profile"] == profile for p in existing_all):
+            fail(f"GitHub connection '{profile}' already exists. Use Rotate to update its credentials.")
+        if scope == "user" and not is_admin:
+            existing_profiles = [p["profile"] for p in existing_all]
+            if profile not in existing_profiles:
+                _, eff_max_accounts = effective_user_quotas(actor, settings)
+                if len(existing_profiles) >= eff_max_accounts:
+                    fail(f"User GitHub connection limit reached ({eff_max_accounts})")
+        if is_ssh:
+            slot_res = vault.write_slot(scope, slot_user, profile=profile, ssh_key=key_text, label=label or def_label, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+        else:
+            slot_res = vault.write_slot(scope, slot_user, profile=profile, pat=pat, label=label or def_label, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+        cache_file = _cache_path_for(scope, actor, profile)
+        if os.path.exists(cache_file):
+            try:
+                os.unlink(cache_file)
+            except OSError:
+                pass
+        return slot_res
+
+    st = with_conf_lock(_do_token_write)
     print(json.dumps({"status": "ok", "vault": st}))
 
 
@@ -2209,25 +2222,29 @@ def cmd_token_clear(args: list[str]) -> None:
     slot_user = None if scope == "admin" else actor
     legacy_tf = TOKEN_FILE if (scope == "admin" and profile == "default") else ""
 
-    if not force and field in ("all", "pat"):
-        scope_items = (
-            parse_conf_file(CONFIG_FILE, "admin")
-            if scope == "admin"
-            else parse_conf_file(os.path.join(USER_CONF_DIR, f"{actor}.conf"), "user", forced_user=actor)
-        )
-        in_use = sum(1 for m in scope_items if (m.get("github_profile") or "default") == profile)
-        if in_use > 0:
-            cur_st = vault.slot_status(scope, slot_user, profile=profile, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
-            if field == "all" or not cur_st.get("has_ssh_key"):
-                fail(f"Cannot remove GitHub connection '{profile}': still used by {in_use} active mirror(s). Reassign or remove those mirrors first.")
+    def _do_token_clear():
+        if not force and field in ("all", "pat"):
+            scope_items = (
+                parse_conf_file(CONFIG_FILE, "admin")
+                if scope == "admin"
+                else parse_conf_file(os.path.join(USER_CONF_DIR, f"{actor}.conf"), "user", forced_user=actor)
+            )
+            in_use = sum(1 for m in scope_items if (m.get("github_profile") or "default") == profile)
+            if in_use > 0:
+                cur_st = vault.slot_status(scope, slot_user, profile=profile, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+                if field == "all" or not cur_st.get("has_ssh_key"):
+                    fail(f"Cannot remove GitHub connection '{profile}': still used by {in_use} active mirror(s). Reassign or remove those mirrors first.")
 
-    st = vault.clear_slot(scope, slot_user, profile=profile, field=field, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
-    cache_file = _cache_path_for(scope, actor, profile)
-    if os.path.exists(cache_file):
-        try:
-            os.unlink(cache_file)
-        except OSError:
-            pass
+        slot_res = vault.clear_slot(scope, slot_user, profile=profile, field=field, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+        cache_file = _cache_path_for(scope, actor, profile)
+        if os.path.exists(cache_file):
+            try:
+                os.unlink(cache_file)
+            except OSError:
+                pass
+        return slot_res
+
+    st = with_conf_lock(_do_token_clear)
     print(json.dumps({"status": "ok", "vault": st}))
 
 
@@ -2443,7 +2460,7 @@ def usage() -> None:
         "  export --id ID [--actor USER]\n"
         "  audit --json [--actor USER]\n"
         "  logs [--id ID] [--lines N] [--view-user USER|all] [--actor USER]\n"
-        "  token-set --scope admin|user [--profile PROFILE] [--label TEXT] [--actor USER]  (reads PAT from stdin)\n"
+        "  token-set --scope admin|user [--profile PROFILE] [--label TEXT] [--create-only] [--actor USER]  (reads PAT from stdin)\n"
         "  ssh-key-set --scope admin [--profile PROFILE] [--label TEXT] [--actor USER]      (reads key from stdin)\n"
         "  token-test --scope admin|user [--profile PROFILE] [--actor USER]\n"
         "  token-clear --scope admin|user [--profile PROFILE] [--field pat|ssh_key|all] [--force] [--actor USER]\n"

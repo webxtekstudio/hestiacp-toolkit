@@ -1098,7 +1098,7 @@ _run_root_git_net() {
             return 1
         fi
         https_url=$(strip_https_userinfo "$repo_url")
-        if tok=$(_load_scope_token "user" "$target_user"); then
+        if tok=$(_load_scope_token "user" "$target_user" "${GM_CURRENT_PROFILE:-default}"); then
             auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
             GIT_TERMINAL_PROMPT=0 \
             GIT_SSH_COMMAND=/bin/false \
@@ -1116,7 +1116,7 @@ _run_root_git_net() {
         return $?
     fi
 
-    if tok=$(_load_scope_token "admin" ""); then
+    if tok=$(_load_scope_token "admin" "" "${GM_CURRENT_PROFILE:-default}"); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         https_url=$(strip_https_userinfo "$repo_url")
         if [[ "$https_url" =~ ^git@github\.com:(.+)$ ]]; then
@@ -1132,7 +1132,7 @@ _run_root_git_net() {
     fi
 
     vault_ssh="$STAGE_BASE/ssh.$$.key"
-    if _prepare_admin_vault_ssh_key "$vault_ssh"; then
+    if _prepare_admin_vault_ssh_key "$vault_ssh" "${GM_CURRENT_PROFILE:-default}"; then
         GIT_TERMINAL_PROMPT=0 \
         GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
         git -c http.followRedirects=false "$@" "$repo_url" 9>&-
@@ -1758,6 +1758,7 @@ audit_github_drift() {
     command -v python3 >/dev/null 2>&1 || return 0
     local scope_arg="${1:-${OPT_SCOPE:-all}}"
     local check_unmirrored warn_days audit_out line payload drift_lines=""
+    local -A seen_warns=()
     check_unmirrored=$(printf '%s' "${AUDIT_UNMIRRORED_ORG_REPOS:-true}" | tr '[:upper:]' '[:lower:]')
     warn_days="${TOKEN_EXPIRY_WARN_DAYS:-14}"
     [[ "$warn_days" =~ ^[0-9]+$ ]] || warn_days=14
@@ -1850,9 +1851,6 @@ except OSError as exc:
     print(f"INFO|Could not read {config_path} for GitHub drift audit: {exc}")
     sys.exit(0)
 
-if not configured_repos:
-    sys.exit(0)
-
 headers = dict([
     ("Authorization", f"Bearer {token}"),
     ("Accept", "application/vnd.github+json"),
@@ -1931,6 +1929,17 @@ def check_token_expiry(exp_raw):
         days_left = math.floor((exp_dt - now_utc).total_seconds() / 86400)
         if days_left <= warn_days:
             print(f"WARN|GitHub PAT{acct_tag} expires in {days_left} day(s) ({exp_raw})")
+
+if not configured_repos:
+    try:
+        st_u, _, _ = api_get("/user")
+        if st_u == 401:
+            acct_tag = f" [account={profile_label}]" if (profile_label and target_profile != "default") else ""
+            print(f"WARN|GitHub API authentication failed{acct_tag} (HTTP 401): check or renew token")
+    except Exception as exc:
+        print(f"INFO|GitHub API token check skipped: {exc}")
+    check_token_expiry(token_expiration)
+    sys.exit(0)
 
 resolved_slugs = set(seen_slugs)
 resolved_ids = set()
@@ -2049,8 +2058,11 @@ PYEOF
             case "$line" in
                 WARN\|*)
                     payload="${line#WARN|}"
-                    REPOS_WARNINGS+=("$payload")
-                    log "WARNING: $payload"
+                    if [ -z "${seen_warns["$payload"]+x}" ]; then
+                        seen_warns["$payload"]=1
+                        REPOS_WARNINGS+=("$payload")
+                        log "WARNING: $payload"
+                    fi
                     ;;
                 DRIFT\|*)
                     drift_lines="${drift_lines}${line#DRIFT|}"$'\n'
@@ -2238,7 +2250,7 @@ PYEOF
     fi
 }
 
-while IFS='|' read -r user repo branch dest_path retention_mode retention_count raw_schedule raw_profile || [ -n "$user" ]; do
+while IFS='|' read -r user repo branch dest_path retention_mode retention_count raw_schedule raw_profile _extra || [ -n "$user" ]; do
     user=$(printf '%s' "$user" | tr -d '[:space:]')
     [[ -z "$user" ]] && continue
     [[ "$user" =~ ^# ]] && continue
@@ -2251,7 +2263,9 @@ while IFS='|' read -r user repo branch dest_path retention_mode retention_count 
     raw_schedule=$(printf '%s' "${raw_schedule:-}" | tr -d '[:space:]')
     [ -z "$raw_schedule" ] && raw_schedule="inherit"
     raw_profile=$(printf '%s' "${raw_profile:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-    [ -z "$raw_profile" ] && raw_profile="default"
+    if [[ ! "$raw_profile" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || [ "$raw_profile" = "all" ]; then
+        raw_profile="default"
+    fi
 
     MIRROR_ENTRIES+=("admin|${user}|${repo}|${branch}|${dest_path}|${retention_mode}|${retention_count}|${raw_schedule}|${raw_profile}")
     ADMIN_PATH_KEYS+=("${user}|${dest_path%/}")
@@ -2266,7 +2280,7 @@ if [ "$ALLOW_USER_MIRRORS_LOWER" = "true" ] && [ -d "$USER_CONF_DIR" ]; then
         fi
         eff_max_u=$(_effective_user_max_mirrors "$conf_user")
         u_count=0
-        while IFS='|' read -r _line_user repo branch dest_path retention_mode retention_count raw_schedule raw_profile || [ -n "$_line_user" ]; do
+        while IFS='|' read -r _line_user repo branch dest_path retention_mode retention_count raw_schedule raw_profile _extra || [ -n "$_line_user" ]; do
             _line_user=$(printf '%s' "$_line_user" | tr -d '[:space:]')
             [[ -z "$_line_user" ]] && continue
             [[ "$_line_user" =~ ^# ]] && continue
@@ -2279,7 +2293,9 @@ if [ "$ALLOW_USER_MIRRORS_LOWER" = "true" ] && [ -d "$USER_CONF_DIR" ]; then
             raw_schedule=$(printf '%s' "${raw_schedule:-}" | tr -d '[:space:]')
             [ -z "$raw_schedule" ] && raw_schedule="inherit"
             raw_profile=$(printf '%s' "${raw_profile:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-            [ -z "$raw_profile" ] && raw_profile="default"
+            if [[ ! "$raw_profile" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || [ "$raw_profile" = "all" ]; then
+                raw_profile="default"
+            fi
 
             u_count=$((u_count + 1))
             if [ "$u_count" -gt "$eff_max_u" ]; then
