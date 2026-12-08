@@ -13,7 +13,12 @@ include $_SERVER["DOCUMENT_ROOT"] . "/inc/main.php";
  * Execute v-github-mirror-ctl via sudo without shell interpolation.
  */
 function gm_run_ctl(array $args, ?string $stdin = null): array {
-	$cmd = array_merge(["/usr/bin/sudo", "/usr/local/hestia/bin/v-github-mirror-ctl"], $args);
+	global $gm_is_impersonating;
+	$prefix = ["/usr/bin/sudo", "/usr/local/hestia/bin/v-github-mirror-ctl"];
+	if (!empty($gm_is_impersonating)) {
+		$prefix[] = "--impersonated";
+	}
+	$cmd = array_merge($prefix, $args);
 	$descriptors = [
 		0 => ["pipe", "r"],
 		1 => ["pipe", "w"],
@@ -139,10 +144,12 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		$list_res = gm_run_ctl(["list", "--json", "--actor", $gm_actor, "--view-user", $gm_view_user]);
 		$list_data = json_decode($list_res["stdout"], true);
 		$target_mirror = null;
-		foreach (($list_data["mirrors"] ?? []) as $item) {
-			if (($item["id"] ?? "") === $raw_id) {
-				$target_mirror = $item;
-				break;
+		if ($list_res["rc"] === 0 && is_array($list_data)) {
+			foreach (($list_data["mirrors"] ?? []) as $item) {
+				if (($item["id"] ?? "") === $raw_id) {
+					$target_mirror = $item;
+					break;
+				}
 			}
 		}
 		if ($target_mirror === null) {
@@ -158,7 +165,11 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		}
 		$filename = $safe_name . "-" . gmdate("Ymd") . ".zip";
 
-		$cmd = ["/usr/bin/sudo", "/usr/local/hestia/bin/v-github-mirror-ctl", "export", "--actor", $gm_actor, "--id", $raw_id];
+		$cmd = ["/usr/bin/sudo", "/usr/local/hestia/bin/v-github-mirror-ctl"];
+		if ($gm_is_impersonating) {
+			$cmd[] = "--impersonated";
+		}
+		array_push($cmd, "export", "--actor", $gm_actor, "--id", $raw_id);
 		$descriptors = [0 => ["pipe", "r"], 1 => ["pipe", "w"], 2 => ["pipe", "w"]];
 		$proc = proc_open($cmd, $descriptors, $pipes);
 		if (!is_resource($proc)) {
@@ -254,7 +265,13 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 				exit();
 			}
 			$decoded_logs = json_decode($res["stdout"], true);
-			$log_lines = is_array($decoded_logs["lines"] ?? null) ? $decoded_logs["lines"] : [];
+			if (!is_array($decoded_logs) || !is_array($decoded_logs["lines"] ?? null)) {
+				http_response_code(500);
+				header("Content-Type: text/plain; charset=UTF-8");
+				echo gm_safe_error_msg($res["stderr"], "Failed to parse logs") . "\n";
+				exit();
+			}
+			$log_lines = $decoded_logs["lines"];
 			$safe_id = $raw_id !== "" ? "-" . $raw_id : "";
 			$filename = "github-mirror-logs" . $safe_id . "-" . gmdate("Ymd") . ".log";
 			header("Content-Type: text/plain; charset=UTF-8");
@@ -266,6 +283,12 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		if ($res["rc"] !== 0) {
 			http_response_code(400);
 			echo json_encode(["lines" => [], "error" => gm_safe_error_msg($res["stderr"], "Failed to load logs")]);
+			exit();
+		}
+		$decoded_logs = json_decode($res["stdout"], true);
+		if (!is_array($decoded_logs)) {
+			http_response_code(500);
+			echo json_encode(["lines" => [], "error" => gm_safe_error_msg($res["stderr"], "Failed to parse logs")]);
 			exit();
 		}
 		echo $res["stdout"];
@@ -480,12 +503,16 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$res = gm_run_ctl(["audit", "--json", "--actor", $gm_actor]);
 		if ($res["rc"] === 0) {
 			$decoded = json_decode($res["stdout"], true);
-			$warns = is_array($decoded["warnings"] ?? null) ? $decoded["warnings"] : [];
-			if (count($warns) === 0) {
-				$_SESSION["ok_msg"] = _("GitHub drift audit passed with 0 warnings.");
+			if (!is_array($decoded) || !is_array($decoded["warnings"] ?? null)) {
+				$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to parse GitHub drift audit output."));
 			} else {
-				$audit_summary = sprintf(_("GitHub drift audit found %d warning(s): %s"), count($warns), implode(" | ", array_slice($warns, 0, 3)));
-				$_SESSION["gm_error_msg"] = gm_safe_error_msg($audit_summary, _("GitHub drift audit found warnings."));
+				$warns = $decoded["warnings"];
+				if (count($warns) === 0) {
+					$_SESSION["ok_msg"] = _("GitHub drift audit passed with 0 warnings.");
+				} else {
+					$audit_summary = sprintf(_("GitHub drift audit found %d warning(s): %s"), count($warns), implode(" | ", array_slice($warns, 0, 3)));
+					$_SESSION["gm_error_msg"] = gm_safe_error_msg($audit_summary, _("GitHub drift audit found warnings."));
+				}
 			}
 		} else {
 			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to run GitHub drift audit."));
@@ -704,10 +731,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		}
 		$args[] = "--user-quotas-json";
 		$args[] = json_encode($uq_map ?: new \stdClass());
-		$allowed_scheds = $_POST["user_allowed_schedules"] ?? ["daily", "weekly", "manual"];
-		if (is_array($allowed_scheds) && count($allowed_scheds) > 0) {
+		if (isset($_POST["user_allowed_schedules"]) && is_array($_POST["user_allowed_schedules"]) && count($_POST["user_allowed_schedules"]) > 0) {
 			$args[] = "--user-allowed-schedules";
-			$args[] = implode(",", array_map("strval", $allowed_scheds));
+			$args[] = implode(",", array_map("strval", $_POST["user_allowed_schedules"]));
 		}
 		$res = gm_run_ctl($args);
 		if ($res["rc"] === 0) {
@@ -796,7 +822,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 // Initial page load
 $gm_list_res = gm_run_ctl(["list", "--json", "--actor", $gm_actor, "--view-user", $gm_view_user]);
 $gm_payload = json_decode($gm_list_res["stdout"], true);
-if (!is_array($gm_payload)) {
+if ($gm_list_res["rc"] !== 0 || !is_array($gm_payload)) {
 	$gm_payload = [
 		"actor" => $gm_actor,
 		"is_admin" => $gm_is_effective_admin,
@@ -813,9 +839,7 @@ if (!is_array($gm_payload)) {
 		"mirrors" => [],
 		"summary" => ["total" => 0, "ok" => 0, "warning" => 0, "error" => 0, "syncing" => 0, "pending" => 0, "disk_bytes" => 0],
 	];
-	if ($gm_list_res["stderr"] !== "") {
-		$_SESSION["gm_error_msg"] = gm_safe_error_msg($gm_list_res["stderr"], _("Failed to load GitHub mirrors."));
-	}
+	$_SESSION["gm_error_msg"] = gm_safe_error_msg((string) ($gm_list_res["stderr"] ?? ""), _("Failed to load GitHub Mirror data."));
 } elseif (!$gm_is_effective_admin) {
 	$gm_payload["is_admin"] = false;
 }

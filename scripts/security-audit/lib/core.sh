@@ -75,7 +75,9 @@ html_escape() {
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
-    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
+    if [ "$_restore_patsub" -eq 1 ]; then
+        shopt -s patsub_replacement
+    fi
     printf '%s' "$s"
 }
 

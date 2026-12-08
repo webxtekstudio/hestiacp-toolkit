@@ -845,7 +845,7 @@ dialog.modal.gm-modal.gm-theme-light {
 					<i class="fas fa-gear icon-maroon"></i><?= tohtml(_("Configure")) ?>
 				</button>
 			<?php } ?>
-			<?php if (!$gm_read_only) {
+			<?php if (!$gm_read_only && ($gm_is_admin || $gm_allow_user)) {
 				$gm_cur_bell = (string) ($gm_payload["user_prefs"]["panel_bell"] ?? "all");
 			?>
 				<form method="post" action="/list/backup/github/" style="display:inline-flex;align-items:center;gap:6px;margin:0;">
@@ -2895,13 +2895,38 @@ document.addEventListener('DOMContentLoaded', function () {
 		if (pre) pre.textContent = 'Loading logs...';
 		var url = '/list/backup/github/?ajax=logs&token=' + encodeURIComponent(csrfToken) + (id ? '&id=' + encodeURIComponent(id) : '');
 		fetch(url, { credentials: 'same-origin' })
-			.then(function (r) { return r.json(); })
-			.then(function (data) {
-				var lines = data.lines || [];
+			.then(function (r) {
+				return r.text().then(function (body) {
+					var data = null;
+					try {
+						data = JSON.parse(body);
+					} catch (e) {
+						data = null;
+					}
+					return { ok: r.ok, status: r.status, data: data };
+				});
+			})
+			.then(function (res) {
+				if (!pre) return;
+				var data = res.data;
+				if (!res.ok || !data || typeof data !== 'object') {
+					var errMsg = (data && typeof data.error === 'string' && data.error)
+						? data.error
+						: ('Failed to load logs (HTTP ' + res.status + ').');
+					pre.textContent = errMsg;
+					return;
+				}
+				if (typeof data.error === 'string' && data.error) {
+					pre.textContent = data.error;
+					return;
+				}
+				var lines = Array.isArray(data.lines) ? data.lines : [];
 				pre.textContent = lines.length ? lines.join('\n') : 'No matching log entries found.';
 				pre.scrollTop = pre.scrollHeight;
 			})
-			.catch(function () { pre.textContent = 'Failed to load logs.'; });
+			.catch(function () {
+				if (pre) pre.textContent = 'Failed to load logs.';
+			});
 	}
 
 	var logsBtn = document.getElementById('gm-btn-logs');

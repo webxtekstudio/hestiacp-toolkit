@@ -34,7 +34,9 @@ html_escape() {
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
-    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
+    if [ "$_restore_patsub" -eq 1 ]; then
+        shopt -s patsub_replacement
+    fi
     printf '%s' "$s"
 }
 
@@ -141,7 +143,28 @@ collect_backups_for_date() {
         CONF="$USER_DIR/backup.conf"
         LATEST=""
         [ -f "$CONF" ] && LATEST=$(grep "DATE='$target_date'" "$CONF" | tail -n 1)
-        if [ -n "$LATEST" ]; then
+
+        USER_FAILED=0
+        if [ -s "$BACKUP_DIR/$USER.log" ] && [ ! -L "$BACKUP_DIR/$USER.log" ]; then
+            if [ -n "$LATEST" ] || ! { [ -f "$USER_DIR/user.conf" ] && grep -q "^SUSPENDED='yes'" "$USER_DIR/user.conf" 2>/dev/null; }; then
+                LOG_DATE=$(stat -c %y "$BACKUP_DIR/$USER.log" 2>/dev/null | cut -d' ' -f1)
+                if [ "$LOG_DATE" = "$target_date" ] && \
+                   grep -qE '(Error:|Failed|failed|command not found|Unable to|Cannot |FATAL|Fatal:)' "$BACKUP_DIR/$USER.log"; then
+                    USER_FAILED=1
+                fi
+            fi
+        fi
+
+        if [ "$USER_FAILED" -eq 1 ]; then
+            FAIL_COUNT=$((FAIL_COUNT + 1))
+            BACKUP_ROWS="${BACKUP_ROWS}<tr>
+                <td style=\"padding:8px 12px; border-bottom:1px solid #555;\"><span style=\"color:#E0E0E0;\">${USER_HTML}</span></td>
+                <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:center;\"><span style=\"color:#F44336; font-weight:bold;\">FAILED</span></td>
+                <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:center;\"><span style=\"color:#F44336;\">-</span></td>
+                <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#F44336;\">-</span></td>
+                <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#F44336;\">Check Log</span></td>
+            </tr>"
+        elif [ -n "$LATEST" ]; then
             B_TYPE=$(echo "$LATEST" | grep -o "TYPE='[^']*'" | cut -d"'" -f2)
             B_SIZE=$(echo "$LATEST" | grep -o "SIZE='[^']*'" | cut -d"'" -f2)
             B_TIME=$(echo "$LATEST" | grep -o "RUNTIME='[^']*'" | cut -d"'" -f2)
@@ -160,25 +183,6 @@ collect_backups_for_date() {
                 <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#E0E0E0;\">${B_SIZE} MB</span></td>
                 <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#A0A0A0;\">${B_TIME} min</span></td>
             </tr>"
-        else
-            if [ -f "$USER_DIR/user.conf" ] && grep -q "^SUSPENDED='yes'" "$USER_DIR/user.conf" 2>/dev/null; then
-                continue
-            fi
-            if [ -f "$BACKUP_DIR/$USER.log" ]; then
-                LOG_DATE=$(stat -c %y "$BACKUP_DIR/$USER.log" 2>/dev/null | cut -d' ' -f1)
-                if [ "$LOG_DATE" = "$target_date" ]; then
-                    if grep -qE '(Error:|Failed|failed|command not found|Unable to|Cannot |FATAL)' "$BACKUP_DIR/$USER.log"; then
-                        FAIL_COUNT=$((FAIL_COUNT + 1))
-                        BACKUP_ROWS="${BACKUP_ROWS}<tr>
-                            <td style=\"padding:8px 12px; border-bottom:1px solid #555;\"><span style=\"color:#E0E0E0;\">${USER_HTML}</span></td>
-                            <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:center;\"><span style=\"color:#F44336; font-weight:bold;\">FAILED</span></td>
-                            <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:center;\"><span style=\"color:#F44336;\">-</span></td>
-                            <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#F44336;\">-</span></td>
-                            <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#F44336;\">Check Log</span></td>
-                        </tr>"
-                    fi
-                fi
-            fi
         fi
     done
 }
@@ -219,6 +223,11 @@ else
     GLOBAL_COLOR="#4CAF50"
 fi
 
+VERIFY_BADGE=""
+if [ "$VERIFY_FAILED" -ne 0 ]; then
+    VERIFY_BADGE=" <span style=\\\"color:#F44336; font-size:11px;\\\">(+verify)</span>"
+fi
+
 HTML_BODY="<!DOCTYPE html>
 <html lang=\"en\">
 <head>
@@ -241,7 +250,7 @@ HTML_BODY="<!DOCTYPE html>
         </td>
         <td style=\"padding:10px; border-right:1px solid #555; text-align:center; width:25%;\">
           <div style=\"font-size:11px; color:#A0A0A0; margin-bottom:4px;\">Users</div>
-          <div style=\"font-size:14px; color:#E0E0E0; font-weight:bold;\"><span style=\"color:#4CAF50\">${SUCCESS_COUNT}</span> / <span style=\"color:#F44336\">${FAIL_COUNT}</span></div>
+          <div style=\"font-size:14px; color:#E0E0E0; font-weight:bold;\"><span style=\"color:#4CAF50\">${SUCCESS_COUNT}</span> / <span style=\"color:#F44336\">${FAIL_COUNT}</span>${VERIFY_BADGE}</div>
         </td>
         <td style=\"padding:10px; border-right:1px solid #555; text-align:center; width:25%;\">
           <div style=\"font-size:11px; color:#A0A0A0; margin-bottom:4px;\">Total Size</div>
@@ -275,6 +284,8 @@ HTML_BODY="<!DOCTYPE html>
 
 _dedup_panel_topic() {
     local user="$1" topic="$2"
+    topic=$(printf '%s' "$topic" | tr -d '\r\n')
+    [ -n "$topic" ] || return 0
     local nfile="$HESTIA/data/users/$user/notifications.conf"
     [ -f "$nfile" ] && [ ! -L "$nfile" ] || return 0
     [ -x "$HESTIA/bin/v-delete-user-notification" ] || return 0
@@ -282,7 +293,7 @@ _dedup_panel_topic() {
     esc_topic=$(printf '%s' "$topic" | sed "s/'/%quote%/g")
     nids=$(grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true)
     for nid in $nids; do
-        "$HESTIA/bin/v-delete-user-notification" "$user" "$nid" >/dev/null 2>&1 || true
+        "$HESTIA/bin/v-delete-user-notification" "$user" "$nid" 9>&- >/dev/null 2>&1 || true
     done
 }
 
@@ -305,7 +316,7 @@ if [ "$PANEL_NOTIFY_MODE" != "off" ] && [ -n "$ADMIN_USER" ] && [ -x "$HESTIA/bi
         PANEL_TOPIC=$(printf '%s' "$PANEL_TOPIC" | tr -d '\r\n')
         PANEL_NOTICE=$(printf '%s' "$PANEL_NOTICE" | tr -d '\r\n')
         [ "$PANEL_DEDUP_MODE" = "true" ] && _dedup_panel_topic "$ADMIN_USER" "$PANEL_TOPIC"
-        "$HESTIA/bin/v-add-user-notification" "$ADMIN_USER" "$PANEL_TOPIC" "$PANEL_NOTICE" >/dev/null 2>&1 || true
+        "$HESTIA/bin/v-add-user-notification" "$ADMIN_USER" "$PANEL_TOPIC" "$PANEL_NOTICE" 9>&- >/dev/null 2>&1 || true
     fi
 fi
 
@@ -346,7 +357,7 @@ echo "--$BOUNDARY--"
 ) > "$TEMP_MAIL"
 
 # Send via direct Exim/Sendmail to preserve MIME headers
-cat "$TEMP_MAIL" | "$SENDMAIL_BIN" -f "$MAIL_FROM" -t 2>/dev/null
+cat "$TEMP_MAIL" | "$SENDMAIL_BIN" -f "$MAIL_FROM" -t 9>&- 2>/dev/null
 
 rm -f "$TEMP_MAIL" 2>/dev/null
 exit 0

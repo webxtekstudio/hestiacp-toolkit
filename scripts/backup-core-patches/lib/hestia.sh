@@ -430,7 +430,7 @@ patch_v_backup_user_restic_notify() {
     [ ! -f "$script" ] && return 0
     grep -q "hestia-custom-notify-hook" "$script" 2>/dev/null && return 0
 
-    if [ ! -f "${script}.original" ]; then
+    if [ ! -f "${script}.original" ] || ! grep -qE "hestia-custom-|hestia-restic-" "$script" 2>/dev/null; then
         cp -f "$script" "${script}.original" 2>/dev/null || true
     fi
 
@@ -1236,7 +1236,7 @@ DETAIL_EOF
     # 3. v-backup-user-restic (--no-lock pre-check + cache invalidation/refresh after backup)
     local cli_bkp="$HESTIA/bin/v-backup-user-restic"
     if [ -f "$cli_bkp" ] && ! grep -q "hestia-restic-cache-inv-v1" "$cli_bkp" 2>/dev/null; then
-        if ! grep -q "hestia-restic-" "$cli_bkp" 2>/dev/null || [ ! -f "${cli_bkp}.original" ]; then
+        if [ ! -f "${cli_bkp}.original" ] || ! grep -qE "hestia-custom-|hestia-restic-" "$cli_bkp" 2>/dev/null; then
             cp -f "$cli_bkp" "${cli_bkp}.original" 2>/dev/null || true
         fi
         if grep -q 'log_event "\$OK" "\$ARGUMENTS"' "$cli_bkp"; then
@@ -1477,7 +1477,7 @@ patch_restic_backup_exclusions() {
     [ -f "$cli_bkp" ] || return 0
     grep -q "hestia-restic-excludes-v1" "$cli_bkp" 2>/dev/null && return 0
 
-    if ! grep -q "hestia-restic-" "$cli_bkp" 2>/dev/null || [ ! -f "${cli_bkp}.original" ]; then
+    if [ ! -f "${cli_bkp}.original" ] || ! grep -qE "hestia-custom-|hestia-restic-" "$cli_bkp" 2>/dev/null; then
         cp -f "$cli_bkp" "${cli_bkp}.original" 2>/dev/null || true
     fi
 

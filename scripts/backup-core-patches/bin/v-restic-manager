@@ -314,7 +314,9 @@ html_escape() {
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
-    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
+    if [ "$_restore_patsub" -eq 1 ]; then
+        shopt -s patsub_replacement
+    fi
     printf '%s' "$s"
 }
 
@@ -344,9 +346,52 @@ resolve_admin_user() {
     return 0
 }
 
+resolve_admin_email() {
+    local primary="${1:-$(resolve_admin_user)}"
+    local uc email=""
+    if [ -n "$primary" ] && [ -f "$HESTIA/data/users/$primary/user.conf" ] && \
+       ! grep -q "^SUSPENDED='yes'" "$HESTIA/data/users/$primary/user.conf" 2>/dev/null; then
+        email="$(grep "^CONTACT=" "$HESTIA/data/users/$primary/user.conf" 2>/dev/null | head -n 1 | cut -d"'" -f2 | tr -d '\r\n' || true)"
+        if [ -n "$email" ]; then
+            printf '%s' "$email"
+            return 0
+        fi
+    fi
+    for uc in "$HESTIA/data/users"/*/user.conf; do
+        [ -f "$uc" ] || continue
+        if grep -q "^ROLE='admin'" "$uc" 2>/dev/null && ! grep -q "^SUSPENDED='yes'" "$uc" 2>/dev/null; then
+            email="$(grep "^CONTACT=" "$uc" 2>/dev/null | head -n 1 | cut -d"'" -f2 | tr -d '\r\n' || true)"
+            if [ -n "$email" ]; then
+                printf '%s' "$email"
+                return 0
+            fi
+        fi
+    done
+    for uc in "$HESTIA/data/users"/*/user.conf; do
+        [ -f "$uc" ] || continue
+        if grep -q "^ROLE='admin'" "$uc" 2>/dev/null; then
+            email="$(grep "^CONTACT=" "$uc" 2>/dev/null | head -n 1 | cut -d"'" -f2 | tr -d '\r\n' || true)"
+            if [ -n "$email" ]; then
+                printf '%s' "$email"
+                return 0
+            fi
+        fi
+    done
+    if [ -f "$HESTIA/conf/hestia.conf" ]; then
+        email="$(grep "^CONTACT=" "$HESTIA/conf/hestia.conf" 2>/dev/null | head -n 1 | cut -d"'" -f2 | tr -d '\r\n' || true)"
+        if [ -n "$email" ]; then
+            printf '%s' "$email"
+            return 0
+        fi
+    fi
+    return 0
+}
+
 dedup_panel_topic() {
     local admin_user="$1"
     local topic="$2"
+    topic="$(printf '%s' "$topic" | tr -d '\r\n')"
+    [ -n "$topic" ] || return 0
     local dedup_l
     dedup_l="$(printf '%s' "${BACKUP_PANEL_NOTIFY_DEDUP:-true}" | tr '[:upper:]' '[:lower:]')"
     [ "$dedup_l" = "true" ] || return 0
@@ -392,8 +437,8 @@ emit_failure_alerts() {
     root_acct="$(resolve_admin_user)"
     [ -n "$root_acct" ] || root_acct="${ROOT_USER:-admin}"
     local notify_mode_l raw_failed safe_failed safe_rc
-    notify_mode_l="$(printf '%s' "${RESTIC_PANEL_NOTIFY_DAILY:-errors}" | tr '[:upper:]' '[:lower:]')"
-    if [ "$notify_mode_l" = "errors" ] || [ "$notify_mode_l" = "all" ]; then
+    notify_mode_l="$(printf '%s' "${RESTIC_PANEL_NOTIFY_DAILY:-errors}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    if [ "$notify_mode_l" != "off" ]; then
         raw_failed="$(printf '%s' "${failed_list:-none}" | tr -d '\r\n')"
         raw_failed="${raw_failed:0:400}"
         safe_failed="$(html_escape "$raw_failed")"
@@ -404,9 +449,7 @@ emit_failure_alerts() {
 
     # 3. Send alert email to HestiaCP admin contact
     local admin_email=""
-    if [ -f "$HESTIA/data/users/$root_acct/user.conf" ]; then
-        admin_email="$(grep "^CONTACT=" "$HESTIA/data/users/$root_acct/user.conf" | cut -d"'" -f2 || true)"
-    fi
+    admin_email="$(resolve_admin_email "$root_acct")"
     local sendmail_bin="$HESTIA/web/inc/mail-wrapper.php"
     if [ -n "$admin_email" ] && [ -x "$sendmail_bin" ]; then
         {
@@ -534,7 +577,7 @@ do_run_daily() {
     fi
 
     local notify_mode_l
-    notify_mode_l="$(printf '%s' "${RESTIC_PANEL_NOTIFY_DAILY:-errors}" | tr '[:upper:]' '[:lower:]')"
+    notify_mode_l="$(printf '%s' "${RESTIC_PANEL_NOTIFY_DAILY:-errors}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
     if [ "$notify_mode_l" = "all" ]; then
         emit_panel_notification "Restic daily backup completed" \
             "<p><span class=\"u-text-bold\">Users backed up:</span> ${ok_users} | <span class=\"u-text-bold\">Verification:</span> OK</p>"

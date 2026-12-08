@@ -36,7 +36,7 @@ By mirroring repositories pull-only into `/home/<user>/git/<repo>.zip` (exclusiv
 | **Sync Engine** | `/usr/local/hestia/bin/v-github-mirror` | `0755 root:root` (pull-only staging + `state.json` writer) |
 | **Control Plane CLI** | `/usr/local/hestia/bin/v-github-mirror-ctl` | `0755 root:root` (RBAC, CRUD, live catalog, vault management) |
 | **Vault Library** | `/usr/local/hestia/bin/v-github-mirror.d/vault.py` | `0600 root:root` (AES-256-CBC + HMAC-SHA256 crypto) |
-| **Admin Config** | `/etc/hestiacp-github-mirror.conf` | `0600 root:root` (Admin-managed mirrors, 7th field `SCHEDULE`) |
+| **Admin Config** | `/etc/hestiacp-github-mirror.conf` | `0600 root:root` (Admin-managed mirrors, 7th field `SCHEDULE`, optional 8th field `GITHUB_PROFILE`) |
 | **User Configs** | `/etc/hestiacp-github-mirror.d/users/<user>.conf` | `0600 root:root` (User self-service mirrors) |
 | **Encrypted Vault** | `/etc/hestiacp-github-mirror.d/vault/*.enc` | `0400 root:root` (master key in `.vault.key`, `0400`) |
 | **Global Settings** | `/etc/hestiacp-github-mirror.settings` | `0600 root:root` (schedules, notifications, self-service limits) |
@@ -82,11 +82,11 @@ Open **Backups -> GitHub Mirrors** in the HestiaCP panel to:
 
 ### Config Format (`hestiacp-github-mirror.conf`)
 ```text
-# USER|REPO_URL|BRANCH|DESTINATION_PATH|RETENTION_MODE|RETENTION_COUNT|SCHEDULE
+# USER|REPO_URL|BRANCH|DESTINATION_PATH|RETENTION_MODE|RETENTION_COUNT|SCHEDULE[|GITHUB_PROFILE]
 admin|https://github.com/example-org/repo.git|main|git/repo|overwrite|1|inherit
-user1|https://github.com/example-org/site-src.git|production|git/site-src|versioned|5|daily
+user1|https://github.com/example-org/site-src.git|production|git/site-src|versioned|5|daily|default
 ```
-Supported schedules: `inherit` (uses `DEFAULT_SCHEDULE="daily"`), `daily`, `12h`, `6h`, `weekly`, `manual`, or custom 5-field cron `cron:<min>_<hour>_<dom>_<mon>_<dow>` (e.g. `cron:30_1_*_*_*`).
+Supported schedules: `inherit` (uses `DEFAULT_SCHEDULE="daily"`), `daily`, `12h`, `6h`, `weekly`, `manual`, or custom 5-field cron `cron:<min>_<hour>_<dom>_<mon>_<dow>` (e.g. `cron:30_1_*_*_*`). The optional 8th `GITHUB_PROFILE` column selects a named vault credential profile (default: `default`).
 
 ### Engine & Control Plane Commands
 ```bash
@@ -95,7 +95,7 @@ v-github-mirror --scheduled          # Sync only mirrors currently due according
 v-github-mirror --audit              # Read-only GitHub API drift & PAT expiry audit (exits 0 clean, 2 warnings)
 v-github-mirror --test-email         # Send test HTML report (OK/WARN/FAIL sections) to admin
 v-github-mirror --force-notification # Sync and send HTML report even when status is SUCCESS
-v-github-mirror --notify-user <user> # Emit panel bell notification to <user> honoring prefs.json
+v-github-mirror --mirror-id <id> --notify-user <user> # Sync modifier: emit panel bell notification to <user> honoring prefs.json
 
 v-github-mirror-ctl prefs-set --panel-bell all|errors|off [--actor USER]
 

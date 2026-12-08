@@ -355,6 +355,8 @@ mkdir -p "$GM_TEST_DIR/hestia/web/inc"
 GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
 {
     sed -n '/^html_escape()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_send_fatal_email_mirror()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^log()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^send_html_email()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^sanitize_repo_url()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_sanitize_notice_detail()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
@@ -1932,14 +1934,84 @@ fi
 : > "$RM_DIR/notifications.log"
 rm_verify_fail_out=$(MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/missing-notify.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily 2>&1)
 rm_verify_fail_rc=$?
+rm_err_bell_ok=false
+if grep -q "^customadmin|Restic daily backup failed|" "$RM_DIR/notifications.log"; then
+    rm_err_bell_ok=true
+fi
 echo 'RESTIC_PANEL_NOTIFY_DAILY="off"' > "$RM_DIR/notify_off.conf"
 : > "$RM_DIR/notifications.log"
 MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/notify_off.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1 || true
 if [ "$rm_verify_fail_rc" -ne 0 ] && printf '%s' "$rm_verify_fail_out" | grep -q 'verify_rc=2' && ! printf '%s' "$rm_verify_fail_out" | grep -q '\[SUCCESS\]' && \
-   [ ! -s "$RM_DIR/notifications.log" ]; then
+   [ "$rm_err_bell_ok" = true ] && [ ! -s "$RM_DIR/notifications.log" ]; then
     pass "v-restic-manager --run-daily notifies admin bell on failure (errors) and stays silent when disabled (off)"
 else
-    fail "v-restic-manager --run-daily failed error/off notification gating (rc=$rm_verify_fail_rc): $rm_verify_fail_out"
+    fail "v-restic-manager --run-daily failed error/off notification gating (rc=$rm_verify_fail_rc err_bell=$rm_err_bell_ok): $rm_verify_fail_out"
+fi
+
+# Regression #12: RESTIC_PANEL_NOTIFY_DAILY trims whitespace and fails open on invalid modes (e.g. ' error ')
+echo 'RESTIC_PANEL_NOTIFY_DAILY="  off  "' > "$RM_DIR/notify_ws_off.conf"
+: > "$RM_DIR/notifications.log"
+MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/notify_ws_off.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1 || true
+rm_ws_off_ok=false
+[ ! -s "$RM_DIR/notifications.log" ] && rm_ws_off_ok=true
+
+echo 'RESTIC_PANEL_NOTIFY_DAILY=" error "' > "$RM_DIR/notify_typo.conf"
+: > "$RM_DIR/notifications.log"
+MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/notify_typo.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1 || true
+rm_typo_failopen_ok=false
+grep -q "^customadmin|Restic daily backup failed|" "$RM_DIR/notifications.log" && rm_typo_failopen_ok=true
+
+echo 'RESTIC_PANEL_NOTIFY_DAILY="  ALL  "' > "$RM_DIR/notify_ws_all.conf"
+: > "$RM_DIR/notifications.log"
+PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/notify_ws_all.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1
+rm_ws_all_ok=false
+grep -q "^customadmin|Restic daily backup completed|" "$RM_DIR/notifications.log" && rm_ws_all_ok=true
+
+if [ "$rm_ws_off_ok" = true ] && [ "$rm_typo_failopen_ok" = true ] && [ "$rm_ws_all_ok" = true ]; then
+    pass "v-restic-manager trims whitespace on RESTIC_PANEL_NOTIFY_DAILY and fails open on invalid values"
+else
+    fail "v-restic-manager RESTIC_PANEL_NOTIFY_DAILY whitespace/fail-open check failed (ws_off=$rm_ws_off_ok typo=$rm_typo_failopen_ok ws_all=$rm_ws_all_ok)"
+fi
+
+# Regression #13: resolve_admin_email falls back across other ROLE='admin' users and hestia.conf CONTACT
+RM_FB_HESTIA="$RM_DIR/hestia_fb"
+cp -R "$RM_DIR/hestia" "$RM_FB_HESTIA"
+mkdir -p "$RM_FB_HESTIA/web/inc" "$RM_FB_HESTIA/data/users/secadmin"
+cat > "$RM_FB_HESTIA/web/inc/mail-wrapper.php" << EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$RM_DIR/rm_mail_calls.log"
+cat >/dev/null
+exit 0
+EOF
+chmod +x "$RM_FB_HESTIA/web/inc/mail-wrapper.php"
+cat > "$RM_FB_HESTIA/data/users/customadmin/user.conf" << 'EOF'
+ROLE='admin'
+SUSPENDED='no'
+EOF
+cat > "$RM_FB_HESTIA/data/users/secadmin/user.conf" << 'EOF'
+ROLE='admin'
+SUSPENDED='no'
+CONTACT='secadmin@example.com'
+EOF
+: > "$RM_DIR/rm_mail_calls.log"
+MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_FB_HESTIA" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/missing-notify.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1 || true
+rm_fb_sec_ok=false
+grep -q "secadmin@example.com" "$RM_DIR/rm_mail_calls.log" && rm_fb_sec_ok=true
+
+cat > "$RM_FB_HESTIA/data/users/secadmin/user.conf" << 'EOF'
+ROLE='admin'
+SUSPENDED='no'
+EOF
+echo "CONTACT='global-ops@example.com'" >> "$RM_FB_HESTIA/conf/hestia.conf"
+: > "$RM_DIR/rm_mail_calls.log"
+MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_FB_HESTIA" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/missing-notify.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1 || true
+rm_fb_conf_ok=false
+grep -q "global-ops@example.com" "$RM_DIR/rm_mail_calls.log" && rm_fb_conf_ok=true
+
+if [ "$rm_fb_sec_ok" = true ] && [ "$rm_fb_conf_ok" = true ]; then
+    pass "v-restic-manager resolve_admin_email falls back across ROLE='admin' users and hestia.conf CONTACT"
+else
+    fail "v-restic-manager resolve_admin_email fallback failed (sec=$rm_fb_sec_ok conf=$rm_fb_conf_ok log='$(cat "$RM_DIR/rm_mail_calls.log" 2>/dev/null)')"
 fi
 
 printf 'not executable\n' > "$RM_DIR/hestia/bin/v-verify-backups"
@@ -2139,6 +2211,46 @@ else
     fail "v-backup-user-notify-hook HTML email rendering or hardening check failed"
 fi
 
+# Regression #15: v-backup-user-notify-hook catches Fatal:/Unable to/Cannot without false-positiving DB auto-repair on warning-site.com
+cat > "$NOTIFY_TEST_DIR/warn_domain.log" << 'EOF'
+-- SYSTEM --
+2026-12-08 02:30:05 warning-site.com completed
+2026-12-08 02:30:06 Size: 10 MB
+2026-12-08 02:30:07 Runtime: 1 minute
+EOF
+cat > "$NOTIFY_TEST_DIR/err_fatal.log" << 'EOF'
+2026-12-08 02:30:05 Fatal: out of memory
+EOF
+cat > "$NOTIFY_TEST_DIR/err_unable.log" << 'EOF'
+2026-12-08 02:30:05 Unable to dump database
+EOF
+cat > "$NOTIFY_TEST_DIR/err_cannot.log" << 'EOF'
+2026-12-08 02:30:05 Cannot create archive
+EOF
+cat > "$NOTIFY_TEST_DIR/db_repair.log" << 'EOF'
+warning: table wp_options repaired
+EOF
+cat > "$NOTIFY_TEST_DIR/db_repair2.log" << 'EOF'
+2026-12-08 02:30:05 -- DB Auto-Repair
+EOF
+if SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "warn domain" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/warn_domain.log" && \
+   grep -q 'BACKUP SUCCESSFUL' "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   ! grep -q 'DB AUTO-REPAIRED' "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "fatal err" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/err_fatal.log" && \
+   grep -q 'ERRORS DETECTED' "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "unable err" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/err_unable.log" && \
+   grep -q 'ERRORS DETECTED' "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "cannot err" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/err_cannot.log" && \
+   grep -q 'ERRORS DETECTED' "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "db repair" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/db_repair.log" && \
+   grep -q 'DB AUTO-REPAIRED' "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "db repair2" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/db_repair2.log" && \
+   grep -q 'DB AUTO-REPAIRED' "$NOTIFY_TEST_DIR/last_mail.eml"; then
+    pass "v-backup-user-notify-hook detects Fatal:/Unable to/Cannot and anchored DB auto-repair without false-positiving warning-site.com"
+else
+    fail "v-backup-user-notify-hook error/warning classification regression failed"
+fi
+
 cat > "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic" << 'EOF'
 #!/bin/bash
 echo "Unable to open restic backup" | $SENDMAIL -s "$subj" "$email" "yes"
@@ -2157,6 +2269,30 @@ if bash -c "set -e; HESTIA='$NOTIFY_TEST_DIR/hestia'; _log() { :; }; source '$RE
     pass "patch_v_backup_user_restic_notify injects Restic HTML email hook cleanly and idempotently"
 else
     fail "patch_v_backup_user_restic_notify failed to patch v-backup-user-restic safely"
+fi
+
+# Regression #14: HestiaCP upgrade preserves clean .original when patch_v_backup_user_restic_notify and patch_restic_read_and_delete run sequentially
+printf '#!/bin/bash\n# OLD_UPSTREAM_MARKER\n' > "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic.original"
+cat > "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic" << 'EOF'
+#!/bin/bash
+# UPSTREAM_V2_MARKER
+restic --repo "${REPO%/}/$user" --password-file $USER_DATA/restic.conf --json snapshots >/dev/null
+if [ -e "$BACKUP/$user.log" ] && [ "$notify" = "yes" ]; then
+	cat $BACKUP/$user.log | $SENDMAIL -s "$subj" "$email" "$notify"
+	$BIN/v-add-user-notification "$user" "Snapshot created successfully" "Snap shot"
+fi
+log_event "$OK" "$ARGUMENTS"
+exit 0
+EOF
+if bash -c "set -e; HESTIA='$NOTIFY_TEST_DIR/hestia'; _log() { :; }; source '$REPO_ROOT/scripts/backup-core-patches/lib/hestia.sh'; patch_v_backup_user_restic_notify; patch_restic_read_and_delete" && \
+   bash -n "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic" && \
+   grep -q 'hestia-custom-notify-hook' "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic" && \
+   grep -q 'hestia-restic-cache-inv-v1' "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic" && \
+   grep -q 'UPSTREAM_V2_MARKER' "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic.original" && \
+   ! grep -qE 'hestia-custom-|hestia-restic-' "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic.original"; then
+    pass "lib/hestia.sh refreshes clean .original on HestiaCP upgrade and preserves it across sequential Restic patches"
+else
+    fail "lib/hestia.sh failed to preserve clean .original across sequential Restic patches"
 fi
 
 TODAY_STR=$(date +"%Y-%m-%d")
@@ -2222,8 +2358,115 @@ else
     fail "v-backup-users-notify-hook failed to emit success summary panel bell"
 fi
 
+cat > "$NOTIFY_TEST_DIR/bn_off.conf" << 'EOF'
+BACKUP_PANEL_NOTIFY_GLOBAL="off"
+BACKUP_PANEL_NOTIFY_DEDUP="true"
+EOF
+printf '%s Error: off-mode error check\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$NOTIFY_TEST_DIR/backup/newuser.log"
+: > "$NOTIFY_TEST_DIR/panel_bells.log"
+HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" BACKUP_NOTIFY_CONF="$NOTIFY_TEST_DIR/bn_off.conf" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
+if [ ! -s "$NOTIFY_TEST_DIR/panel_bells.log" ] && grep -q "CONTAINS ERRORS" "$NOTIFY_TEST_DIR/last_mail.eml"; then
+    pass "v-backup-users-notify-hook suppresses admin panel bell under BACKUP_PANEL_NOTIFY_GLOBAL=off even on errors"
+else
+    fail "v-backup-users-notify-hook did not suppress panel bell under BACKUP_PANEL_NOTIFY_GLOBAL=off"
+fi
+rm -f "$NOTIFY_TEST_DIR/backup/newuser.log"
+
+# Regressions #15, #16, #17, #19 on v-backup-users-notify-hook:
+# - #16/#15: same-day failure in $USER.log after earlier success (backup.conf exists) + Fatal: trigger
+# - #19: verify failure badge (+verify) in Users summary card
+# - #17: ACK='yes' notifications preserved during dedup while ACK='no' duplicates are removed
+cat > "$NOTIFY_TEST_DIR/backup/alice.log" << 'EOF'
+2026-12-08 04:00:00 Fatal: same-day retry failed after earlier backup.conf success
+EOF
+cat > "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups" << 'EOF'
+#!/bin/bash
+echo "status=BACKUP_VERIFY_FAILED"
+exit 1
+EOF
+chmod +x "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups"
+cat > "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf" << 'EOF'
+NID='1' TOPIC='Global backup completed with errors' NOTICE='acked-old' ACK='yes'
+NID='2' TOPIC='Global backup completed with errors' NOTICE='unread-old' ACK='no'
+EOF
+cat > "$NOTIFY_TEST_DIR/bn_err_dedup.conf" << 'EOF'
+BACKUP_PANEL_NOTIFY_GLOBAL="errors"
+BACKUP_PANEL_NOTIFY_DEDUP="true"
+EOF
+: > "$NOTIFY_TEST_DIR/panel_bells.log"
+: > "$NOTIFY_TEST_DIR/panel_deleted.log"
+HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" BACKUP_NOTIFY_CONF="$NOTIFY_TEST_DIR/bn_err_dedup.conf" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
+if grep -q "CONTAINS ERRORS" "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   grep -q "(+verify)" "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   grep -q "alice" "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   ! grep -q "SUCCESS" "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   grep -q "^NID='1' .*ACK='yes'" "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf" && \
+   ! grep -q "^customadmin:1$" "$NOTIFY_TEST_DIR/panel_deleted.log" && \
+   grep -q "^customadmin:2$" "$NOTIFY_TEST_DIR/panel_deleted.log" && \
+   [ "$(grep -c "TOPIC='Global backup completed with errors'" "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf")" -eq 2 ]; then
+    pass "v-backup-users-notify-hook catches same-day post-success Fatal logs, shows (+verify) badge, and preserves ACK='yes' during dedup"
+else
+    fail "v-backup-users-notify-hook failed same-day failure / (+verify) / ACK='yes' dedup check"
+fi
+rm -f "$NOTIFY_TEST_DIR/backup/alice.log" "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups" "$NOTIFY_TEST_DIR/panel_deleted.log"
+
+# Verify v-github-mirror redaction (#20) and scheduled vs manual fatal/panel bell gating (#6) (pure Bash)
+: > "$NOTIFY_TEST_DIR/panel_bells.log"
+: > "$NOTIFY_TEST_DIR/gm_redact.log"
+if bash -c "
+    set -e
+    HESTIA='$NOTIFY_TEST_DIR/hestia'
+    PREFS_FILE='$NOTIFY_TEST_DIR/missing-prefs.json'
+    STATE_FILE='$NOTIFY_TEST_DIR/gm_state_bash.json'
+    LOG_FILE='$NOTIFY_TEST_DIR/gm_redact.log'
+    ADMIN_EMAIL=''
+    FATAL_HANDLED='false'
+    source '$GM_FN_SCRIPT'
+
+    # #20: Redact Authorization: token ..., ssh://user:pass@, and bare ghp_/github_pat_ across log, _summarize_git_err, log_git_output, and panel notices
+    raw_secret='fatal: ssh://git:sshPass99@github.com/org/priv.git Authorization: token ghp_HdrTok111 ghp_BareTok222 github_pat_11ABC_Secret333'
+    log_out=\$(log \"\$raw_secret\")
+    sum_out=\$(_summarize_git_err \"\$raw_secret\")
+    log_git_output \"\$raw_secret\" '[test]'
+    [ \"\$log_out\" != \"\$raw_secret\" ]
+    ! printf '%s\n%s\n' \"\$log_out\" \"\$sum_out\" | grep -qE 'sshPass99|ghp_HdrTok111|ghp_BareTok222|github_pat_11ABC_Secret333'
+    printf '%s\n' \"\$log_out\" | grep -q 'ssh://\*\*\*@github.com'
+    printf '%s\n' \"\$log_out\" | grep -q 'Authorization: token \*\*\*'
+    REPOS_SUCCESS=()
+    REPOS_WARNINGS=()
+    REPOS_FAILED=(\"\$raw_secret\")
+    OPT_NOTIFY_USER=''
+    OPT_SCHEDULED_ONLY='false'
+    PANEL_NOTIFY_SCHEDULED='warnings'
+    PANEL_NOTIFY_DEDUP='false'
+    _dispatch_panel_notification 'FAILED'
+
+    # #6: Scheduled vs manual gating in _dispatch_panel_notification and _send_fatal_email_mirror
+    OPT_SCHEDULED_ONLY='true'
+    PANEL_NOTIFY_SCHEDULED='off'
+    _dispatch_panel_notification 'FAILED' 'scheduled-off-bell'
+    _send_fatal_email_mirror 1 42
+    OPT_SCHEDULED_ONLY='false'
+    _send_fatal_email_mirror 1 43
+" && \
+   ! grep -qE 'sshPass99|ghp_HdrTok111|ghp_BareTok222|github_pat_11ABC_Secret333' "$NOTIFY_TEST_DIR/gm_redact.log" && \
+   ! grep -qE 'sshPass99|ghp_HdrTok111|ghp_BareTok222|github_pat_11ABC_Secret333' "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   grep -q 'Authorization: token \*\*\*' "$NOTIFY_TEST_DIR/gm_redact.log" && \
+   grep -q 'ssh://\*\*\*@github.com' "$NOTIFY_TEST_DIR/gm_redact.log" && \
+   ! grep -q 'scheduled-off-bell' "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   ! grep -q 'line 42' "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   grep -q 'GitHub Mirror sync crashed.*line 43' "$NOTIFY_TEST_DIR/panel_bells.log"; then
+    pass "v-github-mirror redacts token/ssh/PAT secrets (#20) and honors OPT_SCHEDULED_ONLY in panel/fatal bells (#6)"
+else
+    fail "v-github-mirror Bash redaction (#20) or OPT_SCHEDULED_ONLY (#6) test failed"
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    skip "v-github-mirror Python-backed prefs/cooldown/ctl/UI regression tests skipped (python3 not installed)"
+else
 # Verify v-github-mirror panel bell dispatch, per-user prefs, redaction, 24h cooldown, and v-github-mirror-ctl prefs-set
 : > "$NOTIFY_TEST_DIR/panel_bells.log"
+: > "$NOTIFY_TEST_DIR/panel_deleted.log"
 rm -f "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf" "$NOTIFY_TEST_DIR/hestia/data/users/alice/notifications.conf"
 cat > "$NOTIFY_TEST_DIR/prefs.json" << 'EOF'
 {
@@ -2237,22 +2480,26 @@ if bash -c "
     STATE_FILE='$NOTIFY_TEST_DIR/gm_state.json'
     source '$GM_FN_SCRIPT'
 
-    # 1. Manual UI sync for alice with panel_bell=errors skips SUCCESS, notifies FAILED, and redacts Bearer token
+    # 1. Manual UI sync for alice with panel_bell=errors skips SUCCESS & WARNING (#5), notifies+dedups FAILED, and redacts Bearer token
     NOTIFY_ON_SUCCESS='false'
     NOTIFY_ON_WARNINGS='false'
     PANEL_NOTIFY_SCHEDULED='warnings'
     PANEL_NOTIFY_DEDUP='true'
     ALERT_COOLDOWN_HOURS=24
     OPT_NOTIFY_USER='alice'
+    OPT_SCHEDULED_ONLY='false'
     REPOS_SUCCESS=('alice/repo1')
-    REPOS_WARNINGS=()
+    REPOS_WARNINGS=('alice/warn1')
     REPOS_FAILED=()
     _dispatch_panel_notification 'SUCCESS'
+    _dispatch_panel_notification 'WARNING'
     REPOS_FAILED=('alice/https://tok:secret123@github.com/org/fail Authorization: Bearer ghp_bearer_tok')
+    _dispatch_panel_notification 'FAILED'
     _dispatch_panel_notification 'FAILED'
 
     # 2. Scheduled run with PANEL_NOTIFY_SCHEDULED=warnings skips SUCCESS, notifies+dedups WARNING twice, and cooldown blocks identical duplicate
     OPT_NOTIFY_USER=''
+    OPT_SCHEDULED_ONLY='true'
     _dispatch_panel_notification 'SUCCESS'
     REPOS_WARNINGS=('<b>warning</b> with & ampersand')
     REPOS_FAILED=()
@@ -2262,12 +2509,19 @@ if bash -c "
     ! _state_check_alert_cooldown 'WARNING'
     _state_clear_alert_cooldown
     _state_check_alert_cooldown 'WARNING'
-    # Non-admin missing-config override hides internal /etc path
+    # Scheduled run with PANEL_NOTIFY_SCHEDULED=all still respects recipient panel_bell=errors (suppresses WARNING, allows FAILED)
+    PANEL_NOTIFY_SCHEDULED='all'
     OPT_NOTIFY_USER='alice'
+    _dispatch_panel_notification 'WARNING'
+    # Non-admin missing-config override hides internal /etc path
+    OPT_SCHEDULED_ONLY='false'
     _dispatch_panel_notification 'FAILED' 'Mirror configuration is missing; contact administrator.'
 " && \
    ! grep -q "^alice|GitHub Mirror sync completed|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   ! grep -q "^alice|GitHub Mirror sync completed with warnings|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
    grep -q "^alice|GitHub Mirror sync failed|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   grep -q "^alice:1$" "$NOTIFY_TEST_DIR/panel_deleted.log" && \
+   [ "$(grep -c "TOPIC='GitHub Mirror sync failed'" "$NOTIFY_TEST_DIR/hestia/data/users/alice/notifications.conf")" -eq 1 ] && \
    grep -q "^alice|GitHub Mirror sync failed|.*Mirror configuration is missing; contact administrator." "$NOTIFY_TEST_DIR/panel_bells.log" && \
    ! grep -q "/etc/hestiacp-github-mirror.conf" "$NOTIFY_TEST_DIR/panel_bells.log" && \
    ! grep -q "secret123" "$NOTIFY_TEST_DIR/panel_bells.log" && \
@@ -2275,16 +2529,89 @@ if bash -c "
    ! grep -q "^customadmin|GitHub Mirror sync completed|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
    grep -q "^customadmin|GitHub Mirror sync completed with warnings|.*&lt;b&gt;warning&lt;/b&gt;" "$NOTIFY_TEST_DIR/panel_bells.log" && \
    [ "$(grep -c "TOPIC='GitHub Mirror sync completed with warnings'" "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf")" -eq 1 ]; then
-    pass "v-github-mirror enforces per-user prefs, deduplicates unread bells, tracks 24h alert cooldown, and redacts Bearer tokens"
+    pass "v-github-mirror enforces per-user prefs (#5), scheduled vs manual precedence (#6), dedups unread bells, tracks cooldown, and redacts Bearer tokens"
 else
     fail "v-github-mirror panel bell / prefs / cooldown test failed: $(cat "$NOTIFY_TEST_DIR/panel_bells.log")"
 fi
 
+# Regressions #2, #3, #4: Cooldown fingerprint normalization, mixed-schedule state.json preservation, and exit code 10 vs Python I/O error (1)
+touch "$NOTIFY_TEST_DIR/not_a_dir"
+if bash -c "
+    set -e
+    STATE_FILE='$NOTIFY_TEST_DIR/gm_cd_state.json'
+    source '$GM_FN_SCRIPT'
+    ALERT_COOLDOWN_HOURS=24
+    REPOS_FAILED=()
+
+    # #2: version YYYYMMDD_HHMMSS and in N day(s) normalize to identical fingerprint
+    REPOS_WARNINGS=('backup archive version 20261208_010203 expires in 5 days')
+    _state_check_alert_cooldown 'WARNING'
+    REPOS_WARNINGS=('backup archive version 20261208_235959 expires in 4 day(s)')
+    rc=0
+    _state_check_alert_cooldown 'WARNING' || rc=\$?
+    [ \"\$rc\" -eq 10 ]
+
+    # #3: mixed-schedule state.json preserves cooldown when another mirror is still ERROR or SYNCING(WARNING)
+    python3 - \"\$STATE_FILE\" << 'PYINNER'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, 'r', encoding='utf-8'))
+d['mirrors'] = {
+    'm1': {'status': 'OK'},
+    'm2': {'status': 'ERROR'},
+}
+json.dump(d, open(p, 'w', encoding='utf-8'))
+PYINNER
+    _state_clear_alert_cooldown
+    rc=0
+    _state_check_alert_cooldown 'WARNING' || rc=\$?
+    [ \"\$rc\" -eq 10 ]
+
+    python3 - \"\$STATE_FILE\" << 'PYINNER'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, 'r', encoding='utf-8'))
+d['mirrors']['m2'] = {'status': 'SYNCING', 'pre_sync_status': 'WARNING'}
+json.dump(d, open(p, 'w', encoding='utf-8'))
+PYINNER
+    _state_clear_alert_cooldown
+    rc=0
+    _state_check_alert_cooldown 'WARNING' || rc=\$?
+    [ \"\$rc\" -eq 10 ]
+
+    # Once all mirrors are OK, _state_clear_alert_cooldown clears cooldown
+    python3 - \"\$STATE_FILE\" << 'PYINNER'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, 'r', encoding='utf-8'))
+d['mirrors']['m2'] = {'status': 'OK'}
+json.dump(d, open(p, 'w', encoding='utf-8'))
+PYINNER
+    _state_clear_alert_cooldown
+    _state_check_alert_cooldown 'WARNING'
+
+    # #4: Python I/O error returns non-10 (exit 1) and does NOT trigger ALERT_COOLDOWN_SUPPRESSED='true'
+    STATE_FILE='$NOTIFY_TEST_DIR/not_a_dir/state.json'
+    io_rc=0
+    _state_check_alert_cooldown 'FAILED' 2>/dev/null || io_rc=\$?
+    [ \"\$io_rc\" -ne 0 ] && [ \"\$io_rc\" -ne 10 ]
+    ALERT_COOLDOWN_SUPPRESSED='false'
+    if [ \"\$io_rc\" -eq 10 ]; then
+        ALERT_COOLDOWN_SUPPRESSED='true'
+    fi
+    [ \"\$ALERT_COOLDOWN_SUPPRESSED\" = 'false' ]
+" && grep -q '\[ "\$rc" -eq 10 \]' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"; then
+    pass "v-github-mirror normalizes cooldown fingerprints (#2), preserves mixed-schedule cooldowns (#3), and distinguishes exit 10 vs I/O errors (#4)"
+else
+    fail "v-github-mirror cooldown normalization (#2), mixed-schedule (#3), or exit-10 (#4) check failed"
+fi
+
 if python3 - "$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" "$NOTIFY_TEST_DIR" << 'PYEOF'
-import json, os, subprocess
+import json, os, shlex, subprocess
 ctl, tdir = __import__("sys").argv[1:3]
 env = dict(os.environ)
 env["HESTIA"] = os.path.join(tdir, "hestia")
+env["HOME_ROOT"] = os.path.join(tdir, "home")
 env["CONFIG_FILE"] = os.path.join(tdir, "gm.conf")
 env["SETTINGS_FILE"] = os.path.join(tdir, "gm.settings")
 env["QUOTAS_FILE"] = os.path.join(tdir, "quotas.json")
@@ -2304,11 +2631,236 @@ lst = json.loads(subprocess.check_output([ctl, "list", "--json", "--actor", "ali
 assert lst.get("user_prefs") == {"panel_bell": "off"}, lst
 st_out = json.loads(subprocess.check_output([ctl, "settings-set", "--actor", "customadmin", "--panel-notify-scheduled", "errors"], env=env, text=True))
 assert st_out["settings"]["panel_notify_scheduled"] == "errors", st_out
+
+# Regression #1: load_settings/save_settings preserves all 6 Smart Backup Retention keys and custom extra keys
+with open(env["SETTINGS_FILE"], "w", encoding="utf-8") as fh:
+    fh.write(
+        'DEFAULT_SCHEDULE="daily"\n'
+        'ENABLE_DAILY_BACKUPS="true"\n'
+        'DAILY_BACKUPS_COUNT=14\n'
+        'ENABLE_WEEKLY_BACKUPS="true"\n'
+        'WEEKLY_BACKUPS_COUNT=8\n'
+        'ENABLE_MONTHLY_BACKUPS="true"\n'
+        'MONTHLY_BACKUPS_COUNT=6\n'
+        'CUSTOM_EXTRA_KEY="keep me"\n'
+    )
+st_keep = json.loads(subprocess.check_output([ctl, "settings-set", "--actor", "customadmin", "--default-schedule", "weekly"], env=env, text=True))
+assert st_keep["settings"]["default_schedule"] == "weekly"
+assert st_keep["settings"]["enable_daily_backups"] is True and st_keep["settings"]["daily_backups_count"] == 14
+assert st_keep["settings"]["enable_weekly_backups"] is True and st_keep["settings"]["weekly_backups_count"] == 8
+assert st_keep["settings"]["enable_monthly_backups"] is True and st_keep["settings"]["monthly_backups_count"] == 6
+raw_saved = open(env["SETTINGS_FILE"], "r", encoding="utf-8").read()
+assert 'ENABLE_DAILY_BACKUPS="true"' in raw_saved and "DAILY_BACKUPS_COUNT=14" in raw_saved
+assert 'ENABLE_WEEKLY_BACKUPS="true"' in raw_saved and "WEEKLY_BACKUPS_COUNT=8" in raw_saved
+assert 'ENABLE_MONTHLY_BACKUPS="true"' in raw_saved and "MONTHLY_BACKUPS_COUNT=6" in raw_saved
+extra_vals = [ln.split("=", 1)[1] for ln in raw_saved.splitlines() if ln.startswith("CUSTOM_EXTRA_KEY=")]
+assert len(extra_vals) == 1 and shlex.split(extra_vals[0]) == ["keep me"], raw_saved
+
+# Regression #5: synchronous cmd_sync passes --notify-user <actor>
+mock_mirror = os.path.join(tdir, "mock-v-github-mirror")
+sync_log = os.path.join(tdir, "sync_args.log")
+with open(mock_mirror, "w", encoding="utf-8") as fh:
+    fh.write(f'#!/bin/bash\nprintf "%s\\n" "$*" > "{sync_log}"\nexit 0\n')
+os.chmod(mock_mirror, 0o755)
+env_sync = dict(env)
+env_sync["MIRROR_BIN"] = mock_mirror
+add_m = json.loads(subprocess.check_output([ctl, "add", "--actor", "alice", "--user", "alice", "--repo", "https://github.com/org/demo.git", "--branch", "main", "--dest", "git/demo"], env=env_sync, text=True))
+subprocess.check_call([ctl, "sync", "--id", add_m["mirror"]["id"], "--actor", "alice"], env=env_sync, stdout=subprocess.DEVNULL)
+sync_args = open(sync_log, "r", encoding="utf-8").read()
+assert "--notify-user alice" in sync_args and add_m["mirror"]["id"] in sync_args, sync_args
+
+# Regression #8: --impersonated forces non-admin on ROLE='admin' target
+imp_list = json.loads(subprocess.check_output([ctl, "--impersonated", "list", "--json", "--actor", "customadmin"], env=env, text=True))
+assert imp_list.get("is_admin") is False, imp_list
+imp_set = subprocess.run([ctl, "--impersonated", "settings-set", "--actor", "customadmin", "--default-schedule", "daily"], env=env, capture_output=True, text=True)
+assert imp_set.returncode != 0, imp_set.stdout
+
+# Regression #10: resolve_actor(None) resolves renamed ROOT_USER from hestia.conf/user.conf and falls back across ROLE='admin'
+ctl_raw = open(ctl, "r", encoding="utf-8").read()
+py_body = ctl_raw.split("exec 3<< 'PYEOF'\n", 1)[1].split("\nPYEOF\n", 1)[0]
+r10_dir = os.path.join(tdir, "r10_hestia")
+os.makedirs(os.path.join(r10_dir, "conf"), exist_ok=True)
+os.makedirs(os.path.join(r10_dir, "data", "users", "renamedadmin"), exist_ok=True)
+os.makedirs(os.path.join(r10_dir, "data", "users", "secadmin"), exist_ok=True)
+open(os.path.join(r10_dir, "conf", "hestia.conf"), "w").write("ROOT_USER='renamedadmin'\n")
+open(os.path.join(r10_dir, "data", "users", "renamedadmin", "user.conf"), "w").write("ROLE='admin'\nSUSPENDED='no'\n")
+open(os.path.join(r10_dir, "data", "users", "secadmin", "user.conf"), "w").write("ROLE='admin'\nSUSPENDED='no'\n")
+ns = {"__name__": "test_ctl"}
+old_euid = os.geteuid
+old_su = os.environ.pop("SUDO_USER", None)
+old_sid = os.environ.pop("SUDO_UID", None)
+old_vault_lib = os.environ.get("VAULT_LIB")
+old_gm_dir = os.environ.get("GM_CTL_SCRIPT_DIR")
+try:
+    os.geteuid = lambda: 65534
+    os.environ["VAULT_LIB"] = os.path.join(os.path.dirname(ctl), "lib", "vault.py")
+    os.environ["GM_CTL_SCRIPT_DIR"] = os.path.dirname(ctl)
+    exec(compile(py_body, ctl, "exec"), ns)
+    os.geteuid = lambda: 0
+    ns["HESTIA"] = r10_dir
+    ns["IMPERSONATED_MODE"] = False
+    assert ns["resolve_actor"](None) == ("renamedadmin", True), ns["resolve_actor"](None)
+    ns["IMPERSONATED_MODE"] = True
+    assert ns["resolve_actor"](None) == ("renamedadmin", False), ns["resolve_actor"](None)
+    ns["IMPERSONATED_MODE"] = False
+    open(os.path.join(r10_dir, "data", "users", "renamedadmin", "user.conf"), "w").write("ROLE='admin'\nSUSPENDED='yes'\n")
+    assert ns["resolve_actor"](None) == ("secadmin", True), ns["resolve_actor"](None)
+finally:
+    os.geteuid = old_euid
+    if old_su is not None:
+        os.environ["SUDO_USER"] = old_su
+    if old_sid is not None:
+        os.environ["SUDO_UID"] = old_sid
+    if old_vault_lib is None:
+        os.environ.pop("VAULT_LIB", None)
+    else:
+        os.environ["VAULT_LIB"] = old_vault_lib
+    if old_gm_dir is None:
+        os.environ.pop("GM_CTL_SCRIPT_DIR", None)
+    else:
+        os.environ["GM_CTL_SCRIPT_DIR"] = old_gm_dir
+
+# Regression #11: cmd_prefs_set fails closed on corrupt prefs.json instead of wiping other users
+for bad_payload in ("{corrupt json", "[]"):
+    with open(env["PREFS_FILE"], "w", encoding="utf-8") as fh:
+        fh.write(bad_payload)
+    bad_res = subprocess.run([ctl, "prefs-set", "--actor", "alice", "--panel-bell", "off"], env=env, capture_output=True, text=True)
+    assert bad_res.returncode != 0 and "corrupt" in (bad_res.stderr + bad_res.stdout).lower(), bad_res.stderr
+    assert open(env["PREFS_FILE"], "r", encoding="utf-8").read() == bad_payload
 PYEOF
 then
-    pass "v-github-mirror-ctl prefs-set, list --json user_prefs, and settings-set --panel-notify-scheduled work for admin & users"
+    pass "v-github-mirror-ctl regressions (#1 retention/extra keys, #5 sync --notify-user, #8 --impersonated, #10 ROOT_USER, #11 corrupt prefs) passed"
 else
-    fail "v-github-mirror-ctl prefs-set / settings-set test failed"
+    fail "v-github-mirror-ctl Wave 1 regression test failed"
+fi
+
+# Regressions #7, #8, #9, #18: Web UI index.php & list_backup_github.php structural checks
+if python3 - "$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" "$REPO_ROOT/scripts/github-mirror/web/templates/list_backup_github.php" << 'PYEOF'
+import sys
+idx_src = open(sys.argv[1], "r", encoding="utf-8").read()
+tpl_src = open(sys.argv[2], "r", encoding="utf-8").read()
+
+# #7: settings_set only passes --user-allowed-schedules when submitted
+assert 'isset($_POST["user_allowed_schedules"]) && is_array($_POST["user_allowed_schedules"]) && count($_POST["user_allowed_schedules"]) > 0' in idx_src
+
+# #8: gm_run_ctl and export prepend --impersonated when $gm_is_impersonating is true
+assert 'if (!empty($gm_is_impersonating))' in idx_src and '$prefix[] = "--impersonated";' in idx_src
+assert 'if ($gm_is_impersonating)' in idx_src and '$cmd[] = "--impersonated";' in idx_src
+
+# #9: fail-closed JSON decode on initial list, audit, ajax=logs, ajax=download, and fetchLogs()
+assert 'if ($gm_list_res["rc"] !== 0 || !is_array($gm_payload))' in idx_src
+assert 'if (!is_array($decoded) || !is_array($decoded["warnings"] ?? null))' in idx_src
+assert 'if (!is_array($decoded_logs) || !is_array($decoded_logs["lines"] ?? null))' in idx_src
+assert 'if ($list_res["rc"] === 0 && is_array($list_data))' in idx_src
+assert '!res.ok || !data || typeof data !== \'object\'' in tpl_src and 'pre.textContent' in tpl_src
+
+# #18: Bell toolbar dropdown gated on !$gm_read_only && ($gm_is_admin || $gm_allow_user)
+assert '!$gm_read_only && ($gm_is_admin || $gm_allow_user)' in tpl_src
+PYEOF
+then
+    pass "GitHub Mirror Web UI structural checks (#7, #8, #9, #18) passed"
+else
+    fail "GitHub Mirror Web UI structural checks (#7, #8, #9, #18) failed"
+fi
+fi
+
+# Runtime PHP CLI checks for index.php (#7, #8, #9) when php is installed
+if ! command -v php >/dev/null 2>&1; then
+    skip "GitHub Mirror Web UI PHP runtime checks (#7, #8, #9) skipped (php not installed)"
+else
+    PHP_UI_DIR="$SAND_DIR/php_ui_test"
+    mkdir -p "$PHP_UI_DIR/inc"
+    cat > "$PHP_UI_DIR/inc/main.php" << 'EOF'
+<?php
+namespace Hestiacp\quoteshellarg {
+    function quoteshellarg($s) { return escapeshellarg((string)$s); }
+}
+namespace {
+    if (!function_exists('_')) {
+        function _($s) { return $s; }
+    }
+    function tohtml($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+    function render_page($user, $tab, $page) {
+        $GLOBALS['__gm_rendered'] = true;
+    }
+    define('HESTIA_CMD', 'echo ');
+    $user = $_SESSION['user'] ?? 'customadmin';
+    $read_only = false;
+}
+EOF
+    cat > "$PHP_UI_DIR/mock-sudo" << 'EOF'
+#!/bin/bash
+printf '%s\n' "$*" > "$MOCK_SUDO_LOG"
+case "${MOCK_CTL_MODE:-ok_list}" in
+    bad_json)
+        printf 'not-valid-json\n'
+        exit 0
+        ;;
+    fail_rc)
+        printf 'ERROR: ctl failed\n' >&2
+        exit 1
+        ;;
+    *)
+        printf '{"actor":"alice","is_admin":false,"view_user":"alice","settings":{"default_schedule":"daily","panel_notify_scheduled":"warnings","allow_user_mirrors":true,"max_user_mirrors":10,"user_allowed_schedules":["daily","weekly","manual"]},"user_prefs":{"panel_bell":"all"},"vault":{"active":{"configured":false}},"mirrors":[],"summary":{"total":0,"ok":0,"warning":0,"error":0,"syncing":0,"pending":0,"disk_bytes":0}}\n'
+        exit 0
+        ;;
+esac
+EOF
+    chmod +x "$PHP_UI_DIR/mock-sudo"
+    sed "s|/usr/bin/sudo|$PHP_UI_DIR/mock-sudo|g" "$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" > "$PHP_UI_DIR/index.php"
+
+    if php -r '
+        $dir = $argv[1];
+        $log = $dir . "/sudo.log";
+        $run = function(array $env, string $setup) use ($dir, $log) {
+            $code = "<?php\n"
+                . "\$_SERVER[\"DOCUMENT_ROOT\"] = " . var_export($dir, true) . ";\n"
+                . "\$_SERVER[\"REQUEST_URI\"] = \"/list/backup/github/\";\n"
+                . "register_shutdown_function(function() { echo \"\\n__STATE__\" . json_encode([\"err\" => \$_SESSION[\"gm_error_msg\"] ?? null, \"ok\" => \$_SESSION[\"ok_msg\"] ?? null, \"code\" => http_response_code(), \"payload_err\" => isset(\$GLOBALS[\"gm_payload\"]) ? count(\$GLOBALS[\"gm_payload\"][\"mirrors\"] ?? []) : -1]); });\n"
+                . $setup . "\n"
+                . "include " . var_export($dir . "/index.php", true) . ";\n";
+            $tmp = $dir . "/case.php";
+            file_put_contents($tmp, $code);
+            $proc_env = array_merge($_ENV, ["MOCK_SUDO_LOG" => $log], $env);
+            $spec = [0 => ["pipe", "r"], 1 => ["pipe", "w"], 2 => ["pipe", "w"]];
+            $p = proc_open(["php", $tmp], $spec, $pipes, null, $proc_env);
+            fclose($pipes[0]);
+            $out = stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            proc_close($p);
+            $args = is_file($log) ? trim(file_get_contents($log)) : "";
+            @unlink($log);
+            $parts = explode("\n__STATE__", $out);
+            $state = json_decode(end($parts), true);
+            return ["out" => $parts[0], "state" => $state, "args" => $args];
+        };
+
+        // #7: settings_set omits --user-allowed-schedules when not submitted, passes when submitted
+        $r7a = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"settings_set\",\"default_schedule\"=>\"daily\"];");
+        assert(strpos($r7a["args"], "--user-allowed-schedules") === false, "unexpected --user-allowed-schedules: " . $r7a["args"]);
+        $r7b = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"settings_set\",\"default_schedule\"=>\"daily\",\"user_allowed_schedules\"=>[\"daily\",\"manual\"]];");
+        assert(strpos($r7b["args"], "--user-allowed-schedules daily,manual") !== false, "missing --user-allowed-schedules: " . $r7b["args"]);
+
+        // #8: impersonated session prepends --impersonated
+        $r8 = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"look\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\";");
+        assert(strpos($r8["args"], "--impersonated list --json --actor alice --view-user alice") !== false, "missing --impersonated: " . $r8["args"]);
+
+        // #9: fail-closed JSON decode on initial list, audit, and ajax=logs
+        $r9a = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\";");
+        assert(!empty($r9a["state"]["err"]) && $r9a["state"]["payload_err"] === 0, "list bad json did not fail closed");
+        $r9b = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"audit\"];");
+        assert(!empty($r9b["state"]["err"]), "audit bad json did not set gm_error_msg");
+        $r9c = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\"; \$_GET=[\"ajax\"=>\"logs\",\"token\"=>\"tok\"];");
+        $j9c = json_decode($r9c["out"], true);
+        assert($r9c["state"]["code"] === 500 && is_array($j9c) && !empty($j9c["error"]), "ajax=logs bad json did not return 500");
+        $r9d = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\"; \$_GET=[\"ajax\"=>\"logs\",\"download\"=>\"1\",\"token\"=>\"tok\"];");
+        assert($r9d["state"]["code"] === 500 && strpos($r9d["out"], "Failed to parse logs") !== false, "ajax=logs download bad json did not return 500");
+    ' "$PHP_UI_DIR"; then
+        pass "GitHub Mirror Web UI PHP CLI runtime checks (#7, #8, #9) passed"
+    else
+        fail "GitHub Mirror Web UI PHP CLI runtime checks (#7, #8, #9) failed"
+    fi
 fi
 
 if bash "$REPO_ROOT/tests/mcp-integration.test.sh"; then

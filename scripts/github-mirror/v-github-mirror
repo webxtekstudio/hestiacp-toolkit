@@ -297,13 +297,19 @@ _send_fatal_email_mirror() {
     local puser
     puser=$(_resolve_panel_notify_user 2>/dev/null || true)
     if [ -n "$puser" ]; then
-        local safe_code safe_line pbell
-        pbell=$(_read_user_panel_bell "$puser")
-        if [ "$pbell" != "off" ]; then
-            safe_code=$(html_escape "$exit_code")
-            safe_line=$(html_escape "$line")
-            _emit_panel_notification "$puser" "GitHub Mirror sync crashed" \
-                "<p><span class=\"u-text-bold\">Exit:</span> <code>${safe_code}</code> (line ${safe_line}). Check logs.</p>" "true"
+        local sched_bell_l="warnings"
+        if [ "${OPT_SCHEDULED_ONLY:-false}" = "true" ]; then
+            sched_bell_l=$(printf '%s' "${PANEL_NOTIFY_SCHEDULED:-warnings}" | tr '[:upper:]' '[:lower:]')
+        fi
+        if [ "$sched_bell_l" != "off" ]; then
+            local safe_code safe_line pbell
+            pbell=$(_read_user_panel_bell "$puser")
+            if [ "$pbell" != "off" ]; then
+                safe_code=$(html_escape "$exit_code")
+                safe_line=$(html_escape "$line")
+                _emit_panel_notification "$puser" "GitHub Mirror sync crashed" \
+                    "<p><span class=\"u-text-bold\">Exit:</span> <code>${safe_code}</code> (line ${safe_line}). Check logs.</p>" "true"
+            fi
         fi
     fi
     [ -z "$ADMIN_EMAIL" ] && return 0
@@ -389,8 +395,9 @@ log() {
     local _ts _clean
     _ts=$(date '+%Y-%m-%d %H:%M:%S')
     _clean=$(printf '%s' "$1" | tr '\r\n' '  ' | tr -d '\000-\037\177' | sed -E \
-        -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' \
-        -e 's#(Authorization:[[:space:]]*(Basic|Bearer)[[:space:]]+)[^[:space:]]+#\1***#Ig')
+        -e 's#((https?|ssh)://)[^/@[:space:]]+@#\1***@#Ig' \
+        -e 's#(Authorization:[[:space:]]*(Basic|Bearer|token)[[:space:]]+)[^[:space:]]+#\1***#Ig' \
+        -e 's#(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)#***#g')
     echo "$_ts - $_clean" >> "$LOG_FILE"
     echo "$_clean"
 }
@@ -445,7 +452,7 @@ html_escape() {
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
-    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
+    if [ "$_restore_patsub" -eq 1 ]; then shopt -s patsub_replacement; fi
     printf '%s' "$s"
 }
 
@@ -599,8 +606,9 @@ _sanitize_notice_detail() {
     local max_len="${2:-280}"
     local clean
     clean=$(printf '%s' "$raw" | tr '\r\n' '  ' | tr -d '\000-\037\177' | sed -E \
-        -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' \
-        -e 's#(Authorization:[[:space:]]*(Basic|Bearer)[[:space:]]+)[^[:space:]]+#\1***#Ig' \
+        -e 's#((https?|ssh)://)[^/@[:space:]]+@#\1***@#Ig' \
+        -e 's#(Authorization:[[:space:]]*(Basic|Bearer|token)[[:space:]]+)[^[:space:]]+#\1***#Ig' \
+        -e 's#(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)#***#g' \
         -e 's/^[[:space:]]+//; s/[[:space:]]+$//')
     printf '%s' "${clean:0:$max_len}"
 }
@@ -632,6 +640,8 @@ _dedup_panel_topic() {
     [ -f "$nfile" ] && [ ! -L "$nfile" ] || return 0
     [ -x "$h_root/bin/v-delete-user-notification" ] || return 0
     local esc_topic nids nid
+    topic=$(printf '%s' "$topic" | tr -d '\r\n')
+    [ -n "$topic" ] || return 0
     esc_topic=$(printf '%s' "$topic" | sed "s/'/%quote%/g")
     nids=$(grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true)
     for nid in $nids; do
@@ -696,6 +706,15 @@ _emit_panel_notification() {
     topic="${topic:0:240}"
     notice=$(printf '%s' "$notice" | tr -d '\r\n')
     [ -n "$topic" ] && [ -n "$notice" ] || return 0
+    local notice_bytes
+    notice_bytes=$(LC_ALL=C printf '%s' "$notice" | wc -c | tr -d '[:space:]')
+    if [ "${notice_bytes:-0}" -gt 3900 ]; then
+        notice="${notice:0:3897}..."
+        notice_bytes=$(LC_ALL=C printf '%s' "$notice" | wc -c | tr -d '[:space:]')
+        if [ "${notice_bytes:-0}" -gt 4000 ]; then
+            notice="$(LC_ALL=C printf '%s' "$notice" | head -c 3897)..."
+        fi
+    fi
     if [ "$dedup_unread" = "true" ]; then
         local dedup_l
         dedup_l=$(printf '%s' "${PANEL_NOTIFY_DEDUP:-true}" | tr '[:upper:]' '[:lower:]')
@@ -711,20 +730,9 @@ _dispatch_panel_notification() {
     target_user=$(_resolve_panel_notify_user)
     [ -n "$target_user" ] || return 0
 
-    local should_notify="false"
-    local dedup_unread="false"
-    if [ -n "${OPT_NOTIFY_USER:-}" ]; then
-        local user_pref
-        user_pref=$(_read_user_panel_bell "$target_user")
-        case "$user_pref" in
-            off) should_notify="false" ;;
-            errors)
-                [ "$final_status" = "FAILED" ] || [ "$final_status" = "WARNING" ] && should_notify="true"
-                ;;
-            *) should_notify="true" ;;
-        esac
-    else
-        dedup_unread="true"
+    local user_pref should_notify="false" dedup_unread="true"
+    user_pref=$(_read_user_panel_bell "$target_user")
+    if [ "${OPT_SCHEDULED_ONLY:-false}" = "true" ]; then
         local sched_mode
         sched_mode=$(printf '%s' "${PANEL_NOTIFY_SCHEDULED:-warnings}" | tr '[:upper:]' '[:lower:]')
         case "$sched_mode" in
@@ -738,6 +746,22 @@ _dispatch_panel_notification() {
             *)
                 [ "$final_status" = "FAILED" ] || [ "$final_status" = "WARNING" ] && should_notify="true"
                 ;;
+        esac
+        if [ "$should_notify" = "true" ]; then
+            case "$user_pref" in
+                off) should_notify="false" ;;
+                errors)
+                    [ "$final_status" = "FAILED" ] || should_notify="false"
+                    ;;
+            esac
+        fi
+    else
+        case "$user_pref" in
+            off) should_notify="false" ;;
+            errors)
+                [ "$final_status" = "FAILED" ] && should_notify="true"
+                ;;
+            *) should_notify="true" ;;
         esac
     fi
 
@@ -802,13 +826,19 @@ _state_check_alert_cooldown() {
     done
 
     python3 - "$STATE_FILE" "$final_status" "$cooldown_hrs" 3<<< "$payload" << 'PYEOF' 9>&-
-import datetime, fcntl, hashlib, json, os, secrets, sys, time
+import datetime, fcntl, hashlib, json, os, re, secrets, sys, time
 
 sfile, final_status, cooldown_hrs_s = sys.argv[1:4]
 cooldown_sec = int(cooldown_hrs_s) * 3600
 with os.fdopen(3, "r", encoding="utf-8") as fh:
     raw_lines = [ln.strip() for ln in fh if ln.strip()]
-norm_lines = sorted(raw_lines[1:]) if len(raw_lines) > 1 else []
+
+def _norm_fp_line(ln):
+    ln = re.sub(r"version [0-9]{8}_[0-9]{6}", "version <ts>", ln)
+    ln = re.sub(r"in [0-9]+ day(?:\(s\)|s)?", "in <N> day(s)", ln)
+    return ln
+
+norm_lines = sorted(_norm_fp_line(ln) for ln in raw_lines[1:]) if len(raw_lines) > 1 else []
 fp = hashlib.sha256(("\n".join([final_status] + norm_lines)).encode("utf-8")).hexdigest()
 
 state_dir = os.path.dirname(sfile) or "/var/lib/hestiacp-github-mirror"
@@ -830,14 +860,31 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
             pass
     if not isinstance(data.get("mirrors"), dict):
         data["mirrors"] = {}
+    cooldowns = data.get("scheduled_alert_cooldowns")
+    if not isinstance(cooldowns, dict):
+        cooldowns = {}
+    pruned = {}
+    for k, entry in cooldowns.items():
+        if not isinstance(k, str) or not isinstance(entry, dict):
+            continue
+        try:
+            age = now_ts - int(entry.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= age < cooldown_sec:
+            pruned[k] = entry
+    if fp in pruned:
+        sys.exit(10)
     prev = data.get("last_scheduled_alert")
-    if isinstance(prev, dict) and prev.get("fingerprint") == fp:
+    if isinstance(prev, dict) and prev.get("fingerprint") == fp and not isinstance(data.get("scheduled_alert_cooldowns"), dict):
         try:
             age = now_ts - int(prev.get("ts") or 0)
         except (TypeError, ValueError):
             age = cooldown_sec + 1
         if 0 <= age < cooldown_sec:
-            sys.exit(1)
+            sys.exit(10)
+    pruned[fp] = {"ts": now_ts, "status": final_status}
+    data["scheduled_alert_cooldowns"] = pruned
     data["last_scheduled_alert"] = {"fingerprint": fp, "ts": now_ts, "status": final_status}
     data["updated_at"] = now_iso
     tmp_path = os.path.join(state_dir, f".state.tmp.{os.getpid()}.{secrets.token_hex(4)}")
@@ -869,9 +916,22 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
         sys.exit(0)
     with open(sfile, "r", encoding="utf-8") as fh:
         data = json.load(fh)
-    if not isinstance(data, dict) or "last_scheduled_alert" not in data:
+    if not isinstance(data, dict):
+        sys.exit(0)
+    mirrors = data.get("mirrors")
+    if isinstance(mirrors, dict):
+        for m in mirrors.values():
+            if not isinstance(m, dict):
+                continue
+            st = str(m.get("status") or m.get("last_status") or "").upper()
+            if st == "SYNCING":
+                st = str(m.get("pre_sync_status") or "").upper()
+            if st in ("ERROR", "FAILED", "WARNING"):
+                sys.exit(0)
+    if "last_scheduled_alert" not in data and "scheduled_alert_cooldowns" not in data:
         sys.exit(0)
     data.pop("last_scheduled_alert", None)
+    data.pop("scheduled_alert_cooldowns", None)
     data["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     tmp_path = os.path.join(state_dir, f".state.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
@@ -892,8 +952,9 @@ _summarize_git_err() {
 
     local sanitized line
     sanitized=$(printf '%s\n' "$raw" | sed -E \
-        -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' \
-        -e 's#(Authorization:[[:space:]]*(Basic|Bearer)[[:space:]]+)[^[:space:]]+#\1***#Ig')
+        -e 's#((https?|ssh)://)[^/@[:space:]]+@#\1***@#Ig' \
+        -e 's#(Authorization:[[:space:]]*(Basic|Bearer|token)[[:space:]]+)[^[:space:]]+#\1***#Ig' \
+        -e 's#(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)#***#g')
 
     line=$(printf '%s\n' "$sanitized" | grep -iE '(fatal:|error:|authentication|permission|denied|not found|could not read|requested url returned error|401|403|404)' | head -n 1 || true)
     if [ -z "$line" ]; then
@@ -919,8 +980,9 @@ log_git_output() {
     _ts=$(date '+%Y-%m-%d %H:%M:%S')
     while IFS= read -r line; do
         clean=$(printf '%s' "$line" | tr -d '\000-\010\013-\037\177' | tr '\t' ' ' | sed -E \
-            -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' \
-            -e 's#(Authorization:[[:space:]]*(Basic|Bearer)[[:space:]]+)[^[:space:]]+#\1***#Ig' \
+            -e 's#((https?|ssh)://)[^/@[:space:]]+@#\1***@#Ig' \
+            -e 's#(Authorization:[[:space:]]*(Basic|Bearer|token)[[:space:]]+)[^[:space:]]+#\1***#Ig' \
+            -e 's#(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)#***#g' \
             -e 's/^[[:space:]]+//; s/[[:space:]]+$//')
         [ -z "$clean" ] && continue
         if [ -n "$prefix" ]; then
@@ -981,7 +1043,7 @@ _is_mirror_due() {
     case "$sched" in
         cron:*)
             if command -v python3 >/dev/null 2>&1; then
-                python3 - "$sched" "$last_epoch" "$now_epoch" << 'CRONEOF'
+                python3 - "$sched" "$last_epoch" "$now_epoch" << 'CRONEOF' 9>&-
 import datetime, sys
 sched, last_ep, now_ep = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 if now_ep <= last_ep:
@@ -1856,7 +1918,7 @@ sync_zip_archive() {
     chmod 0700 "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory permissions"; rm -rf "$stage_dir"; return 1; }
     stage_git="$stage_dir/repo.git"
     stage_zip="$stage_dir/archive.zip"
-    git init --bare -q "$stage_git" || { LAST_GIT_ERR="Failed to initialize temporary bare staging repo"; rm -rf "$stage_dir"; return 1; }
+    git init --bare -q "$stage_git" 9>&- || { LAST_GIT_ERR="Failed to initialize temporary bare staging repo"; rm -rf "$stage_dir"; return 1; }
 
     local t_prefix=() arch_prefix=()
     command -v timeout >/dev/null 2>&1 && t_prefix=(timeout "${GIT_FETCH_TIMEOUT:-300}")
@@ -1928,10 +1990,10 @@ sync_zip_archive() {
         return 1
     fi
 
-    SYNC_COMMIT_SHA=$(git --git-dir="$stage_git" rev-parse 'refs/mirror/target^{commit}' 2>/dev/null || git --git-dir="$stage_git" rev-parse refs/mirror/target 2>/dev/null || true)
-    SYNC_COMMIT_SHORT=$(git --git-dir="$stage_git" log -1 --no-show-signature --format="%h" "$SYNC_COMMIT_SHA" 2>/dev/null || printf '%s' "${SYNC_COMMIT_SHA:0:7}")
-    SYNC_COMMIT_DATE=$(git --git-dir="$stage_git" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" "$SYNC_COMMIT_SHA" 2>/dev/null || true)
-    SYNC_COMMIT_MSG=$(git --git-dir="$stage_git" log -1 --no-show-signature --format="%s" "$SYNC_COMMIT_SHA" 2>/dev/null | head -c 140 || true)
+    SYNC_COMMIT_SHA=$(git --git-dir="$stage_git" rev-parse 'refs/mirror/target^{commit}' 9>&- 2>/dev/null || git --git-dir="$stage_git" rev-parse refs/mirror/target 9>&- 2>/dev/null || true)
+    SYNC_COMMIT_SHORT=$(git --git-dir="$stage_git" log -1 --no-show-signature --format="%h" "$SYNC_COMMIT_SHA" 9>&- 2>/dev/null || printf '%s' "${SYNC_COMMIT_SHA:0:7}")
+    SYNC_COMMIT_DATE=$(git --git-dir="$stage_git" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" "$SYNC_COMMIT_SHA" 9>&- 2>/dev/null || true)
+    SYNC_COMMIT_MSG=$(git --git-dir="$stage_git" log -1 --no-show-signature --format="%s" "$SYNC_COMMIT_SHA" 9>&- 2>/dev/null | head -c 140 || true)
 
     out=$("${arch_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null archive --format=zip --prefix="${slug}/" -o "$stage_zip" "$SYNC_COMMIT_SHA" 9>&- 2>&1)
     rc=$?
@@ -2945,19 +3007,23 @@ fi
 log "GitHub Mirror process finished. Status: $FINAL_STATUS"
 
 if [ "$FINAL_STATUS" = "SUCCESS" ]; then
-    log_event "$OK" "GitHub Mirror Process Completed"
+    log_event "$OK" "GitHub Mirror Process Completed" 9>&-
 elif [ "$FINAL_STATUS" = "WARNING" ]; then
-    log_event "$OK" "GitHub Mirror Process Completed with Warnings"
+    log_event "$OK" "GitHub Mirror Process Completed with Warnings" 9>&-
 else
-    log_event "$E_UPDATE" "GitHub Mirror Process Completed with Failures"
+    log_event "$E_UPDATE" "GitHub Mirror Process Completed with Failures" 9>&-
 fi
 
 ALERT_COOLDOWN_SUPPRESSED="false"
 if [ "$OPT_SCHEDULED_ONLY" = "true" ] && [ -z "$OPT_NOTIFY_USER" ] && [ "$OPT_FORCE_NOTIFY" != "true" ]; then
     if [ "$FINAL_STATUS" = "WARNING" ] || [ "$FINAL_STATUS" = "FAILED" ]; then
-        if ! _state_check_alert_cooldown "$FINAL_STATUS"; then
+        rc=0
+        _state_check_alert_cooldown "$FINAL_STATUS" || rc=$?
+        if [ "$rc" -eq 10 ]; then
             ALERT_COOLDOWN_SUPPRESSED="true"
             log "Suppressing duplicate scheduled alert (identical $FINAL_STATUS state within ${ALERT_COOLDOWN_HOURS:-24}h cooldown)."
+        elif [ "$rc" -ne 0 ]; then
+            log "Warning: alert cooldown check failed (exit $rc); proceeding with alert delivery."
         fi
     elif [ "$FINAL_STATUS" = "SUCCESS" ]; then
         _state_clear_alert_cooldown || true

@@ -13,7 +13,9 @@ html_escape() {
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
-    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
+    if [ "$_restore_patsub" -eq 1 ]; then
+        shopt -s patsub_replacement
+    fi
     printf '%s' "$s"
 }
 
@@ -47,11 +49,11 @@ fi
 MAIL_FROM_NAME=$(printf '%s' "${MAIL_FROM_NAME:-HestiaCP Backup}" | tr -d '\r\n')
 
 # Check for errors in the log
-if grep -qE "Error:|Failed|failed|command not found" "$LOG_FILE"; then
+if grep -qE "Error:|Failed|failed|command not found|Unable to|Cannot |FATAL|Fatal:" "$LOG_FILE"; then
     STATUS="FAILED"
     STATUS_COLOR="#F44336"
     STATUS_TEXT="[!] ERRORS DETECTED"
-elif grep -qEi "repairing|corrupt|warning" "$LOG_FILE"; then
+elif grep -qEi "(-- DB Auto-Repair|mysqlcheck|mariadb-check|mysqlrepair|repairing table|is marked as crashed|corrupt(ed)? table|auto-repair|^[[:space:]]*warning[[:space:]]*:)" "$LOG_FILE"; then
     STATUS="WARNING"
     STATUS_COLOR="#FFB300"
     STATUS_TEXT="[!] DB AUTO-REPAIRED"
@@ -167,7 +169,7 @@ echo "--$BOUNDARY--"
 ) > "$TEMP_MAIL"
 
 # Send via direct Exim/Sendmail to preserve MIME headers
-cat "$TEMP_MAIL" | "$SENDMAIL_BIN" -f "$MAIL_FROM" -t 2>/dev/null
+cat "$TEMP_MAIL" | "$SENDMAIL_BIN" -f "$MAIL_FROM" -t 9>&- 2>/dev/null
 
 rm -f "$TEMP_MAIL" 2>/dev/null
 exit 0
