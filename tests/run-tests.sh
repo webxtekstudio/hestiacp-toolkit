@@ -1691,7 +1691,7 @@ try:
     assert 'id="gm-picker-profile"' in tpl and 'id="gm-ignore-profile"' in tpl and 'id="gm-input-profile"' in tpl
     assert 'id="gm-uq-list"' in tpl and 'id="gm-set-max-accounts"' in tpl and 'id="gm-pat-profile"' in tpl
     assert 'id="gm-users-datalist"' in tpl and 'list="gm-users-datalist"' in tpl and '<select class="form-select" name="uq_user[]">' not in tpl
-    assert 'id="gm-account-filter-search"' in tpl and 'id="gm-pat-create-only"' in tpl and 'name="field" value="all"' in tpl
+    assert 'id="gm-account-filter-search"' in tpl and 'id="gm-pat-create-only"' in tpl and 'name="field" value="all"' in tpl and '.gm-account-option[hidden]' in tpl
     assert '"--max-user-accounts"' in idx and '"--user-quotas-json"' in idx and '"--profile"' in idx and '"--create-only"' in idx
     assert "v-list-web-domains" not in idx
     ts_block = ctl_src.split("def cmd_token_set", 1)[1].split("def cmd_token_test", 1)[0]

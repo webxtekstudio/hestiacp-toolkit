@@ -637,7 +637,8 @@ dialog.modal.gm-modal.gm-theme-light {
 }
 .gm-account-filter-clear[hidden],
 .gm-account-filter-menu[hidden],
-.gm-account-filter-empty[hidden] {
+.gm-account-filter-empty[hidden],
+.gm-account-option[hidden] {
 	display: none !important;
 }
 .gm-account-filter-menu {
@@ -691,7 +692,8 @@ dialog.modal.gm-modal.gm-theme-light {
 	cursor: pointer;
 }
 .gm-account-option:hover,
-.gm-account-option:focus-visible {
+.gm-account-option:focus-visible,
+.gm-account-option.is-focused {
 	background: rgba(79, 171, 233, 0.12);
 	color: var(--color-text-link, #4fabe9);
 	outline: none;
@@ -2487,17 +2489,43 @@ document.addEventListener('DOMContentLoaded', function () {
 		filterBtn.setAttribute('aria-expanded', 'false');
 	}
 
+	function getVisibleAccountOptions() {
+		if (!filterMenu) return [];
+		return Array.prototype.filter.call(
+			filterMenu.querySelectorAll('.gm-account-option'),
+			function (opt) { return !opt.hidden; }
+		);
+	}
+
+	function setFocusedAccountOption(targetOpt) {
+		if (!filterMenu) return;
+		filterMenu.querySelectorAll('.gm-account-option.is-focused').forEach(function (o) {
+			o.classList.remove('is-focused');
+		});
+		if (targetOpt && !targetOpt.hidden) {
+			targetOpt.classList.add('is-focused');
+			if (typeof targetOpt.scrollIntoView === 'function') {
+				targetOpt.scrollIntoView({ block: 'nearest' });
+			}
+		}
+	}
+
 	function filterAccountOptions(query) {
 		if (!filterMenu) return;
 		var q = String(query || '').toLowerCase().trim();
 		var matched = 0;
+		var firstMatch = null;
 		filterMenu.querySelectorAll('.gm-account-option').forEach(function (opt) {
 			var acc = (opt.getAttribute('data-account') || '').toLowerCase();
 			var lbl = (opt.getAttribute('data-account-label') || '').toLowerCase();
-			var show = (!q || acc === '' || acc.indexOf(q) !== -1 || lbl.indexOf(q) !== -1);
+			var show = acc === '' ? (q === '') : (!q || acc.indexOf(q) !== -1 || lbl.indexOf(q) !== -1);
 			opt.hidden = !show;
-			if (show && acc !== '') matched++;
+			if (show && acc !== '') {
+				matched++;
+				if (!firstMatch) firstMatch = opt;
+			}
 		});
+		setFocusedAccountOption(q ? firstMatch : null);
 		if (filterEmpty) {
 			filterEmpty.hidden = !(q && matched === 0);
 		}
@@ -2563,6 +2591,23 @@ document.addEventListener('DOMContentLoaded', function () {
 					evt.preventDefault();
 					closeAccountMenu();
 					filterBtn.focus();
+				} else if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp') {
+					evt.preventDefault();
+					var visOpts = getVisibleAccountOptions();
+					if (!visOpts.length) return;
+					var curFocused = filterMenu.querySelector('.gm-account-option.is-focused');
+					var idx = visOpts.indexOf(curFocused);
+					var nextIdx = evt.key === 'ArrowDown'
+						? (idx + 1) % visOpts.length
+						: (idx <= 0 ? visOpts.length - 1 : idx - 1);
+					setFocusedAccountOption(visOpts[nextIdx]);
+				} else if (evt.key === 'Enter') {
+					var vis = getVisibleAccountOptions();
+					if (!vis.length) return;
+					evt.preventDefault();
+					var chosen = filterMenu.querySelector('.gm-account-option.is-focused');
+					if (!chosen || chosen.hidden) chosen = vis[0];
+					chosen.click();
 				}
 			});
 		}
