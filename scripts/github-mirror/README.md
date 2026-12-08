@@ -8,10 +8,10 @@ Zero-trust pull-only Git repository mirroring with a native **Backups -> GitHub 
 
 GitHub is a collaboration platform, not an immutable backup vault. Account lockouts, compromised tokens, accidental `git push --force`, or repository deletions can wipe remote history in seconds.
 
-By mirroring repositories pull-only into the exclusive per-account `/home/<user>/git/<repo>` directory (outside `web/` and PHP-FPM `open_basedir`):
-1. **Incremental & Immutable Off-Site Code Backups:** Every scheduled HestiaCP backup (`v-backup-users`, Restic incremental snapshots, and Backblaze B2 archives) automatically includes your latest source code as `User Directory: git` alongside databases, web files, and mail.
-2. **Block-Level Deduplication:** Because mirrors stay synced daily (default `daily`) without duplicating credentials or `public_html` files, Restic deduplicates unchanged Git objects efficiently.
-3. **Zero Exposure to Web Roots:** Repositories live exclusively inside `/home/<user>/git/<repo>` (`0700 <user>:<user>`), outside all `web/` and PHP-FPM `open_basedir` trees.
+By mirroring repositories pull-only into `/home/<user>/git/<repo>.zip` (exclusive per-account `0700` folder outside `web/` and PHP-FPM `open_basedir`):
+1. **Incremental & Immutable Off-Site Code Backups:** Every scheduled HestiaCP backup (`v-backup-users`, Restic incremental snapshots, and Backblaze B2 archives) includes your latest source code snapshots cleanly as `0600` `.zip` archives alongside databases, web files, and mail.
+2. **Inert Single-File Storage:** Zero unpacked `.php`, `.sh`, `.js`, or symlink files are ever written onto tenant disks; only verified `.zip` archives live in `/home/<user>/git/`.
+3. **Skip Unchanged Commits:** In `overwrite` mode, `v-github-mirror` compares `git ls-remote` against the commit SHA embedded in the local `.zip` comment and skips redundant downloads when nothing changed.
 
 ---
 
@@ -73,7 +73,7 @@ Open **Backups -> GitHub Mirrors** in the HestiaCP panel to:
 1. **Inspect all mirrors sorted and searchable** by user, repository, status (`OK`, `WARNING`, `ERROR`, `SYNCING`, `PENDING`), last commit SHA/date, schedule, disk usage, and unified `Per page: 10 / 25 / 50 / 100 / All` pagination.
 2. **Add Repositories via Live GitHub Search:** Click **Add Mirror** to load your accessible GitHub repositories in real time (`?ajax=repos`), search by name/description, filter out archived/forked/already-mirrored repos, and click any repository to auto-fill its URL, default branch, and private `git/<slug>` destination.
 3. **Assign to Any User (Admin) or Manage Own Repos (User):** Admins assign repos to any HestiaCP account (`Admin Managed`), while users manage only their own `User Managed` repos.
-4. **Sync On Demand, Download `.tar.gz`, & Inspect/Download Logs:** Trigger asynchronous background pulls (`Sync Now`, bulk `Sync`, `Sync All`) with live polling, download a full mirror archive (`.tar.gz`, including `.git` history) with one click (`?ajax=download`), run on-demand **Audit Drift**, and view or download scoped execution logs (`?ajax=logs&download=1`).
+4. **Sync On Demand, Download `.zip`, & Inspect/Download Logs:** Trigger asynchronous background pulls (`Sync Now`, bulk `Sync`, `Sync All`) with live polling, download the inert `.zip` archive with one click (`?ajax=download`), run on-demand **Audit Drift**, and view or download scoped execution logs (`?ajax=logs&download=1`).
 5. **Manage Encrypted Keys, Custom Cron & Settings:** Store/test/rotate PATs (and optional SSH deploy keys for `git@`/`ssh://` remotes) in the **Vault** modal, configure global or per-mirror schedules (including 5-field **Custom cron...**), and click inline `i` info popovers for field help.
 
 ---
@@ -101,13 +101,12 @@ v-github-mirror-ctl repos --json --refresh
 v-github-mirror-ctl token-set --scope admin < /path/to/token
 v-github-mirror-ctl vault-migrate
 v-github-mirror-ctl sync --id <mirror_id> --async
-v-github-mirror-ctl export --id <mirror_id> > mirror.tar.gz
+v-github-mirror-ctl export --id <mirror_id> > mirror.zip
 ```
 
 ---
 
 ## Zero-Trust Security Model
-1. **Pull-Only Root Staging:** Network `git ls-remote`, `git fetch`, and `git clone --bare` run strictly as `root` inside `/var/lib/hestiacp-github-mirror`, with credentials injected transiently via `GIT_CONFIG_VALUE_0` HTTP headers (or ephemeral `0600` stage SSH key cleaned immediately on exit).
-2. **Offline Tenant Repositories:** Local fetches/resets inside `/home/<user>/...` run as the unprivileged HestiaCP user with `protocol.allow=never`, `GIT_SSH_COMMAND=/bin/false`, `core.hooksPath=/dev/null`, `core.symlinks=false`, and `core.fileMode=false`.
-3. **Sanitized `.git/config` (`0700`):** Before and after every local git operation, `_sanitize_user_git_repo` atomically rewrites `.git/config` using `O_NOFOLLOW` file descriptors, setting `symlinks = false` and `filemode = false` while stripping all remote URLs, credentials, hooks, filters, and `fsmonitor` directives.
-4. **Non-Executable Working Tree (`& ~0o7111`):** After every clone or hard reset, `_harden_mirror_working_tree` uses descriptor-pinned `O_NOFOLLOW` traversal to strip execute and special mode bits (`0o7111`) from regular files inside the mirror directory (including `.git/hooks/*.sample`) without following symlinks or modifying parent directories.
+1. **Pull-Only Root Staging:** Network `git ls-remote` and `git fetch --no-tags --depth 1` run strictly as `root` inside `/var/lib/hestiacp-github-mirror`, with credentials injected transiently via `GIT_CONFIG_VALUE_0` HTTP headers (or ephemeral `0600` stage SSH key cleaned immediately on exit) and `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.symlinks=false`.
+2. **Inert `.zip` Archive Publishing (`0600`):** `git archive --format=zip` builds the archive directly from Git's object store inside root staging without ever checking out unpacked files. After `zipfile.testzip()` CRC validation, `_install_zip_atomic` writes `/home/<user>/git/<repo>.zip` (or `<repo>_YYYYMMDD_HHMMSS.zip`) atomically using descriptor-pinned `O_NOFOLLOW` calls (`0600 <user>:<user>`).
+3. **Zero Unpacked Files on Tenant Disks:** No executable scripts, PHP files, `.git/hooks`, or symlinks exist anywhere inside `/home/<user>/git/`, keeping mirrors completely inert on disk while preserving original repository modes inside the `.zip` archive.

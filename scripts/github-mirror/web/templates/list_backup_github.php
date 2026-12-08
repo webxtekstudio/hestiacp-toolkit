@@ -546,7 +546,7 @@ dialog.modal.gm-modal.gm-theme-light {
 					<?php } ?>
 					<span class="hint gm-repo-meta">
 						<i class="fas fa-code-branch icon-dim"></i> <?= tohtml((string) ($m["branch"] ?? "main")) ?>
-						&middot; <?= tohtml((string) $m["dest_path"]) ?>
+						&middot; <?= tohtml((string) $m["dest_path"] . ($ret_mode === "overwrite" ? ".zip" : "_*.zip")) ?>
 						<?php if ($ret_mode !== "overwrite") { ?>
 							&middot; <?= tohtml($ret_mode) ?>
 						<?php } ?>
@@ -582,7 +582,7 @@ dialog.modal.gm-modal.gm-theme-light {
 							</li>
 						<?php } ?>
 						<li class="units-table-row-action">
-							<a class="units-table-row-action-link" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "download", "id" => (string) $m["id"], "token" => $gm_csrf])) ?>" title="<?= tohtml(_("Download .tar.gz")) ?>">
+							<a class="units-table-row-action-link" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "download", "id" => (string) $m["id"], "token" => $gm_csrf])) ?>" title="<?= tohtml(_("Download .zip")) ?>">
 								<i class="fas fa-file-arrow-down icon-lightblue"></i>
 								<span class="u-hide-desktop"><?= tohtml(_("Download")) ?></span>
 							</a>
@@ -789,8 +789,8 @@ dialog.modal.gm-modal.gm-theme-light {
 
 			<div class="gm-grid-2">
 				<div class="gm-field">
-					<label class="form-label" for="gm-input-dest-root"><?= tohtml(_("Destination Directory")) ?><?= gm_info_btn(_("Exclusive per-account directory (/home/<user>/git/<repo>, mode 0700), stored outside web/ and PHP-FPM open_basedir with symlinks disabled and non-executable files, while remaining included in HestiaCP/Restic user backups.")) ?></label>
-					<input type="text" class="form-control" id="gm-input-dest-root" value="git/<folder>" readonly tabindex="-1">
+					<label class="form-label" for="gm-input-dest-root"><?= tohtml(_("Destination Directory")) ?><?= gm_info_btn(_("Exclusive per-account directory (/home/<user>/git/<repo>.zip, mode 0600). Stored as a single inert ZIP archive outside web/ and PHP-FPM open_basedir with zero unpacked files on disk, while remaining included in HestiaCP/Restic user backups.")) ?></label>
+					<input type="text" class="form-control" id="gm-input-dest-root" value="git/<folder>.zip" readonly tabindex="-1">
 				</div>
 
 				<div class="gm-field">

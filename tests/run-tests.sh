@@ -363,8 +363,15 @@ GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
     sed -n '/^_is_mirror_due()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_load_readonly_token()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_load_scope_token()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
-    sed -n '/^_sanitize_user_git_repo()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
-    sed -n '/^_harden_mirror_working_tree()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_prepare_admin_vault_ssh_key()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^strip_https_userinfo()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^log_git_output()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_parse_ls_remote_output()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^resolve_remote_ref()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_ensure_user_top_dir()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_read_zip_commit_sha()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_install_zip_atomic()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^sync_zip_archive()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^audit_github_drift()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
 } > "$GM_FN_SCRIPT"
 
@@ -596,16 +603,13 @@ PYEOF
     fi
 
     if command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-        GM_HARDEN_DIR="$GM_TEST_DIR/wt_harden_test"
-        mkdir -p "$GM_HARDEN_DIR/src/bin" "$GM_HARDEN_DIR/home/git"
-        chmod 0755 "$GM_HARDEN_DIR/home"
-        printf '#!/bin/sh\necho pwn\n' > "$GM_HARDEN_DIR/home/outside_exec.sh"
-        chmod 0755 "$GM_HARDEN_DIR/home/outside_exec.sh"
+        GM_ZIP_DIR="$GM_TEST_DIR/zip_archive_test"
+        mkdir -p "$GM_ZIP_DIR/src/bin" "$GM_ZIP_DIR/home" "$GM_ZIP_DIR/stage"
+        chmod 0755 "$GM_ZIP_DIR/home"
 
         if bash -c "
             set -e
-            grep -q -- '-c core.symlinks=false -c core.fileMode=false' '$REPO_ROOT/scripts/github-mirror/v-github-mirror'
-            cd '$GM_HARDEN_DIR/src'
+            cd '$GM_ZIP_DIR/src'
             git init -q
             git checkout -q -b main
             printf '#!/bin/sh\necho hi\n' > bin/payload.sh
@@ -615,67 +619,65 @@ PYEOF
             ln -s /etc/passwd evil_link
             git -c user.name='Test' -c user.email='test@example.com' add evil_link bin/payload.sh README.md
             git -c user.name='Test' -c user.email='test@example.com' commit -q -m 'add test repo'
+            SRC_SHA=\$(git rev-parse HEAD)
 
-            git clone --bare -q '$GM_HARDEN_DIR/src' '$GM_HARDEN_DIR/stage.git'
-            git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c core.fileMode=false -c protocol.allow=never -c protocol.file.allow=always clone --no-local -q -b main '$GM_HARDEN_DIR/stage.git' '$GM_HARDEN_DIR/home/git/demo'
-            ln -s ../../outside_exec.sh '$GM_HARDEN_DIR/home/git/demo/escape_link'
-
+            STAGE_BASE='$GM_ZIP_DIR/stage'
+            LOG_FILE='$GM_ZIP_DIR/mirror.log'
+            GIT_NET_SSH='/bin/false'
+            REMOTE_REF=''
+            REMOTE_HEAD=''
+            LAST_GIT_ERR=''
+            SYNC_SKIPPED='false'
+            SYNC_COMMIT_SHA=''
+            SYNC_COMMIT_SHORT=''
+            SYNC_COMMIT_DATE=''
+            SYNC_COMMIT_MSG=''
             source '$GM_FN_SCRIPT'
+            _load_scope_token() { return 1; }
+            _prepare_admin_vault_ssh_key() { return 1; }
+            log() { :; }
+
             curr_user=\$(id -un)
-            _sanitize_user_git_repo '$GM_HARDEN_DIR/home' 'git/demo' \"\$curr_user\" 'main'
-            _harden_mirror_working_tree '$GM_HARDEN_DIR/home' 'git/demo' \"\$curr_user\"
-        " && python3 - "$GM_HARDEN_DIR" "$REPO_ROOT/scripts/github-mirror/v-github-mirror" << 'PYEOF'
-import os, stat, sys
+            curr_group=\$(id -gn)
+            _ensure_user_top_dir '$GM_ZIP_DIR/home' 'git/demo' \"\$curr_user\"
+            sync_zip_archive \"\$curr_user\" \"\$curr_group\" '$GM_ZIP_DIR/home' \"file://$GM_ZIP_DIR/src\" 'main' 'git/demo.zip' 'demo' 'admin' 'true'
+            [ \"\$SYNC_SKIPPED\" = 'false' ]
+            [ \"\$SYNC_COMMIT_SHA\" = \"\$SRC_SHA\" ]
 
-hdir, script_path = sys.argv[1:3]
-dest = os.path.join(hdir, "home", "git", "demo")
+            read_sha=\$(_read_zip_commit_sha '$GM_ZIP_DIR/home/git/demo.zip')
+            [ \"\$read_sha\" = \"\$SRC_SHA\" ]
 
-with open(script_path, "r", encoding="utf-8") as fh:
-    src = fh.read()
-for fn_name in ("_run_user_git", "_run_user_local_fetch_or_clone"):
-    marker = fn_name + "()"
-    idx = src.index(marker)
-    block = src[idx:src.index("\n}", idx)]
-    assert "-c core.symlinks=false" in block, f"Missing core.symlinks=false in {fn_name}"
-    assert "-c core.fileMode=false" in block, f"Missing core.fileMode=false in {fn_name}"
+            sync_zip_archive \"\$curr_user\" \"\$curr_group\" '$GM_ZIP_DIR/home' \"file://$GM_ZIP_DIR/src\" 'main' 'git/demo.zip' 'demo' 'admin' 'true'
+            [ \"\$SYNC_SKIPPED\" = 'true' ]
+        " && python3 - "$GM_ZIP_DIR" << 'PYEOF'
+import os, stat, subprocess, sys, zipfile
 
-evil = os.path.join(dest, "evil_link")
-assert not os.path.islink(evil), "evil_link must not be a symlink when core.symlinks=false"
-evil_st = os.lstat(evil)
-assert stat.S_ISREG(evil_st.st_mode), "evil_link must be checked out as a regular file"
-assert (stat.S_IMODE(evil_st.st_mode) & 0o7111) == 0, "evil_link must not have +x/special bits"
-with open(evil, "r", encoding="utf-8") as fh:
-    assert fh.read() == "/etc/passwd"
+zdir = sys.argv[1]
+home_dir = os.path.join(zdir, "home")
+git_dir = os.path.join(home_dir, "git")
+zip_path = os.path.join(git_dir, "demo.zip")
 
-payload = os.path.join(dest, "bin", "payload.sh")
-p_mode = stat.S_IMODE(os.lstat(payload).st_mode)
-assert (p_mode & 0o7111) == 0, f"payload.sh kept execute/special bits: {oct(p_mode)}"
-assert (p_mode & 0o400) == 0o400, f"payload.sh lost read bit: {oct(p_mode)}"
+assert stat.S_IMODE(os.lstat(home_dir).st_mode) == 0o755
+assert stat.S_IMODE(os.lstat(git_dir).st_mode) == 0o700
+assert os.listdir(git_dir) == ["demo.zip"], f"Unexpected files in git dir: {os.listdir(git_dir)}"
 
-bin_mode = stat.S_IMODE(os.lstat(os.path.join(dest, "bin")).st_mode)
-assert (bin_mode & 0o700) == 0o700, f"bin directory not traversable: {oct(bin_mode)}"
+st = os.lstat(zip_path)
+assert stat.S_ISREG(st.st_mode)
+assert stat.S_IMODE(st.st_mode) == 0o600
 
-with open(os.path.join(dest, ".git", "config"), "r", encoding="utf-8") as fh:
-    cfg = fh.read()
-assert "symlinks = false" in cfg, "Missing symlinks = false in .git/config"
-assert "filemode = false" in cfg, "Missing filemode = false in .git/config"
-
-hooks_dir = os.path.join(dest, ".git", "hooks")
-if os.path.isdir(hooks_dir):
-    for name in os.listdir(hooks_dir):
-        hp = os.path.join(hooks_dir, name)
-        hst = os.lstat(hp)
-        if stat.S_ISREG(hst.st_mode):
-            assert (stat.S_IMODE(hst.st_mode) & 0o7111) == 0, f"Hook file kept +x: {hp}"
-
-outside = os.path.join(hdir, "home", "outside_exec.sh")
-assert stat.S_IMODE(os.lstat(outside).st_mode) == 0o755, "Symlink target outside repo was modified!"
-assert stat.S_IMODE(os.lstat(os.path.join(hdir, "home")).st_mode) == 0o755, "Parent home mode modified!"
+expected_sha = subprocess.check_output(["git", "-C", os.path.join(zdir, "src"), "rev-parse", "HEAD"], text=True).strip()
+with zipfile.ZipFile(zip_path, "r") as zf:
+    assert zf.testzip() is None
+    names = set(zf.namelist())
+    assert "demo/README.md" in names
+    assert "demo/bin/payload.sh" in names
+    assert "demo/evil_link" in names
+    assert zf.comment.decode("ascii").strip() == expected_sha
 PYEOF
         then
-            pass "v-github-mirror disables symlinks and strips +x bits safely without following symlinks"
+            pass "v-github-mirror creates inert 0600 .zip archives, leaves zero unpacked files, and skips unchanged commits"
         else
-            fail "v-github-mirror working-tree hardening regression test failed"
+            fail "v-github-mirror ZIP archive creation/skip test failed"
         fi
     fi
 
@@ -814,6 +816,13 @@ assert m[\"managed_by\"] == \"admin\" and m[\"can_edit\"] is False and m[\"can_d
                 # User1 can add own mirror exclusively into git/<repo>
                 u1_add=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/ok-repo.git --branch main --dest git/ok-repo --schedule daily)
                 u1_id=$(printf "%s" "$u1_add" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
+
+                # Export streams inert .zip bytes and enforces ownership
+                mkdir -p "'"$GM_CTL_DIR"'/home/user1/git"
+                python3 -c "import zipfile; zf = zipfile.ZipFile(\"'"$GM_CTL_DIR"'/home/user1/git/admin-repo.zip\", \"w\"); zf.writestr(\"admin-repo/README.md\", \"hi\"); zf.close()"
+                "$CTL" export --actor admin --id "$admin_id" > "'"$GM_CTL_DIR"'/exported.zip"
+                python3 -c "import zipfile; zf = zipfile.ZipFile(\"'"$GM_CTL_DIR"'/exported.zip\", \"r\"); assert zf.testzip() is None and \"admin-repo/README.md\" in zf.namelist()"
+                ! "$CTL" export --actor user2 --id "$admin_id" >/dev/null 2>&1
 
                 # Logs are strictly scoped to user1
                 u1_logs=$("$CTL" logs --actor user1)

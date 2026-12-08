@@ -82,7 +82,7 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		if ($safe_name === "") {
 			$safe_name = "mirror-" . $raw_id;
 		}
-		$filename = $safe_name . "-" . gmdate("Ymd") . ".tar.gz";
+		$filename = $safe_name . "-" . gmdate("Ymd") . ".zip";
 
 		$cmd = ["/usr/bin/sudo", "/usr/local/hestia/bin/v-github-mirror-ctl", "export", "--actor", $gm_actor, "--id", $raw_id];
 		$descriptors = [0 => ["pipe", "r"], 1 => ["pipe", "w"], 2 => ["pipe", "w"]];
@@ -114,7 +114,7 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 			ob_end_clean();
 		}
 		@set_time_limit(0);
-		header("Content-Type: application/gzip");
+		header("Content-Type: application/zip");
 		header("X-Content-Type-Options: nosniff");
 		header('Content-Disposition: attachment; filename="' . $filename . '"');
 		echo $first;

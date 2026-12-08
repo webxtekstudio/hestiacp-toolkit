@@ -442,17 +442,6 @@ strip_https_userinfo() {
     printf '%s' "$1" | sed -E 's#(https?://)[^/@]+@#\1#'
 }
 
-_scrub_stage_bare_repo() {
-    local stage_git="$1"
-    rm -f "$stage_git/FETCH_HEAD" "$stage_git/ORIG_HEAD" 2>/dev/null || true
-    cat > "$stage_git/config" << 'EOF_BARE_CFG' || return 1
-[core]
-	repositoryformatversion = 0
-	filemode = true
-	bare = true
-EOF_BARE_CFG
-}
-
 log_git_output() {
     local out="$1"
     [ -z "$out" ] && return 0
@@ -947,44 +936,6 @@ _run_root_git_net() {
     git "$@" "$repo_url" 9>&-
 }
 
-# Execute offline local git as target HestiaCP user with sanitized env, closed lock FD,
-# and zero access to ~/.gitconfig, /etc/gitconfig, hooks, fsmonitor, symlinks, fileMode, or network.
-_run_user_git() {
-    local user="$1"
-    shift
-    runuser -u "$user" -- env -i \
-        PATH="/usr/local/bin:/usr/bin:/bin" \
-        HOME="/nonexistent" \
-        GIT_CONFIG_NOSYSTEM=1 \
-        GIT_CONFIG_GLOBAL=/dev/null \
-        GIT_TERMINAL_PROMPT=0 \
-        GIT_SSH_COMMAND=/bin/false \
-        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c core.fileMode=false -c protocol.allow=never "$@" 9>&-
-}
-
-_write_stage_gitconfig() {
-    local cfg_path="$1"
-    local stage_git="$2"
-    local user_group="$3"
-    printf '[safe]\n\tdirectory = %s\n' "$stage_git" > "$cfg_path" || return 1
-    chown "root:$user_group" "$cfg_path" || return 1
-    chmod 0640 "$cfg_path" || return 1
-}
-
-_run_user_local_fetch_or_clone() {
-    local user="$1"
-    local global_cfg="$2"
-    shift 2
-    runuser -u "$user" -- env -i \
-        PATH="/usr/local/bin:/usr/bin:/bin" \
-        HOME="/nonexistent" \
-        GIT_CONFIG_NOSYSTEM=1 \
-        GIT_CONFIG_GLOBAL="${global_cfg:-/dev/null}" \
-        GIT_TERMINAL_PROMPT=0 \
-        GIT_SSH_COMMAND=/bin/false \
-        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c core.fileMode=false -c protocol.allow=never -c protocol.file.allow=always "$@" 9>&-
-}
-
 _parse_ls_remote_output() {
     local out="$1"
     local branch="$2"
@@ -1112,326 +1063,167 @@ finally:
 PYEOF
 }
 
-# Descriptor-pinned O_NOFOLLOW sanitizer for tenant mirror repositories:
-# - Replaces .git/config atomically with a minimal offline config (zero remote URLs,
-#   zero fsmonitor/sshCommand/filter/hooks directives) BEFORE and AFTER local git runs.
-# - Locks the mirror directory permissions to 0700 (owner-only, compatible with HestiaCP
-#   v-backup-user and v-restore-user while completely inert/offline).
-_sanitize_user_git_repo() {
-    local user_home="$1"
-    local dest_rel="$2"
-    local user="$3"
-    local branch="$4"
-    local target_uid target_gid
-    target_uid=$(id -u "$user" 2>/dev/null) || return 1
-    target_gid=$(id -g "$user" 2>/dev/null) || return 1
+SYNC_SKIPPED="false"
+SYNC_COMMIT_SHA=""
+SYNC_COMMIT_SHORT=""
+SYNC_COMMIT_DATE=""
+SYNC_COMMIT_MSG=""
 
-    python3 - "$user_home" "$dest_rel" "$target_uid" "$target_gid" "$branch" << 'PYEOF' 9>&- 2>/dev/null
+# Read the embedded 40-char commit SHA from a local mirror .zip comment without following symlinks.
+_read_zip_commit_sha() {
+    local zip_path="$1"
+    [ -e "$zip_path" ] && [ ! -L "$zip_path" ] || return 1
+    python3 - "$zip_path" << 'PYEOF' 9>&- 2>/dev/null
 import os
 import re
 import stat
 import sys
+import zipfile
 
-user_home, dest_rel, uid_s, gid_s, branch = sys.argv[1:6]
-uid, gid = int(uid_s), int(gid_s)
-
-if not re.match(r"^[A-Za-z0-9._/-]+$", branch) or ".." in branch:
-    branch = "main"
-
-parts = [p for p in dest_rel.split("/") if p]
-if not parts or any(p in (".", "..") for p in parts):
-    sys.exit(1)
-
-cur_fd = os.open(user_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+zpath = sys.argv[1]
+fd = os.open(zpath, os.O_RDONLY | os.O_NOFOLLOW)
+fh = None
 try:
-    for part in parts:
-        nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-        os.close(cur_fd)
-        cur_fd = nxt_fd
-
-    st_root = os.fstat(cur_fd)
-    if not stat.S_ISDIR(st_root.st_mode):
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
         sys.exit(1)
-    os.fchmod(cur_fd, 0o700)
-
-    git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-    try:
-        os.fchmod(git_fd, 0o700)
-        clean_cfg = (
-            "[core]\n"
-            "\trepositoryformatversion = 0\n"
-            "\tfilemode = false\n"
-            "\tbare = false\n"
-            "\tlogallrefupdates = true\n"
-            "\tsymlinks = false\n"
-            f'[branch "{branch}"]\n'
-            f"\tmerge = refs/heads/{branch}\n"
-        ).encode("utf-8")
-
-        tmp_name = f".config.clean.{os.getpid()}"
+    fh = os.fdopen(fd, "rb")
+    with zipfile.ZipFile(fh, "r") as zf:
+        cmt = (zf.comment or b"").decode("ascii", errors="ignore").strip().lower()
+        if re.match(r"^[0-9a-f]{40}$", cmt):
+            print(cmt)
+            sys.exit(0)
+    sys.exit(1)
+except Exception:
+    if fh is None:
         try:
-            os.unlink(tmp_name, dir_fd=git_fd)
-        except FileNotFoundError:
+            os.close(fd)
+        except OSError:
             pass
-
-        tfd = os.open(
-            tmp_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=git_fd,
-        )
-        try:
-            os.write(tfd, clean_cfg)
-            os.fchown(tfd, uid, gid)
-            os.fchmod(tfd, 0o600)
-        finally:
-            os.close(tfd)
-
-        os.replace(tmp_name, "config", src_dir_fd=git_fd, dst_dir_fd=git_fd)
-
-        # Remove .git/info/attributes if present so no custom smudge/clean filter attributes apply
-        try:
-            info_fd = os.open("info", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=git_fd)
-            try:
-                os.unlink("attributes", dir_fd=info_fd)
-            except FileNotFoundError:
-                pass
-            finally:
-                os.close(info_fd)
-        except FileNotFoundError:
-            pass
-    finally:
-        os.close(git_fd)
+    sys.exit(1)
 finally:
-    os.close(cur_fd)
+    if fh is not None:
+        fh.close()
 PYEOF
 }
 
-# Descriptor-pinned O_NOFOLLOW working-tree hardener:
-# Strips execute and special mode bits (u/g/o +x, suid, sgid, sticky) from regular files
-# inside the mirror directory without ever following symlinks or touching parent dirs.
-_harden_mirror_working_tree() {
+# Descriptor-pinned O_NOFOLLOW atomic publisher for inert mirror .zip archives (0600 <user>:<group>).
+_install_zip_atomic() {
     local user_home="$1"
-    local dest_rel="$2"
-    local user="$3"
-    local target_uid
-    target_uid=$(id -u "$user" 2>/dev/null) || return 1
-
-    python3 - "$user_home" "$dest_rel" "$target_uid" << 'PYEOF' 9>&- 2>/dev/null
-import os
-import stat
-import sys
-
-user_home, dest_rel, uid_s = sys.argv[1:4]
-uid = int(uid_s)
-SKIP_TOP = {"logs", "stats", "document_errors"}
-
-parts = [p for p in dest_rel.split("/") if p]
-if not parts or any(p in (".", "..") for p in parts):
-    sys.exit(1)
-
-cur_fd = os.open(user_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-try:
-    for part in parts:
-        nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-        os.close(cur_fd)
-        cur_fd = nxt_fd
-
-    st_root = os.fstat(cur_fd)
-    if not stat.S_ISDIR(st_root.st_mode):
-        sys.exit(1)
-
-    def walk_fd(dfd, top=False):
-        with os.scandir(dfd) as it:
-            for entry in it:
-                if top and entry.name in SKIP_TOP:
-                    continue
-                try:
-                    est = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISLNK(est.st_mode):
-                    continue
-                if stat.S_ISDIR(est.st_mode):
-                    try:
-                        cfd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
-                    except OSError:
-                        continue
-                    try:
-                        cst = os.fstat(cfd)
-                        if cst.st_uid != uid:
-                            continue
-                        dmode = stat.S_IMODE(cst.st_mode)
-                        if (dmode & 0o6000) != 0:
-                            try:
-                                os.fchmod(cfd, dmode & ~0o6000)
-                            except OSError:
-                                pass
-                        walk_fd(cfd, False)
-                    finally:
-                        os.close(cfd)
-                elif stat.S_ISREG(est.st_mode):
-                    if est.st_uid != uid or (stat.S_IMODE(est.st_mode) & 0o7111) == 0:
-                        continue
-                    try:
-                        ffd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
-                    except OSError:
-                        continue
-                    try:
-                        fst = os.fstat(ffd)
-                        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != uid:
-                            continue
-                        fmode = stat.S_IMODE(fst.st_mode)
-                        new_mode = fmode & ~0o7111
-                        if new_mode != fmode:
-                            os.fchmod(ffd, new_mode)
-                    except OSError:
-                        pass
-                    finally:
-                        os.close(ffd)
-
-    walk_fd(cur_fd, True)
-finally:
-    os.close(cur_fd)
-PYEOF
-}
-
-# Descriptor-pinned O_NOFOLLOW legacy repair for repos previously cloned as root (UID 0).
-# Rejects any intermediate symlink and never touches HestiaCP root-protected domain dirs.
-_repair_legacy_root_repo_ownership() {
-    local user_home="$1"
-    local dest_rel="$2"
-    local user="$3"
+    local zip_rel="$2"
+    local stage_zip="$3"
+    local user="$4"
     local target_uid target_gid
     target_uid=$(id -u "$user" 2>/dev/null) || return 1
     target_gid=$(id -g "$user" 2>/dev/null) || return 1
 
-    python3 - "$user_home" "$dest_rel" "$target_uid" "$target_gid" << 'PYEOF' 9>&- 2>/dev/null
+    python3 - "$user_home" "$zip_rel" "$stage_zip" "$target_uid" "$target_gid" << 'PYEOF' 9>&- 2>/dev/null
 import os
+import secrets
 import stat
 import sys
 
-user_home, dest_rel, uid_s, gid_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+user_home, zip_rel, stage_zip, uid_s, gid_s = sys.argv[1:6]
 uid, gid = int(uid_s), int(gid_s)
-SKIP_TOP = {"logs", "stats", "document_errors"}
 
-parts = [p for p in dest_rel.split("/") if p]
-if not parts or any(p in (".", "..") for p in parts):
+parts = [p for p in zip_rel.split("/") if p]
+if len(parts) != 2 or parts[0] != "git" or not parts[1].endswith(".zip") or any(p in (".", "..") for p in parts):
     sys.exit(1)
 
-cur_fd = os.open(user_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+zip_name = parts[1]
+home_fd = os.open(user_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
-    for part in parts:
-        nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-        os.close(cur_fd)
-        cur_fd = nxt_fd
+    git_fd = os.open("git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
+    try:
+        try:
+            est = os.stat(zip_name, dir_fd=git_fd, follow_symlinks=False)
+            if stat.S_ISDIR(est.st_mode):
+                sys.exit(1)
+        except FileNotFoundError:
+            pass
 
-    git_st = os.stat(".git", dir_fd=cur_fd, follow_symlinks=False)
-    if not stat.S_ISDIR(git_st.st_mode) or git_st.st_uid != 0:
-        sys.exit(0)
-
-    if os.fstat(cur_fd).st_uid == 0:
-        os.fchown(cur_fd, uid, gid)
-
-    def walk_fd(dfd, top=False):
-        with os.scandir(dfd) as it:
-            for entry in it:
-                if top and entry.name in SKIP_TOP:
-                    continue
+        tmp_name = f".{zip_name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=git_fd)
+        try:
+            with open(stage_zip, "rb") as src:
+                while True:
+                    chunk = src.read(1048576)
+                    if not chunk:
+                        break
+                    mv = memoryview(chunk)
+                    sent = 0
+                    while sent < len(chunk):
+                        sent += os.write(tfd, mv[sent:])
+            os.fchown(tfd, uid, gid)
+            os.fchmod(tfd, 0o600)
+            os.fsync(tfd)
+            os.close(tfd)
+            tfd = -1
+            os.replace(tmp_name, zip_name, src_dir_fd=git_fd, dst_dir_fd=git_fd)
+        except Exception:
+            if tfd >= 0:
                 try:
-                    est = entry.stat(follow_symlinks=False)
+                    os.close(tfd)
                 except OSError:
-                    continue
-                if stat.S_ISLNK(est.st_mode):
-                    if est.st_uid == 0:
-                        try:
-                            os.chown(entry.name, uid, gid, dir_fd=dfd, follow_symlinks=False)
-                        except OSError:
-                            pass
-                elif stat.S_ISDIR(est.st_mode):
-                    try:
-                        cfd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
-                    except OSError:
-                        continue
-                    try:
-                        if os.fstat(cfd).st_uid == 0:
-                            os.fchown(cfd, uid, gid)
-                        walk_fd(cfd, False)
-                    finally:
-                        os.close(cfd)
-                elif stat.S_ISREG(est.st_mode):
-                    try:
-                        ffd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
-                    except OSError:
-                        continue
-                    try:
-                        if os.fstat(ffd).st_uid == 0:
-                            os.fchown(ffd, uid, gid)
-                    finally:
-                        os.close(ffd)
-
-    walk_fd(cur_fd, True)
+                    pass
+            try:
+                os.unlink(tmp_name, dir_fd=git_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(git_fd)
 finally:
-    os.close(cur_fd)
+    os.close(home_fd)
 PYEOF
 }
 
-sync_overwrite_existing() {
+# Fetch commit inside isolated root staging bare repo and build a verified .zip archive cleanly.
+# Never unpacks repository files onto tenant disks; tenant folder contains only 0600 .zip files.
+sync_zip_archive() {
     local user="$1"
     local user_group="$2"
     local user_home="$3"
     local repo="$4"
     local branch="$5"
-    local dest="$6"
-    local dest_rel="$7"
+    local zip_rel="$6"
+    local slug="$7"
     local scope="${8:-admin}"
-    local local_head stage_git out rc tok auth_hdr effective_repo vault_ssh
+    local skip_if_unchanged="${9:-true}"
+    local local_sha stage_dir stage_git stage_zip out rc tok auth_hdr effective_repo vault_ssh
 
+    SYNC_SKIPPED="false"
+    SYNC_COMMIT_SHA=""
+    SYNC_COMMIT_SHORT=""
+    SYNC_COMMIT_DATE=""
+    SYNC_COMMIT_MSG=""
     LAST_GIT_ERR=""
-
-    if [ "$(stat -c '%u' "$dest/.git" 2>/dev/null)" = "0" ]; then
-        _repair_legacy_root_repo_ownership "$user_home" "$dest_rel" "$user" || true
-    fi
-
-    # Always overwrite .git/config with a clean static config BEFORE running git in tenant dir
-    if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
-        LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
-        return 1
-    fi
 
     if ! resolve_remote_ref "$repo" "$branch" "$scope" "$user"; then
         log_git_output "$LAST_GIT_ERR"
         return 1
     fi
 
-    local_head=$(_run_user_git "$user" -C "$dest" rev-parse --verify HEAD 2>/dev/null || true)
-    if [ -n "$REMOTE_HEAD" ] && [ "$REMOTE_HEAD" = "$local_head" ]; then
-        out=$(_run_user_git "$user" -C "$dest" reset --hard HEAD 2>&1) || {
-            LAST_GIT_ERR="$out"
-            log_git_output "$out"
-            return 1
-        }
-        log_git_output "$out"
-        if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
-            LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
-            return 1
+    if [ "$skip_if_unchanged" = "true" ]; then
+        local_sha=$(_read_zip_commit_sha "${user_home%/}/$zip_rel" 2>/dev/null || true)
+        if [ -n "$REMOTE_HEAD" ] && [ "$REMOTE_HEAD" = "$local_sha" ]; then
+            SYNC_SKIPPED="true"
+            SYNC_COMMIT_SHA="$REMOTE_HEAD"
+            SYNC_COMMIT_SHORT="${REMOTE_HEAD:0:7}"
+            return 0
         fi
-        if ! _harden_mirror_working_tree "$user_home" "$dest_rel" "$user"; then
-            LAST_GIT_ERR="Failed to harden working tree permissions for $dest_rel"
-            return 1
-        fi
-        return 0
     fi
 
-    # Stage fetch into an isolated bare repo without objects/info/alternates so root git
-    # never reads or follows tenant-controlled object stores, and tenant never touches credentials.
-    install -d -m 0711 -o root -g root "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
-    local stage_dir stage_cfg
+    if [ "$(id -u)" -eq 0 ]; then
+        install -d -m 0711 -o root -g root "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
+    else
+        mkdir -p "$STAGE_BASE" && chmod 0700 "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
+    fi
     stage_dir=$(mktemp -d "$STAGE_BASE/stage.$$.XXXXXX") || { LAST_GIT_ERR="Failed to create temporary staging directory"; return 1; }
-    chown "root:$user_group" "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory ownership"; rm -rf "$stage_dir"; return 1; }
-    chmod 0750 "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory permissions"; rm -rf "$stage_dir"; return 1; }
+    chmod 0700 "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory permissions"; rm -rf "$stage_dir"; return 1; }
     stage_git="$stage_dir/repo.git"
-    stage_cfg="$stage_dir/gitconfig"
+    stage_zip="$stage_dir/archive.zip"
     git init --bare -q "$stage_git" || { LAST_GIT_ERR="Failed to initialize temporary bare staging repo"; rm -rf "$stage_dir"; return 1; }
 
     effective_repo="$repo"
@@ -1444,10 +1236,10 @@ sync_overwrite_existing() {
         effective_repo=$(strip_https_userinfo "$effective_repo")
         if tok=$(_load_scope_token "user" "$user"); then
             auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         fi
     elif tok=$(_load_scope_token "admin" ""); then
@@ -1456,16 +1248,16 @@ sync_overwrite_existing() {
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
             effective_repo="https://github.com/${BASH_REMATCH[1]}"
         fi
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
         if _prepare_admin_vault_ssh_key "$vault_ssh"; then
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
             rm -f "$vault_ssh" 2>/dev/null || true
         else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git --git-dir="$stage_git" -c core.hooksPath=/dev/null fetch --no-tags "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false fetch --no-tags --depth 1 "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         fi
     fi
@@ -1476,126 +1268,46 @@ sync_overwrite_existing() {
         return 1
     fi
 
-    _scrub_stage_bare_repo "$stage_git" || { LAST_GIT_ERR="Failed to scrub staging bare repo metadata"; rm -rf "$stage_dir"; return 1; }
-    chown -RP "root:$user_group" "$stage_git"
-    chmod -R u=rwX,g=rX,o= "$stage_git"
-    _write_stage_gitconfig "$stage_cfg" "$stage_git" "$user_group" || { LAST_GIT_ERR="Failed to write staging gitconfig"; rm -rf "$stage_dir"; return 1; }
-    out=$(_run_user_local_fetch_or_clone "$user" "$stage_cfg" -C "$dest" fetch --no-tags "$stage_git" "+refs/mirror/target:refs/remotes/origin/$branch" 2>&1)
+    SYNC_COMMIT_SHA=$(git --git-dir="$stage_git" rev-parse 'refs/mirror/target^{commit}' 2>/dev/null || git --git-dir="$stage_git" rev-parse refs/mirror/target 2>/dev/null || true)
+    SYNC_COMMIT_SHORT=$(git --git-dir="$stage_git" log -1 --no-show-signature --format="%h" "$SYNC_COMMIT_SHA" 2>/dev/null || printf '%s' "${SYNC_COMMIT_SHA:0:7}")
+    SYNC_COMMIT_DATE=$(git --git-dir="$stage_git" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" "$SYNC_COMMIT_SHA" 2>/dev/null || true)
+    SYNC_COMMIT_MSG=$(git --git-dir="$stage_git" log -1 --no-show-signature --format="%s" "$SYNC_COMMIT_SHA" 2>/dev/null | head -c 140 || true)
+
+    out=$(git --git-dir="$stage_git" -c core.hooksPath=/dev/null archive --format=zip --prefix="${slug}/" -o "$stage_zip" "$SYNC_COMMIT_SHA" 9>&- 2>&1)
     rc=$?
-    log_git_output "$out"
-    rm -rf "$stage_dir"
-    if [ "$rc" -ne 0 ]; then
-        LAST_GIT_ERR="$out"
-        return 1
-    fi
-
-    out=$(_run_user_git "$user" -C "$dest" reset --hard "refs/remotes/origin/$branch" 2>&1) || {
-        LAST_GIT_ERR="$out"
-        log_git_output "$out"
-        return 1
-    }
-    log_git_output "$out"
-    if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
-        LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
-        return 1
-    fi
-    if ! _harden_mirror_working_tree "$user_home" "$dest_rel" "$user"; then
-        LAST_GIT_ERR="Failed to harden working tree permissions for $dest_rel"
-        return 1
-    fi
-    return 0
-}
-
-clone_repo_staged() {
-    local user="$1"
-    local user_group="$2"
-    local user_home="$3"
-    local repo="$4"
-    local branch="$5"
-    local target_dir="$6"
-    local dest_rel="$7"
-    local shallow_mode="$8"
-    local scope="${9:-admin}"
-    local depth_args=()
-    local stage_dir stage_git stage_cfg out rc tok auth_hdr effective_repo vault_ssh
-
-    LAST_GIT_ERR=""
-    [ "$shallow_mode" = "shallow" ] && depth_args=(--depth 1)
-
-    install -d -m 0711 -o root -g root "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
-    stage_dir=$(mktemp -d "$STAGE_BASE/stage.$$.XXXXXX") || { LAST_GIT_ERR="Failed to create temporary staging directory"; return 1; }
-    chown "root:$user_group" "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory ownership"; rm -rf "$stage_dir"; return 1; }
-    chmod 0750 "$stage_dir" || { LAST_GIT_ERR="Failed to set staging directory permissions"; rm -rf "$stage_dir"; return 1; }
-    stage_git="$stage_dir/repo.git"
-    stage_cfg="$stage_dir/gitconfig"
-
-    effective_repo="$repo"
-    if [ "$scope" = "user" ]; then
-        if [[ ! "$effective_repo" =~ ^https:// ]]; then
-            LAST_GIT_ERR="User-managed mirrors require HTTPS repository URLs"
-            rm -rf "$stage_dir"
-            return 1
-        fi
-        effective_repo=$(strip_https_userinfo "$effective_repo")
-        if tok=$(_load_scope_token "user" "$user"); then
-            auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$effective_repo" "$stage_git" 9>&- 2>&1)
-            rc=$?
-        else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$effective_repo" "$stage_git" 9>&- 2>&1)
-            rc=$?
-        fi
-    elif tok=$(_load_scope_token "admin" ""); then
-        auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
-        effective_repo=$(strip_https_userinfo "$effective_repo")
-        if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
-            effective_repo="https://github.com/${BASH_REMATCH[1]}"
-        fi
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$effective_repo" "$stage_git" 9>&- 2>&1)
-        rc=$?
-    else
-        vault_ssh="$STAGE_BASE/ssh.$$.key"
-        if _prepare_admin_vault_ssh_key "$vault_ssh"; then
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$repo" "$stage_git" 9>&- 2>&1)
-            rc=$?
-            rm -f "$vault_ssh" 2>/dev/null || true
-        else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git -c core.hooksPath=/dev/null clone --bare -b "$branch" "${depth_args[@]}" "$repo" "$stage_git" 9>&- 2>&1)
-            rc=$?
-        fi
-    fi
-
-    if [ "$rc" -ne 0 ]; then
-        LAST_GIT_ERR="$out"
+    if [ "$rc" -ne 0 ] || [ ! -s "$stage_zip" ]; then
+        LAST_GIT_ERR="${out:-Failed to create ZIP archive for $slug}"
+        log_git_output "$LAST_GIT_ERR"
         rm -rf "$stage_dir"
-        log_git_output "$out"
         return 1
     fi
 
-    log_git_output "$out"
-    _scrub_stage_bare_repo "$stage_git" || { LAST_GIT_ERR="Failed to scrub staging bare repo metadata"; rm -rf "$stage_dir"; return 1; }
-    chown -RP "root:$user_group" "$stage_git"
-    chmod -R u=rwX,g=rX,o= "$stage_git"
-    _write_stage_gitconfig "$stage_cfg" "$stage_git" "$user_group" || { LAST_GIT_ERR="Failed to write staging gitconfig"; rm -rf "$stage_dir"; return 1; }
-    out=$(_run_user_local_fetch_or_clone "$user" "$stage_cfg" clone --no-local -b "$branch" "$stage_git" "$target_dir" 2>&1)
-    rc=$?
-    log_git_output "$out"
+    if ! python3 - "$stage_zip" "$SYNC_COMMIT_SHA" << 'PYEOF' 9>&- 2>/dev/null
+import sys, zipfile
+zpath, sha = sys.argv[1:3]
+with zipfile.ZipFile(zpath, "r") as zf:
+    bad = zf.testzip()
+    if bad is not None:
+        raise RuntimeError(f"Corrupt ZIP entry: {bad}")
+with zipfile.ZipFile(zpath, "r") as zf:
+    cur = (zf.comment or b"").decode("ascii", errors="ignore").strip().lower()
+if cur != sha.lower():
+    with zipfile.ZipFile(zpath, "a") as zf:
+        zf.comment = sha.lower().encode("ascii")
+PYEOF
+    then
+        LAST_GIT_ERR="ZIP verification failed for $slug"
+        rm -rf "$stage_dir"
+        return 1
+    fi
+
+    if ! _install_zip_atomic "$user_home" "$zip_rel" "$stage_zip" "$user"; then
+        LAST_GIT_ERR="Failed to install $zip_rel atomically for $user"
+        rm -rf "$stage_dir"
+        return 1
+    fi
+
     rm -rf "$stage_dir"
-    if [ "$rc" -ne 0 ]; then
-        LAST_GIT_ERR="$out"
-        return 1
-    fi
-
-    if [ -n "$dest_rel" ]; then
-        if ! _sanitize_user_git_repo "$user_home" "$dest_rel" "$user" "$branch"; then
-            LAST_GIT_ERR="Failed to sanitize local .git/config for $dest_rel"
-            return 1
-        fi
-        if ! _harden_mirror_working_tree "$user_home" "$dest_rel" "$user"; then
-            LAST_GIT_ERR="Failed to harden working tree permissions for $dest_rel"
-            return 1
-        fi
-    fi
     return 0
 }
 
@@ -2145,77 +1857,56 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
     error_msg=""
 
     if [ "$retention_mode" == "overwrite" ]; then
-        if [ -d "$BASE_DEST_PATH/.git" ]; then
-            if sync_overwrite_existing "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$BASE_DEST_PATH" "$dest_path" "$scope"; then
-                log "$log_prefix SUCCESS: Updated $safe_repo."
-                last_commit=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" 2>/dev/null || true)
-                short_hash=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%h" 2>/dev/null || true)
-                commit_msg=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%s" 2>/dev/null | head -c 140 || true)
-                disk_bytes=$(du -sb "$BASE_DEST_PATH" 2>/dev/null | awk '{print $1}' || echo 0)
-                dur_sec=$(( $(date +%s) - start_ts ))
-                REPOS_SUCCESS+=("$user/$safe_repo (Updated: $last_commit - $short_hash)")
-                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "OK" "$short_hash" "$last_commit" "$commit_msg" "${disk_bytes:-0}" "$dur_sec" ""
+        ZIP_REL="${dest_path}.zip"
+        ZIP_FULL="${BASE_DEST_PATH}.zip"
+        if sync_zip_archive "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$ZIP_REL" "$dest_slug" "$scope" "true"; then
+            disk_bytes=$(stat -c '%s' "$ZIP_FULL" 2>/dev/null || echo 0)
+            dur_sec=$(( $(date +%s) - start_ts ))
+            if [ "$SYNC_SKIPPED" = "true" ]; then
+                log "$log_prefix SUCCESS: Up to date ($SYNC_COMMIT_SHORT) - $ZIP_REL"
+                REPOS_SUCCESS+=("$user/$safe_repo (Up to date - $SYNC_COMMIT_SHORT)")
             else
-                err_detail=$(_summarize_git_err "$LAST_GIT_ERR")
-                error_msg="Failed to update $safe_repo"
-                [ -n "$err_detail" ] && error_msg="$error_msg ($err_detail)"
-                log "$log_prefix ERROR: $error_msg"
-                dur_sec=$(( $(date +%s) - start_ts ))
-                disk_bytes=$(du -sb "$BASE_DEST_PATH" 2>/dev/null | awk '{print $1}' || echo 0)
-                REPOS_FAILED+=("$user/$safe_repo: $error_msg")
-                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "${disk_bytes:-0}" "$dur_sec" "$error_msg"
+                log "$log_prefix SUCCESS: Archived $safe_repo -> $ZIP_REL ($SYNC_COMMIT_SHORT)"
+                REPOS_SUCCESS+=("$user/$safe_repo (Archived: $SYNC_COMMIT_DATE - $SYNC_COMMIT_SHORT)")
             fi
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "OK" "$SYNC_COMMIT_SHORT" "$SYNC_COMMIT_DATE" "$SYNC_COMMIT_MSG" "${disk_bytes:-0}" "$dur_sec" ""
         else
-            log "$log_prefix Cloning $safe_repo into $BASE_DEST_PATH..."
-            if clone_repo_staged "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$BASE_DEST_PATH" "$dest_path" "full" "$scope"; then
-                log "$log_prefix SUCCESS: Cloned $safe_repo."
-                last_commit=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" 2>/dev/null || true)
-                short_hash=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%h" 2>/dev/null || true)
-                commit_msg=$(_run_user_git "$user" -C "$BASE_DEST_PATH" log -1 --no-show-signature --format="%s" 2>/dev/null | head -c 140 || true)
-                disk_bytes=$(du -sb "$BASE_DEST_PATH" 2>/dev/null | awk '{print $1}' || echo 0)
-                dur_sec=$(( $(date +%s) - start_ts ))
-                REPOS_SUCCESS+=("$user/$safe_repo (Cloned: $last_commit - $short_hash)")
-                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "OK" "$short_hash" "$last_commit" "$commit_msg" "${disk_bytes:-0}" "$dur_sec" ""
-            else
-                err_detail=$(_summarize_git_err "$LAST_GIT_ERR")
-                error_msg="Failed to clone $safe_repo"
-                [ -n "$err_detail" ] && error_msg="$error_msg ($err_detail)"
-                log "$log_prefix ERROR: $error_msg"
-                dur_sec=$(( $(date +%s) - start_ts ))
-                REPOS_FAILED+=("$user/$safe_repo: $error_msg")
-                _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "$dur_sec" "$error_msg"
-            fi
+            err_detail=$(_summarize_git_err "$LAST_GIT_ERR")
+            error_msg="Failed to archive $safe_repo"
+            [ -n "$err_detail" ] && error_msg="$error_msg ($err_detail)"
+            log "$log_prefix ERROR: $error_msg"
+            dur_sec=$(( $(date +%s) - start_ts ))
+            disk_bytes=$(stat -c '%s' "$ZIP_FULL" 2>/dev/null || echo 0)
+            REPOS_FAILED+=("$user/$safe_repo: $error_msg")
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "${disk_bytes:-0}" "$dur_sec" "$error_msg"
         fi
 
     elif [ "$retention_mode" == "versioned" ] || [ "$retention_mode" == "backup" ]; then
         TIMESTAMP=$(date '+%Y%m%d_%H%M%S')
-        VERSION_DIR="${BASE_DEST_PATH}_${TIMESTAMP}"
-        VERSION_REL="${dest_path}_${TIMESTAMP}"
+        VERSION_ZIP_REL="${dest_path}_${TIMESTAMP}.zip"
+        VERSION_ZIP_FULL="${BASE_DEST_PATH}_${TIMESTAMP}.zip"
 
-        log "$log_prefix Cloning new version into $VERSION_DIR..."
-        if clone_repo_staged "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$VERSION_DIR" "$VERSION_REL" "shallow" "$scope"; then
-            log "$log_prefix SUCCESS: Cloned version $TIMESTAMP."
-            last_commit=$(_run_user_git "$user" -C "$VERSION_DIR" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" 2>/dev/null || true)
-            short_hash=$(_run_user_git "$user" -C "$VERSION_DIR" log -1 --no-show-signature --format="%h" 2>/dev/null || true)
-            commit_msg=$(_run_user_git "$user" -C "$VERSION_DIR" log -1 --no-show-signature --format="%s" 2>/dev/null | head -c 140 || true)
-            runuser -u "$user" -- env -i PATH="/usr/bin:/bin" rm -rf "$VERSION_DIR/.git" 9>&-
-            disk_bytes=$(du -sb "$VERSION_DIR" 2>/dev/null | awk '{print $1}' || echo 0)
+        log "$log_prefix Archiving new version into $VERSION_ZIP_REL..."
+        if sync_zip_archive "$user" "$user_group" "$USER_HOME" "$repo" "$branch" "$VERSION_ZIP_REL" "$dest_slug" "$scope" "false"; then
+            log "$log_prefix SUCCESS: Archived version $TIMESTAMP ($SYNC_COMMIT_SHORT)."
+            disk_bytes=$(stat -c '%s' "$VERSION_ZIP_FULL" 2>/dev/null || echo 0)
             dur_sec=$(( $(date +%s) - start_ts ))
             REPOS_SUCCESS+=("$user/$safe_repo (Backup)")
-            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "OK" "$short_hash" "$last_commit" "$commit_msg" "${disk_bytes:-0}" "$dur_sec" ""
+            _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "OK" "$SYNC_COMMIT_SHORT" "$SYNC_COMMIT_DATE" "$SYNC_COMMIT_MSG" "${disk_bytes:-0}" "$dur_sec" ""
 
             dest_parent=$(dirname "${BASE_DEST_PATH}_x")
             dest_base=$(basename "$BASE_DEST_PATH")
             BACKUPS=()
-            while IFS= read -r -d '' candidate_dir; do
-                candidate_base=$(basename "$candidate_dir")
-                if [[ "$candidate_base" == "${dest_base}_"* ]]; then
-                    suffix="${candidate_base#"${dest_base}_"}"
+            while IFS= read -r -d '' candidate_zip; do
+                candidate_base=$(basename "$candidate_zip")
+                candidate_stem="${candidate_base%.zip}"
+                if [[ "$candidate_stem" == "${dest_base}_"* ]]; then
+                    suffix="${candidate_stem#"${dest_base}_"}"
                     if [[ "$suffix" =~ ^[0-9]{8}_[0-9]{6}$ ]]; then
-                        BACKUPS+=("$candidate_dir")
+                        BACKUPS+=("$candidate_zip")
                     fi
                 fi
-            done < <(find "$dest_parent" -mindepth 1 -maxdepth 1 -type d -name "${dest_base}_*" -print0 2>/dev/null | sort -z)
+            done < <(find "$dest_parent" -mindepth 1 -maxdepth 1 -type f -name "${dest_base}_*.zip" -print0 2>/dev/null | sort -z)
 
             if [ "$retention_mode" == "backup" ]; then
                 log "$log_prefix Running smart retention cleanup..."
@@ -2234,12 +1925,13 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
                 declare -A SEEN_DAILY=()
                 declare -A SEEN_WEEKLY=()
                 declare -A SEEN_MONTHLY=()
-                KEEP_LIST["$VERSION_DIR"]=1
+                KEEP_LIST["$VERSION_ZIP_FULL"]=1
 
                 for (( b_idx=${#BACKUPS[@]}-1; b_idx>=0; b_idx-- )); do
                     backup="${BACKUPS[$b_idx]}"
-                    dirname=$(basename "$backup")
-                    suffix="${dirname#"${dest_base}_"}"
+                    bname=$(basename "$backup")
+                    bstem="${bname%.zip}"
+                    suffix="${bstem#"${dest_base}_"}"
                     date_str="${suffix%%_*}"
 
                     if [ -z "$date_str" ]; then continue; fi
@@ -2254,24 +1946,24 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
                     if [ "$eff_daily_enabled" == "true" ] && [ "$age_days" -lt "$eff_daily_count" ] && [ -z "${SEEN_DAILY["$date_str"]}" ]; then
                         SEEN_DAILY["$date_str"]=1
                         KEEP_LIST["$backup"]=1
-                        log "$log_prefix Keeping DAILY backup: $dirname (Age: $age_days days)"
+                        log "$log_prefix Keeping DAILY backup: $bname (Age: $age_days days)"
                     fi
                     if [ "$ENABLE_WEEKLY_BACKUPS" == "true" ] && [ "$day_of_week" -eq 7 ] && [ "$age_days" -lt $((WEEKLY_BACKUPS_COUNT * 7)) ] && [ -z "${SEEN_WEEKLY["$date_str"]}" ]; then
                         SEEN_WEEKLY["$date_str"]=1
                         KEEP_LIST["$backup"]=1
-                        log "$log_prefix Keeping WEEKLY backup: $dirname (Sunday)"
+                        log "$log_prefix Keeping WEEKLY backup: $bname (Sunday)"
                     fi
                     if [ "$ENABLE_MONTHLY_BACKUPS" == "true" ] && [ "$day_of_month" -eq 1 ] && [ "$age_days" -lt $((MONTHLY_BACKUPS_COUNT * 31)) ] && [ -z "${SEEN_MONTHLY["$month_key"]}" ]; then
                         SEEN_MONTHLY["$month_key"]=1
                         KEEP_LIST["$backup"]=1
-                        log "$log_prefix Keeping MONTHLY backup: $dirname (1st of Month)"
+                        log "$log_prefix Keeping MONTHLY backup: $bname (1st of Month)"
                     fi
                 done
 
                 for backup in "${BACKUPS[@]}"; do
                     if [ -z "${KEEP_LIST["$backup"]}" ]; then
                         log "$log_prefix Deleting old backup: $(basename "$backup")"
-                        runuser -u "$user" -- env -i PATH="/usr/bin:/bin" rm -rf "$backup" 9>&-
+                        runuser -u "$user" -- env -i PATH="/usr/bin:/bin" rm -f "$backup" 9>&-
                     fi
                 done
                 unset KEEP_LIST SEEN_DAILY SEEN_WEEKLY SEEN_MONTHLY
@@ -2281,13 +1973,13 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
                 if [ "$total_versions" -gt "$retention_count" ]; then
                     prune_until=$((total_versions - retention_count))
                     for (( idx=0; idx<prune_until; idx++ )); do
-                        runuser -u "$user" -- env -i PATH="/usr/bin:/bin" rm -rf "${BACKUPS[$idx]}" 9>&-
+                        runuser -u "$user" -- env -i PATH="/usr/bin:/bin" rm -f "${BACKUPS[$idx]}" 9>&-
                     done
                 fi
             fi
         else
             err_detail=$(_summarize_git_err "$LAST_GIT_ERR")
-            error_msg="Failed to clone version $TIMESTAMP"
+            error_msg="Failed to archive version $TIMESTAMP"
             [ -n "$err_detail" ] && error_msg="$error_msg ($err_detail)"
             log "$log_prefix ERROR: $error_msg"
             dur_sec=$(( $(date +%s) - start_ts ))

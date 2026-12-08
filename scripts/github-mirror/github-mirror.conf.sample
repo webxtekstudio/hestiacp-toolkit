@@ -2,8 +2,8 @@
 # Format: USER|REPO_URL|BRANCH|DESTINATION_PATH_RELATIVE_TO_HOME|RETENTION_MODE|RETENTION_COUNT|SCHEDULE
 #
 # Exclusive destination layout: git/<repo-name>
-#   -> Stored at /home/<user>/git/<repo-name> (0700 <user>:<user>, outside all web/
-#      and PHP-FPM open_basedir roots, and automatically included in HestiaCP backups).
+#   -> Stored as inert .zip archives at /home/<user>/git/<repo-name>.zip (0600 <user>:<user>
+#      inside 0700 git/ dir, zero unpacked files, outside all web/ and PHP-FPM open_basedir roots).
 #
 # Optional 7th field SCHEDULE:
 #   inherit | daily | 12h | 6h | weekly | manual | cron:<min>_<hour>_<dom>_<mon>_<dow>
