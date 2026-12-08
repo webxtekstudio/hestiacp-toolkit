@@ -6,16 +6,43 @@ set -o pipefail
 # Integrates with HestiaCP for logging and email notifications.
 
 # Configuration
-CONFIG_FILE="${CONFIG_FILE:-/etc/hestiacp-github-mirror.conf}"
-SETTINGS_FILE="${SETTINGS_FILE:-/etc/hestiacp-github-mirror.settings}"
-LOG_FILE="${LOG_FILE:-/var/log/hestia/github-mirror.log}"
-STAGE_BASE="${STAGE_BASE:-/var/lib/hestiacp-github-mirror}"
-TOKEN_FILE="${TOKEN_FILE:-/etc/hestiacp-github-mirror.token}"
-USER_CONF_DIR="${USER_CONF_DIR:-/etc/hestiacp-github-mirror.d/users}"
-VAULT_DIR="${VAULT_DIR:-/etc/hestiacp-github-mirror.d/vault}"
-VAULT_KEY_FILE="${VAULT_KEY_FILE:-/etc/hestiacp-github-mirror.d/.vault.key}"
-VAULT_LIB="${VAULT_LIB:-/usr/local/hestia/bin/v-github-mirror.d/vault.py}"
-STATE_FILE="${STATE_FILE:-/var/lib/hestiacp-github-mirror/state.json}"
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    HESTIA="/usr/local/hestia"
+    CONFIG_FILE="/etc/hestiacp-github-mirror.conf"
+    SETTINGS_FILE="/etc/hestiacp-github-mirror.settings"
+    LOG_FILE="/var/log/hestia/github-mirror.log"
+    STAGE_BASE="/var/lib/hestiacp-github-mirror"
+    TOKEN_FILE="/etc/hestiacp-github-mirror.token"
+    USER_CONF_DIR="/etc/hestiacp-github-mirror.d/users"
+    VAULT_DIR="/etc/hestiacp-github-mirror.d/vault"
+    VAULT_KEY_FILE="/etc/hestiacp-github-mirror.d/.vault.key"
+    VAULT_LIB="/usr/local/hestia/bin/v-github-mirror.d/vault.py"
+    STATE_FILE="/var/lib/hestiacp-github-mirror/state.json"
+    MIRROR_LOCK_FILE="/var/run/v-github-mirror.lock"
+    GITHUB_API_BASE="https://api.github.com"
+    HESTIA_MIRROR_TEST_MODE="0"
+else
+    CONFIG_FILE="${CONFIG_FILE:-/etc/hestiacp-github-mirror.conf}"
+    SETTINGS_FILE="${SETTINGS_FILE:-/etc/hestiacp-github-mirror.settings}"
+    LOG_FILE="${LOG_FILE:-/var/log/hestia/github-mirror.log}"
+    STAGE_BASE="${STAGE_BASE:-/var/lib/hestiacp-github-mirror}"
+    TOKEN_FILE="${TOKEN_FILE:-/etc/hestiacp-github-mirror.token}"
+    USER_CONF_DIR="${USER_CONF_DIR:-/etc/hestiacp-github-mirror.d/users}"
+    VAULT_DIR="${VAULT_DIR:-/etc/hestiacp-github-mirror.d/vault}"
+    VAULT_KEY_FILE="${VAULT_KEY_FILE:-/etc/hestiacp-github-mirror.d/.vault.key}"
+    VAULT_LIB="${VAULT_LIB:-/usr/local/hestia/bin/v-github-mirror.d/vault.py}"
+    STATE_FILE="${STATE_FILE:-/var/lib/hestiacp-github-mirror/state.json}"
+    MIRROR_LOCK_FILE="${MIRROR_LOCK_FILE:-/var/run/v-github-mirror.lock}"
+fi
+
+# Resource Limits (MB / seconds)
+GIT_FETCH_TIMEOUT=300
+GIT_ARCHIVE_TIMEOUT=300
+MIN_STAGE_FREE_MB=1024
+MIN_HOME_FREE_MB=64
+MAX_STAGE_SIZE_MB=1024
+MAX_REPO_ZIP_MB=512
+MAX_USER_MIRROR_DISK_MB=2048
 
 # Email Notification Settings
 # Set to "true" to receive emails on success AND failure.
@@ -66,6 +93,7 @@ if [ -f "$SETTINGS_FILE" ] && [ ! -L "$SETTINGS_FILE" ]; then
         if [ "$_sf_uid" = "0" ] && [ $(( 8#${_sf_mode} & 0022 )) -eq 0 ]; then
             source "$SETTINGS_FILE"
         fi
+        HESTIA_MIRROR_TEST_MODE="0"
     else
         source "$SETTINGS_FILE"
     fi
@@ -73,7 +101,7 @@ fi
 # ==============================================================================
 
 _gm_usage() {
-    echo "Usage: v-github-mirror [--test-email | --force-notification | --audit | --scheduled | --mirror-id <id>] [--scope <all|admin|user:NAME>] [--help]"
+    echo "Usage: v-github-mirror [--test-email | --force-notification | --audit | --scheduled | --mirror-id <id[,id2...]>] [--scope <all|admin|user:NAME>] [--help]"
 }
 
 OPT_TEST_EMAIL="false"
@@ -82,6 +110,8 @@ OPT_AUDIT_ONLY="false"
 OPT_SCHEDULED_ONLY="false"
 OPT_MIRROR_ID=""
 OPT_SCOPE="all"
+OPT_INHERITED_LOCK="false"
+OPT_SYNC_NONCE=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -107,12 +137,25 @@ while [ "$#" -gt 0 ]; do
             ;;
         --mirror-id)
             [ "$#" -ge 2 ] || { echo "ERROR: --mirror-id requires an argument" >&2; _gm_usage >&2; exit 2; }
-            OPT_MIRROR_ID="$2"
+            if [ -n "$OPT_MIRROR_ID" ]; then
+                OPT_MIRROR_ID="${OPT_MIRROR_ID},${2}"
+            else
+                OPT_MIRROR_ID="$2"
+            fi
             shift 2
             ;;
         --scope)
             [ "$#" -ge 2 ] || { echo "ERROR: --scope requires an argument" >&2; _gm_usage >&2; exit 2; }
             OPT_SCOPE="$2"
+            shift 2
+            ;;
+        --inherited-lock)
+            OPT_INHERITED_LOCK="true"
+            shift
+            ;;
+        --sync-nonce)
+            [ "$#" -ge 2 ] || { echo "ERROR: --sync-nonce requires an argument" >&2; _gm_usage >&2; exit 2; }
+            OPT_SYNC_NONCE="$2"
             shift 2
             ;;
         *)
@@ -138,8 +181,26 @@ case "$OPT_SCOPE" in
         ;;
 esac
 
-if [ -n "$OPT_MIRROR_ID" ] && [[ ! "$OPT_MIRROR_ID" =~ ^[A-Za-z0-9_-]{4,32}$ ]]; then
-    echo "ERROR: Invalid --mirror-id '$OPT_MIRROR_ID'" >&2
+if [ -n "$OPT_MIRROR_ID" ]; then
+    _norm_ids=""
+    IFS=',' read -ra _mid_arr <<< "$OPT_MIRROR_ID"
+    for _mid_tok in "${_mid_arr[@]}"; do
+        [ -z "$_mid_tok" ] && continue
+        if [[ ! "$_mid_tok" =~ ^[A-Za-z0-9_-]{4,32}$ ]]; then
+            echo "ERROR: Invalid --mirror-id '$_mid_tok'" >&2
+            exit 2
+        fi
+        if [ -z "$_norm_ids" ]; then
+            _norm_ids="$_mid_tok"
+        elif [[ ",${_norm_ids}," != *",${_mid_tok},"* ]]; then
+            _norm_ids="${_norm_ids},${_mid_tok}"
+        fi
+    done
+    OPT_MIRROR_ID="$_norm_ids"
+fi
+
+if [ -n "$OPT_SYNC_NONCE" ] && [[ ! "$OPT_SYNC_NONCE" =~ ^[A-Za-z0-9_-]{4,64}$ ]]; then
+    echo "ERROR: Invalid --sync-nonce" >&2
     exit 2
 fi
 
@@ -218,10 +279,61 @@ _send_fatal_email_mirror() {
     fi
 }
 
+_state_revert_sync_nonce() {
+    local sync_nonce="$1"
+    local err_msg="${2:-Mirror sync interrupted before completion}"
+    [ -n "$sync_nonce" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    [ -f "$STATE_FILE" ] || return 0
+    python3 - "$STATE_FILE" "$sync_nonce" "$err_msg" << 'PYEOF' 9>&- 2>/dev/null || true
+import datetime, fcntl, json, os, secrets, sys
+
+sfile, nonce, err_msg = sys.argv[1:4]
+state_dir = os.path.dirname(sfile) or "/var/lib/hestiacp-github-mirror"
+lock_path = os.path.join(state_dir, ".state.lock")
+now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+with open(lock_path, "a+", encoding="utf-8") as lfh:
+    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+    if not os.path.exists(sfile) or os.path.islink(sfile):
+        sys.exit(0)
+    with open(sfile, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    mirrors = data.get("mirrors")
+    if not isinstance(mirrors, dict):
+        sys.exit(0)
+    changed = False
+    for m in mirrors.values():
+        if isinstance(m, dict) and m.get("status") == "SYNCING" and m.get("sync_nonce") == nonce:
+            prev_st = m.pop("pre_sync_status", None) or "PENDING"
+            m.pop("sync_nonce", None)
+            m["status"] = prev_st
+            if err_msg and prev_st == "ERROR" and not m.get("last_error"):
+                m["last_error"] = err_msg
+            changed = True
+    if not changed:
+        sys.exit(0)
+    data["updated_at"] = now_iso
+    tmp_path = os.path.join(state_dir, f".state.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        os.write(fd, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o640)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, sfile)
+PYEOF
+}
+
 _on_exit_mirror() {
     local exit_code="$1"
     local line="$2"
     _cleanup_mirror_stage
+    if [ -n "${OPT_SYNC_NONCE:-}" ]; then
+        _state_revert_sync_nonce "$OPT_SYNC_NONCE" "Mirror sync did not complete"
+    fi
     _send_fatal_email_mirror "$exit_code" "$line"
 }
 trap '_on_exit_mirror "$?" "$LINENO"' EXIT
@@ -234,19 +346,36 @@ REPOS_WARNINGS=()
 REPOS_FAILED=()
 
 log() {
-    local _ts
+    local _ts _clean
     _ts=$(date '+%Y-%m-%d %H:%M:%S')
-    echo "$_ts - $1" >> "$LOG_FILE"
-    echo "$1"
+    _clean=$(printf '%s' "$1" | tr '\r\n' '  ' | tr -d '\000-\037\177' | sed -E \
+        -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' \
+        -e 's#(Authorization:[[:space:]]*(Basic|Bearer)[[:space:]]+)[^[:space:]]+#\1***#Ig')
+    echo "$_ts - $_clean" >> "$LOG_FILE"
+    echo "$_clean"
 }
 
-LOCK_FILE="/var/run/v-github-mirror.lock"
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    _ts=$(date '+%Y-%m-%d %H:%M:%S')
-    echo "$_ts - Another instance is already running. Skipping this run." >> "$LOG_FILE"
-    echo "Another instance is already running. Skipping this run."
-    exit 0
+LOCK_FILE="${MIRROR_LOCK_FILE:-/var/run/v-github-mirror.lock}"
+if [ "$OPT_INHERITED_LOCK" = "true" ]; then
+    if ! flock -n 9 2>/dev/null; then
+        _ts=$(date '+%Y-%m-%d %H:%M:%S')
+        echo "$_ts - Another instance is already running. Skipping this run." >> "$LOG_FILE"
+        echo "Another instance is already running. Skipping this run."
+        [ -n "$OPT_SYNC_NONCE" ] && _state_revert_sync_nonce "$OPT_SYNC_NONCE" "Another GitHub Mirror sync is already running"
+        FATAL_HANDLED="true"
+        exit 0
+    fi
+else
+    exec 9>"$LOCK_FILE"
+    chmod 600 "$LOCK_FILE" 2>/dev/null || true
+    if ! flock -n 9; then
+        _ts=$(date '+%Y-%m-%d %H:%M:%S')
+        echo "$_ts - Another instance is already running. Skipping this run." >> "$LOG_FILE"
+        echo "Another instance is already running. Skipping this run."
+        [ -n "$OPT_SYNC_NONCE" ] && _state_revert_sync_nonce "$OPT_SYNC_NONCE" "Another GitHub Mirror sync is already running"
+        FATAL_HANDLED="true"
+        exit 0
+    fi
 fi
 
 # Helper for file size (from v-clean-garbage, simplified)
@@ -422,7 +551,7 @@ send_html_email() {
 }
 
 sanitize_repo_url() {
-    printf '%s' "$1" | sed -E 's#(https?://)[^/@]+@#\1***@#'
+    printf '%s' "$1" | sed -E 's#(https?://)[^/@[:space:]]+@#\1***@#g'
 }
 
 _summarize_git_err() {
@@ -452,8 +581,22 @@ strip_https_userinfo() {
 
 log_git_output() {
     local out="$1"
+    local prefix="${2:-${log_prefix:-}}"
     [ -z "$out" ] && return 0
-    printf '%s\n' "$out" | sed -E 's#(https?://)[^/@]+@#\1***@#' >> "$LOG_FILE"
+    local _ts line clean
+    _ts=$(date '+%Y-%m-%d %H:%M:%S')
+    while IFS= read -r line; do
+        clean=$(printf '%s' "$line" | tr -d '\000-\010\013-\037\177' | tr '\t' ' ' | sed -E \
+            -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' \
+            -e 's#(Authorization:[[:space:]]*(Basic|Bearer)[[:space:]]+)[^[:space:]]+#\1***#Ig' \
+            -e 's/^[[:space:]]+//; s/[[:space:]]+$//')
+        [ -z "$clean" ] && continue
+        if [ -n "$prefix" ]; then
+            printf '%s - %s %s\n' "$_ts" "$prefix" "$clean" >> "$LOG_FILE"
+        else
+            printf '%s - %s\n' "$_ts" "$clean" >> "$LOG_FILE"
+        fi
+    done < <(printf '%s\n' "$out" | tr '\r' '\n')
 }
 
 REMOTE_REF=""
@@ -583,6 +726,29 @@ CRONEOF
 }
 
 _resolve_vault_lib() {
+    local cand=""
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        cand="/usr/local/hestia/bin/v-github-mirror.d/vault.py"
+        if [ -f "$cand" ] && [ ! -L "$cand" ]; then
+            local _meta
+            _meta=$(stat -c '%u:%a' "$cand" 2>/dev/null || echo "")
+            if [ "${_meta%%:*}" = "0" ] && [ $(( 8#${_meta##*:} & 0022 )) -eq 0 ]; then
+                printf '%s' "$cand"
+                return 0
+            fi
+        fi
+        local script_dir
+        script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+        if [ -n "$script_dir" ] && [ -f "$script_dir/lib/vault.py" ] && [ ! -L "$script_dir/lib/vault.py" ]; then
+            local _smeta
+            _smeta=$(stat -c '%u:%a' "$script_dir/lib/vault.py" 2>/dev/null || echo "")
+            if [ "${_smeta%%:*}" = "0" ] && [ $(( 8#${_smeta##*:} & 0022 )) -eq 0 ]; then
+                printf '%s' "$script_dir/lib/vault.py"
+                return 0
+            fi
+        fi
+        return 1
+    fi
     if [ -n "${VAULT_LIB:-}" ] && [ -f "$VAULT_LIB" ]; then
         printf '%s' "$VAULT_LIB"
         return 0
@@ -673,7 +839,7 @@ _prepare_admin_vault_ssh_key() {
     local vlib rc=1
     command -v python3 >/dev/null 2>&1 || return 1
     vlib=$(_resolve_vault_lib) || return 1
-    install -d -m 0711 -o root -g root "$STAGE_BASE" 2>/dev/null || return 1
+    install -d -m 0700 -o root -g root "$STAGE_BASE" 2>/dev/null || return 1
     python3 - "$vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" "$TOKEN_FILE" "$out_key_path" << 'PYEOF' 9>&- 2>/dev/null
 import importlib.util, os, sys
 vlib, vdir, kfile, legacy, out_path = sys.argv[1:6]
@@ -738,7 +904,7 @@ _state_update_mirror() {
     local last_error="${17}"
 
     command -v python3 >/dev/null 2>&1 || return 0
-    install -d -m 0711 -o root -g root "$(dirname "$STATE_FILE")" 2>/dev/null || return 0
+    install -d -m 0700 -o root -g root "$(dirname "$STATE_FILE")" 2>/dev/null || return 0
     python3 - "$STATE_FILE" "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_sched" "$eff_sched" "$status" "$commit_sha" "$commit_date" "$commit_msg" "$disk_bytes" "$duration_sec" "$last_error" << 'PYEOF' 9>&- 2>/dev/null || true
 import datetime, fcntl, json, os, secrets, sys
 
@@ -812,6 +978,13 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
         "last_error": last_err,
         "warnings": warnings,
     }
+    if status == "SYNCING":
+        if prev.get("sync_nonce"):
+            data["mirrors"][mid]["sync_nonce"] = prev["sync_nonce"]
+        if prev.get("pre_sync_status"):
+            data["mirrors"][mid]["pre_sync_status"] = prev["pre_sync_status"]
+        elif prev.get("status") and prev.get("status") != "SYNCING":
+            data["mirrors"][mid]["pre_sync_status"] = prev["status"]
     data["updated_at"] = now_iso
 
     tmp_path = os.path.join(state_dir, f".state.tmp.{os.getpid()}.{secrets.token_hex(4)}")
@@ -925,7 +1098,7 @@ _run_root_git_net() {
         GIT_CONFIG_COUNT=1 \
         GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
         GIT_CONFIG_VALUE_0="$auth_hdr" \
-        git "$@" "$https_url" 9>&-
+        git -c http.followRedirects=false "$@" "$https_url" 9>&-
         return $?
     fi
 
@@ -933,7 +1106,7 @@ _run_root_git_net() {
     if _prepare_admin_vault_ssh_key "$vault_ssh"; then
         GIT_TERMINAL_PROMPT=0 \
         GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
-        git "$@" "$repo_url" 9>&-
+        git -c http.followRedirects=false "$@" "$repo_url" 9>&-
         rc=$?
         rm -f "$vault_ssh" 2>/dev/null || true
         return $rc
@@ -941,7 +1114,7 @@ _run_root_git_net() {
 
     GIT_TERMINAL_PROMPT=0 \
     GIT_SSH_COMMAND="$GIT_NET_SSH" \
-    git "$@" "$repo_url" 9>&-
+    git -c http.followRedirects=false "$@" "$repo_url" 9>&-
 }
 
 _parse_ls_remote_output() {
@@ -976,11 +1149,12 @@ resolve_remote_ref() {
     LAST_GIT_ERR=""
 
     effective_repo="$repo"
-    if [[ "$effective_repo" == -* ]] || [[ "${effective_repo,,}" == ext::* ]]; then
+    if [[ "$effective_repo" == -* ]] || [[ "${effective_repo,,}" == ext::* ]] || \
+       [[ "$effective_repo" =~ ^git@- ]] || [[ "${effective_repo,,}" =~ ^ssh://- ]] || [[ "${effective_repo,,}" =~ ^ssh://[^/@]*@- ]]; then
         LAST_GIT_ERR="Unsafe repository URL protocol or leading dash rejected"
         return 1
     fi
-    if [[ "${effective_repo,,}" == file://* ]] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; then
+    if [[ "${effective_repo,,}" == file://* ]] && { [ "${EUID:-$(id -u)}" -eq 0 ] || [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; }; then
         LAST_GIT_ERR="file:// repository URLs are disallowed"
         return 1
     fi
@@ -1004,19 +1178,19 @@ resolve_remote_ref() {
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
             effective_repo="https://github.com/${BASH_REMATCH[1]}"
         fi
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c protocol.allow=never -c protocol.https.allow=always ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
         rc=$?
-    elif [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
+    elif [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
         out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
         if _prepare_admin_vault_ssh_key "$vault_ssh"; then
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always -c http.followRedirects=false ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
             rm -f "$vault_ssh" 2>/dev/null || true
         else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always -c http.followRedirects=false ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
         fi
     fi
@@ -1066,15 +1240,24 @@ if top in ("conf", ".ssh", "backup", "tmp"):
 home_fd = os.open(user_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
     try:
-        st = os.lstat(top, dir_fd=home_fd)
-        if not stat.S_ISDIR(st.st_mode):
-            sys.exit(1)
+        top_fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
     except FileNotFoundError:
         os.mkdir(top, 0o700, dir_fd=home_fd)
         top_fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
         try:
             os.fchown(top_fd, uid, gid)
             os.fchmod(top_fd, 0o700)
+        finally:
+            os.close(top_fd)
+    else:
+        try:
+            tst = os.fstat(top_fd)
+            if os.geteuid() == 0:
+                if tst.st_uid == 0 and uid != 0:
+                    os.fchown(top_fd, uid, gid)
+                    os.fchmod(top_fd, 0o700)
+                elif tst.st_uid != uid:
+                    sys.exit(1)
         finally:
             os.close(top_fd)
 finally:
@@ -1093,21 +1276,45 @@ _read_zip_commit_sha() {
     local zip_path="$1"
     [ -e "$zip_path" ] && [ ! -L "$zip_path" ] || return 1
     python3 - "$zip_path" << 'PYEOF' 9>&- 2>/dev/null
+import fcntl
 import os
 import re
 import stat
 import sys
 import zipfile
 
-zpath = sys.argv[1]
-fd = os.open(zpath, os.O_RDONLY | os.O_NOFOLLOW)
+zpath = os.path.normpath(sys.argv[1])
+parent_dir = os.path.dirname(zpath)
+zip_name = os.path.basename(zpath)
+if not parent_dir or not zip_name or zip_name in (".", ".."):
+    sys.exit(1)
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+o_nonblock = getattr(os, "O_NONBLOCK", 0)
+file_flags = os.O_RDONLY | os.O_NOFOLLOW | o_nonblock
+
+home_fd = -1
+parent_fd = -1
+fd = -1
 fh = None
 try:
+    if os.path.basename(parent_dir) == "git" and os.path.dirname(parent_dir):
+        user_home = os.path.dirname(parent_dir)
+        home_fd = os.open(user_home, dir_flags)
+        parent_fd = os.open("git", dir_flags, dir_fd=home_fd)
+    else:
+        parent_fd = os.open(parent_dir, dir_flags)
+
+    fd = os.open(zip_name, file_flags, dir_fd=parent_fd)
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
-        os.close(fd)
         sys.exit(1)
+    if o_nonblock:
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        if fl & o_nonblock:
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl & ~o_nonblock)
     fh = os.fdopen(fd, "rb")
+    fd = -1
     with zipfile.ZipFile(fh, "r") as zf:
         cmt = (zf.comment or b"").decode("ascii", errors="ignore").strip().lower()
         if re.match(r"^[0-9a-f]{40}$", cmt):
@@ -1115,19 +1322,33 @@ try:
             sys.exit(0)
     sys.exit(1)
 except Exception:
-    if fh is None:
+    sys.exit(1)
+finally:
+    if fh is not None:
+        try:
+            fh.close()
+        except OSError:
+            pass
+    if fd >= 0:
         try:
             os.close(fd)
         except OSError:
             pass
-    sys.exit(1)
-finally:
-    if fh is not None:
-        fh.close()
+    if parent_fd >= 0:
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
+    if home_fd >= 0:
+        try:
+            os.close(home_fd)
+        except OSError:
+            pass
 PYEOF
 }
 
 # Descriptor-pinned O_NOFOLLOW atomic publisher for inert mirror .zip archives (0600 <user>:<group>).
+# Drops privileges to target uid:gid when running as root so kernel disk quotas (EDQUOT) apply.
 _install_zip_atomic() {
     local user_home="$1"
     local zip_rel="$2"
@@ -1151,46 +1372,72 @@ if len(parts) != 2 or parts[0] != "git" or not parts[1].endswith(".zip") or any(
     sys.exit(1)
 
 zip_name = parts[1]
+
+
+def _write_and_replace(git_fd: int, src_fd: int, do_chown: bool) -> None:
+    try:
+        est = os.stat(zip_name, dir_fd=git_fd, follow_symlinks=False)
+        if stat.S_ISDIR(est.st_mode):
+            sys.exit(1)
+    except FileNotFoundError:
+        pass
+
+    tmp_name = f".{zip_name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=git_fd)
+    try:
+        os.lseek(src_fd, 0, os.SEEK_SET)
+        while True:
+            chunk = os.read(src_fd, 1048576)
+            if not chunk:
+                break
+            mv = memoryview(chunk)
+            sent = 0
+            while sent < len(chunk):
+                sent += os.write(tfd, mv[sent:])
+        if do_chown:
+            os.fchown(tfd, uid, gid)
+        os.fchmod(tfd, 0o600)
+        os.fsync(tfd)
+        os.close(tfd)
+        tfd = -1
+        os.replace(tmp_name, zip_name, src_dir_fd=git_fd, dst_dir_fd=git_fd)
+    except BaseException:
+        if tfd >= 0:
+            try:
+                os.close(tfd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=git_fd)
+        except OSError:
+            pass
+        raise
+
+
 home_fd = os.open(user_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
     git_fd = os.open("git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
     try:
+        src_fd = os.open(stage_zip, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            est = os.stat(zip_name, dir_fd=git_fd, follow_symlinks=False)
-            if stat.S_ISDIR(est.st_mode):
-                sys.exit(1)
-        except FileNotFoundError:
-            pass
-
-        tmp_name = f".{zip_name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=git_fd)
-        try:
-            with open(stage_zip, "rb") as src:
-                while True:
-                    chunk = src.read(1048576)
-                    if not chunk:
-                        break
-                    mv = memoryview(chunk)
-                    sent = 0
-                    while sent < len(chunk):
-                        sent += os.write(tfd, mv[sent:])
-            os.fchown(tfd, uid, gid)
-            os.fchmod(tfd, 0o600)
-            os.fsync(tfd)
-            os.close(tfd)
-            tfd = -1
-            os.replace(tmp_name, zip_name, src_dir_fd=git_fd, dst_dir_fd=git_fd)
-        except Exception:
-            if tfd >= 0:
-                try:
-                    os.close(tfd)
-                except OSError:
-                    pass
-            try:
-                os.unlink(tmp_name, dir_fd=git_fd)
-            except OSError:
-                pass
-            raise
+            if os.geteuid() == 0 and (uid != 0 or gid != 0):
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.setgroups([])
+                        os.setgid(gid)
+                        os.setuid(uid)
+                        _write_and_replace(git_fd, src_fd, do_chown=False)
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(1)
+                _, status = os.waitpid(pid, 0)
+                if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                    sys.exit(1)
+            else:
+                _write_and_replace(git_fd, src_fd, do_chown=(os.geteuid() == 0))
+        finally:
+            os.close(src_fd)
     finally:
         os.close(git_fd)
 finally:
@@ -1235,7 +1482,7 @@ sync_zip_archive() {
     fi
 
     if [ "$(id -u)" -eq 0 ]; then
-        install -d -m 0711 -o root -g root "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
+        install -d -m 0700 -o root -g root "$STAGE_BASE" || { LAST_GIT_ERR="Failed to prepare staging directory $STAGE_BASE"; return 1; }
         local free_mb
         free_mb=$(df -Pm "$STAGE_BASE" 2>/dev/null | awk 'NR==2 {print $4}')
         if [[ "$free_mb" =~ ^[0-9]+$ ]] && [ "$free_mb" -lt "${MIN_STAGE_FREE_MB:-1024}" ]; then
@@ -1251,16 +1498,18 @@ sync_zip_archive() {
     stage_zip="$stage_dir/archive.zip"
     git init --bare -q "$stage_git" || { LAST_GIT_ERR="Failed to initialize temporary bare staging repo"; rm -rf "$stage_dir"; return 1; }
 
-    local t_prefix=()
+    local t_prefix=() arch_prefix=()
     command -v timeout >/dev/null 2>&1 && t_prefix=(timeout "${GIT_FETCH_TIMEOUT:-300}")
+    command -v timeout >/dev/null 2>&1 && arch_prefix=(timeout "${GIT_ARCHIVE_TIMEOUT:-300}")
 
     effective_repo="$repo"
-    if [[ "$effective_repo" == -* ]] || [[ "${effective_repo,,}" == ext::* ]]; then
+    if [[ "$effective_repo" == -* ]] || [[ "${effective_repo,,}" == ext::* ]] || \
+       [[ "$effective_repo" =~ ^git@- ]] || [[ "${effective_repo,,}" =~ ^ssh://- ]] || [[ "${effective_repo,,}" =~ ^ssh://[^/@]*@- ]]; then
         LAST_GIT_ERR="Unsafe repository URL protocol or leading dash rejected"
         rm -rf "$stage_dir"
         return 1
     fi
-    if [[ "${effective_repo,,}" == file://* ]] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; then
+    if [[ "${effective_repo,,}" == file://* ]] && { [ "${EUID:-$(id -u)}" -eq 0 ] || [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; }; then
         LAST_GIT_ERR="file:// repository URLs are disallowed"
         rm -rf "$stage_dir"
         return 1
@@ -1286,19 +1535,19 @@ sync_zip_archive() {
         if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
             effective_repo="https://github.com/${BASH_REMATCH[1]}"
         fi
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
         rc=$?
-    elif [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
+    elif [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
         out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.file.allow=always fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
         if _prepare_admin_vault_ssh_key "$vault_ssh"; then
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
             rm -f "$vault_ssh" 2>/dev/null || true
         else
-            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         fi
     fi
@@ -1309,13 +1558,29 @@ sync_zip_archive() {
         return 1
     fi
 
+    local max_stage_kb stage_kb
+    max_stage_kb=$(( ${MAX_STAGE_SIZE_MB:-1024} * 1024 ))
+    stage_kb=$(du -sk "$stage_git" 2>/dev/null | awk '{print $1}')
+    if [[ "$stage_kb" =~ ^[0-9]+$ ]] && [ "$max_stage_kb" -gt 0 ] && [ "$stage_kb" -gt "$max_stage_kb" ]; then
+        LAST_GIT_ERR="Staged repository exceeds maximum size limit (${MAX_STAGE_SIZE_MB:-1024} MB)"
+        log_git_output "$LAST_GIT_ERR"
+        rm -rf "$stage_dir"
+        return 1
+    fi
+
     SYNC_COMMIT_SHA=$(git --git-dir="$stage_git" rev-parse 'refs/mirror/target^{commit}' 2>/dev/null || git --git-dir="$stage_git" rev-parse refs/mirror/target 2>/dev/null || true)
     SYNC_COMMIT_SHORT=$(git --git-dir="$stage_git" log -1 --no-show-signature --format="%h" "$SYNC_COMMIT_SHA" 2>/dev/null || printf '%s' "${SYNC_COMMIT_SHA:0:7}")
     SYNC_COMMIT_DATE=$(git --git-dir="$stage_git" log -1 --no-show-signature --date=format:"%Y-%m-%d %H:%M" --format="%cd" "$SYNC_COMMIT_SHA" 2>/dev/null || true)
     SYNC_COMMIT_MSG=$(git --git-dir="$stage_git" log -1 --no-show-signature --format="%s" "$SYNC_COMMIT_SHA" 2>/dev/null | head -c 140 || true)
 
-    out=$(git --git-dir="$stage_git" -c core.hooksPath=/dev/null archive --format=zip --prefix="${slug}/" -o "$stage_zip" "$SYNC_COMMIT_SHA" 9>&- 2>&1)
+    out=$("${arch_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null archive --format=zip --prefix="${slug}/" -o "$stage_zip" "$SYNC_COMMIT_SHA" 9>&- 2>&1)
     rc=$?
+    if [ "$rc" -eq 124 ]; then
+        LAST_GIT_ERR="git archive timed out after ${GIT_ARCHIVE_TIMEOUT:-300}s for $slug"
+        log_git_output "$LAST_GIT_ERR"
+        rm -rf "$stage_dir"
+        return 1
+    fi
     if [ "$rc" -ne 0 ] || [ ! -s "$stage_zip" ]; then
         LAST_GIT_ERR="${out:-Failed to create ZIP archive for $slug}"
         log_git_output "$LAST_GIT_ERR"
@@ -1342,8 +1607,114 @@ PYEOF
         return 1
     fi
 
+    local quota_err=""
+    if ! quota_err=$(python3 - "$user" "$user_home" "$zip_rel" "$stage_zip" "$scope" "${HESTIA:-/usr/local/hestia}" "${MAX_REPO_ZIP_MB:-512}" "${MAX_USER_MIRROR_DISK_MB:-2048}" "${MIN_HOME_FREE_MB:-64}" << 'PYEOF' 9>&- 2>&1
+import os, re, shutil, stat, subprocess, sys
+
+user, user_home, zip_rel, stage_zip, scope, hestia_root, max_repo_mb_s, max_user_mb_s, min_home_mb_s = sys.argv[1:10]
+try:
+    max_repo_bytes = int(max_repo_mb_s) * 1024 * 1024
+except ValueError:
+    max_repo_bytes = 512 * 1024 * 1024
+try:
+    max_user_bytes = int(max_user_mb_s) * 1024 * 1024
+except ValueError:
+    max_user_bytes = 2048 * 1024 * 1024
+try:
+    min_home_bytes = int(min_home_mb_s) * 1024 * 1024
+except ValueError:
+    min_home_bytes = 64 * 1024 * 1024
+
+stage_bytes = os.path.getsize(stage_zip)
+if max_repo_bytes > 0 and stage_bytes > max_repo_bytes:
+    print(f"Mirror archive ({stage_bytes} bytes) exceeds maximum per-mirror limit ({max_repo_bytes} bytes)")
+    sys.exit(1)
+
+target_name = os.path.basename(zip_rel)
+total_git_bytes = 0
+existing_target_bytes = 0
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+home_fd = -1
+git_fd = -1
+try:
+    home_fd = os.open(user_home, dir_flags)
+    git_fd = os.open("git", dir_flags, dir_fd=home_fd)
+    for fname in os.listdir(git_fd):
+        try:
+            st = os.stat(fname, dir_fd=git_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total_git_bytes += st.st_size
+            if fname == target_name:
+                existing_target_bytes = st.st_size
+except OSError:
+    pass
+finally:
+    if git_fd >= 0:
+        os.close(git_fd)
+    if home_fd >= 0:
+        os.close(home_fd)
+
+delta_bytes = max(0, stage_bytes - existing_target_bytes)
+projected_git_bytes = total_git_bytes - existing_target_bytes + stage_bytes
+
+if scope == "user" and max_user_bytes > 0 and projected_git_bytes > max_user_bytes:
+    print(f"User mirror disk cap exceeded ({projected_git_bytes} > {max_user_bytes} bytes)")
+    sys.exit(1)
+
+uconf = os.path.join(hestia_root, "data", "users", user, "user.conf")
+if os.path.isfile(uconf) and not os.path.islink(uconf):
+    uvals = {}
+    with open(uconf, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            ln = raw.strip()
+            if "=" in ln and not ln.startswith("#"):
+                k, v = ln.split("=", 1)
+                uvals[k.strip()] = v.strip().strip("'\"")
+    dq_raw = uvals.get("DISK_QUOTA", "")
+    ud_raw = uvals.get("U_DISK", "0")
+    if dq_raw.isdigit() and int(dq_raw) > 0:
+        quota_bytes = int(dq_raw) * 1024 * 1024
+        u_disk_bytes = (int(ud_raw) * 1024 * 1024) if ud_raw.isdigit() else 0
+        if projected_git_bytes > quota_bytes or (u_disk_bytes + delta_bytes) > quota_bytes:
+            print(f"User HestiaCP disk quota exceeded (limit {dq_raw} MB)")
+            sys.exit(1)
+
+if os.geteuid() == 0:
+    try:
+        stv = os.statvfs(user_home)
+        avail_bytes = stv.f_bavail * stv.f_frsize
+        if avail_bytes < (delta_bytes + min_home_bytes):
+            print(f"Insufficient free space in {user_home} for mirror publish")
+            sys.exit(1)
+    except OSError:
+        pass
+
+    qbin = shutil.which("quota")
+    if qbin and re.match(r"^[A-Za-z0-9._-]+$", user):
+        try:
+            proc = subprocess.run([qbin, "-u", "-w", "-p", user], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=False)
+            for line in proc.stdout.splitlines():
+                cols = line.split()
+                if len(cols) >= 4 and cols[0].startswith("/") and cols[1].isdigit() and cols[3].isdigit():
+                    used_kb = int(cols[1])
+                    hard_kb = int(cols[3])
+                    if hard_kb > 0 and (used_kb * 1024 + delta_bytes) > (hard_kb * 1024):
+                        print(f"Linux filesystem disk quota exceeded for {user}")
+                        sys.exit(1)
+        except Exception:
+            pass
+PYEOF
+    ); then
+        LAST_GIT_ERR="${quota_err:-Disk quota or size limit exceeded for $slug}"
+        log_git_output "$LAST_GIT_ERR"
+        rm -rf "$stage_dir"
+        return 1
+    fi
+
     if ! _install_zip_atomic "$user_home" "$zip_rel" "$stage_zip" "$user"; then
-        LAST_GIT_ERR="Failed to install $zip_rel atomically for $user"
+        LAST_GIT_ERR="Failed to install $zip_rel atomically for $user (check disk quota or permissions)"
         rm -rf "$stage_dir"
         return 1
     fi
@@ -1453,12 +1824,34 @@ headers = dict([
 
 token_expiration = None
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        orig_p = urllib.parse.urlparse(req.full_url)
+        new_p = urllib.parse.urlparse(new_req.full_url)
+        if (new_p.scheme or "").lower() not in ("https", "http"):
+            raise urllib.error.HTTPError(new_req.full_url, code, "Blocked unsafe redirect scheme", headers, fp)
+        if (
+            (orig_p.scheme or "").lower() != (new_p.scheme or "").lower()
+            or (orig_p.hostname or "").lower() != (new_p.hostname or "").lower()
+            or orig_p.port != new_p.port
+        ):
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for hk in list(hdr_map.keys()):
+                    if hk.lower() == "authorization":
+                        del hdr_map[hk]
+        return new_req
+
+_api_opener = urllib.request.build_opener(_SafeRedirectHandler)
+
 def api_get(path):
     global token_expiration
     url = f"{api_base}{path}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _api_opener.open(req, timeout=10) as resp:
             exp = resp.headers.get("github-authentication-token-expiration")
             if exp and not token_expiration:
                 token_expiration = exp.strip()
@@ -1805,7 +2198,7 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
         [ "$scope" = "user" ] && [ "$user" = "${OPT_SCOPE#user:}" ] || continue
     fi
 
-    if [ -n "$OPT_MIRROR_ID" ] && [ "$mirror_id" != "$OPT_MIRROR_ID" ]; then
+    if [ -n "$OPT_MIRROR_ID" ] && [[ ",${OPT_MIRROR_ID}," != *",${mirror_id},"* ]]; then
         continue
     fi
 
@@ -1829,7 +2222,9 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
     fi
 
     # Validate repository URL and branch before any Git invocation (defense in depth)
-    if [ -z "$repo" ] || [[ "$repo" == -* ]] || [[ "${repo,,}" == ext::* ]] || { [[ "${repo,,}" == file://* ]] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; }; then
+    if [ -z "$repo" ] || [[ "$repo" == -* ]] || [[ "${repo,,}" == ext::* ]] || \
+       [[ "$repo" =~ ^git@- ]] || [[ "${repo,,}" =~ ^ssh://- ]] || [[ "${repo,,}" =~ ^ssh://[^/@]*@- ]] || \
+       { [[ "${repo,,}" == file://* ]] && { [ "${EUID:-$(id -u)}" -eq 0 ] || [ "${HESTIA_MIRROR_TEST_MODE:-0}" != "1" ]; }; }; then
         msg="Invalid or unsafe repository URL '$safe_repo'."
         log "$log_prefix ERROR: $msg"
         REPOS_FAILED+=("$user/$safe_repo: $msg")

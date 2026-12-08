@@ -50,7 +50,7 @@ fi
 install -d -o root -g root -m 0700 /etc/hestiacp-github-mirror.d
 install -d -o root -g root -m 0700 /etc/hestiacp-github-mirror.d/users
 install -d -o root -g root -m 0700 /etc/hestiacp-github-mirror.d/vault
-install -d -o root -g root -m 0711 /var/lib/hestiacp-github-mirror
+install -d -o root -g root -m 0700 /var/lib/hestiacp-github-mirror
 install -d -o root -g root -m 0700 /var/lib/hestiacp-github-mirror/cache
 
 if [ "$INSTALL_UI" = true ]; then

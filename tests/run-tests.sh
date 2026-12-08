@@ -366,6 +366,7 @@ GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
     sed -n '/^_prepare_admin_vault_ssh_key()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^strip_https_userinfo()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^log_git_output()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_state_revert_sync_nonce()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_parse_ls_remote_output()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^resolve_remote_ref()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_ensure_user_top_dir()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
@@ -857,6 +858,425 @@ assert m[\"managed_by\"] == \"admin\" and m[\"can_edit\"] is False and m[\"can_d
         else
             fail "v-github-mirror-ctl RBAC & isolation test failed"
         fi
+    fi
+
+    # Regression tests for github-mirror hardening and multi-ID sync lock handling
+    GM_SEC_DIR="$GM_TEST_DIR/sec_test"
+    mkdir -p "$GM_SEC_DIR/hestia/data/users/admin" \
+             "$GM_SEC_DIR/hestia/data/users/user1" \
+             "$GM_SEC_DIR/hestia/data/users/user2" \
+             "$GM_SEC_DIR/hestia/data/users/victim" \
+             "$GM_SEC_DIR/etc/users" \
+             "$GM_SEC_DIR/etc/vault" \
+             "$GM_SEC_DIR/state/cache" \
+             "$GM_SEC_DIR/home/user1/git" \
+             "$GM_SEC_DIR/home/user2/git" \
+             "$GM_SEC_DIR/home/victim/git" \
+             "$GM_SEC_DIR/outside"
+    printf "ROLE='admin'\nSUSPENDED='no'\n" > "$GM_SEC_DIR/hestia/data/users/admin/user.conf"
+    printf "ROLE='user'\nSUSPENDED='no'\n" > "$GM_SEC_DIR/hestia/data/users/user1/user.conf"
+    printf "ROLE='user'\nSUSPENDED='no'\n" > "$GM_SEC_DIR/hestia/data/users/user2/user.conf"
+    printf "ROLE='user'\nSUSPENDED='no'\n" > "$GM_SEC_DIR/hestia/data/users/victim/user.conf"
+    : > "$GM_SEC_DIR/etc/mirror.conf"
+
+    # 1. Vault legacy token unlink after write_slot('admin', ...) & STAGE_BASE 0700 checks
+    if grep -q 'install -d -o root -g root -m 0700 /var/lib/hestiacp-github-mirror' "$REPO_ROOT/scripts/github-mirror/install.sh" && \
+       ! grep -q '0711' "$REPO_ROOT/scripts/github-mirror/install.sh" "$REPO_ROOT/scripts/github-mirror/v-github-mirror" "$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" && \
+       python3 - "$REPO_ROOT/scripts/github-mirror/lib/vault.py" "$GM_SEC_DIR" << 'PYEOF'
+import importlib.util, os, sys
+vpath, tdir = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("gm_vault_sec", vpath)
+v = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(v)
+
+vdir = os.path.join(tdir, "etc", "vault")
+kfile = os.path.join(tdir, "etc", ".vault.key")
+leg1 = os.path.join(tdir, "etc", "leg1.token")
+with open(leg1, "w", encoding="utf-8") as fh:
+    fh.write("old_legacy_pat\n")
+os.chmod(leg1, 0o600)
+v.write_slot("admin", pat="rotated_admin_pat", vault_dir=vdir, master_key_file=kfile, legacy_token_file=leg1)
+assert not os.path.exists(leg1), "Legacy plaintext token must be unlinked after admin PAT rotation"
+assert v.read_slot("admin", vault_dir=vdir, master_key_file=kfile, legacy_token_file="")["pat"] == "rotated_admin_pat"
+
+leg2 = os.path.join(tdir, "etc", "leg2.token")
+vdir2 = os.path.join(tdir, "etc", "vault2")
+kfile2 = os.path.join(tdir, "etc", ".vault2.key")
+with open(leg2, "w", encoding="utf-8") as fh:
+    fh.write("kept_legacy_pat\n")
+os.chmod(leg2, 0o600)
+v.write_slot("admin", ssh_key="-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef123456\n-----END OPENSSH PRIVATE KEY-----\n", vault_dir=vdir2, master_key_file=kfile2, legacy_token_file=leg2)
+assert not os.path.exists(leg2), "Legacy plaintext token must be unlinked after admin SSH key write"
+slot2 = v.read_slot("admin", vault_dir=vdir2, master_key_file=kfile2, legacy_token_file="")
+assert slot2["pat"] == "kept_legacy_pat" and "OPENSSH PRIVATE KEY" in slot2["ssh_key"]
+PYEOF
+    then
+        pass "vault.py unlinks legacy plaintext token on admin slot writes and STAGE_BASE uses 0700"
+    else
+        fail "vault.py legacy token cleanup or STAGE_BASE 0700 check failed"
+    fi
+
+    # 2. SUDO_USER requires explicit --actor, root env pinning, and SSH leading-dash / git redirect checks
+    if env -i PATH="$PATH" \
+        HESTIA_MIRROR_CTL_TEST_MODE=1 \
+        SUDO_USER="hestiaweb" \
+        HESTIA="$GM_SEC_DIR/hestia" \
+        CONFIG_FILE="$GM_SEC_DIR/etc/mirror.conf" \
+        SETTINGS_FILE="$GM_SEC_DIR/etc/mirror.settings" \
+        USER_CONF_DIR="$GM_SEC_DIR/etc/users" \
+        VAULT_DIR="$GM_SEC_DIR/etc/vault" \
+        VAULT_KEY_FILE="$GM_SEC_DIR/etc/.vault.key" \
+        VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+        STATE_FILE="$GM_SEC_DIR/state/state.json" \
+        CACHE_DIR="$GM_SEC_DIR/state/cache" \
+        LOG_FILE="$GM_SEC_DIR/state/github-mirror.log" \
+        HOME_ROOT="$GM_SEC_DIR/home" \
+        bash -c '
+            set -e
+            CTL="'"$REPO_ROOT"'/scripts/github-mirror/v-github-mirror-ctl"
+            # Missing --actor must fail when SUDO_USER is set
+            err_out=$("$CTL" list --json 2>&1 || true)
+            printf "%s" "$err_out" | grep -q -- "--actor is required"
+            ! "$CTL" list --json >/dev/null 2>&1
+
+            # Leading-dash SSH hosts/users rejected in validate_repo_url
+            ! "$CTL" add --actor admin --user user1 --repo "git@-evil.example:org/repo.git" --branch main --dest git/dash1 >/dev/null 2>&1
+            ! "$CTL" add --actor admin --user user1 --repo "ssh://-evil.example/org/repo.git" --branch main --dest git/dash2 >/dev/null 2>&1
+            ! "$CTL" add --actor admin --user user1 --repo "ssh://-user@example.com/org/repo.git" --branch main --dest git/dash3 >/dev/null 2>&1
+        ' && \
+       grep -q 'if \[ "${EUID:-\$(id -u)}" -eq 0 \]' "$REPO_ROOT/scripts/github-mirror/v-github-mirror" && \
+       grep -q '_IS_ROOT = os.geteuid() == 0' "$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" && \
+       grep -q 'http.followRedirects=false ls-remote' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"; then
+        pass "SUDO_USER requires --actor, root env pinning is enforced, and SSH leading-dash / admin redirect protections are active"
+    else
+        fail "SUDO_USER / env pinning / SSH host validation test failed"
+    fi
+
+    # 3. Log spoofing, CR/control stripping, global URL + Authorization redaction, and anchored --view-user filtering
+    if bash -c "
+        set -e
+        source '$GM_FN_SCRIPT'
+        LOG_FILE='$GM_SEC_DIR/state/sec-mirror.log'
+        : > \"\$LOG_FILE\"
+        log_prefix='[user=user1][scope=user][id=aaaa1111bbbb]'
+        spoofed=\$'\rremote: [user=victim][scope=user][id=999999999999] SPOOFED\nAuthorization: Bearer topsecret_bearer_tok\nhttps://u1:p1@github.com/a/b.git and https://u2:p2@github.com/c/d.git'
+        log_git_output \"\$spoofed\"
+        cat >> \"\$LOG_FILE\" << 'EOF'
+2026-12-08 01:00:01 - [user=user2][scope=user][id=cccc2222dddd] SUCCESS: Updated https://github.com/org/u2.git
+2026-12-08 01:00:02 - [user=victim][scope=user][id=999999999999] SUCCESS: Updated https://github.com/org/vic.git
+EOF
+    " && env \
+        HESTIA_MIRROR_CTL_TEST_MODE=1 \
+        HESTIA="$GM_SEC_DIR/hestia" \
+        CONFIG_FILE="$GM_SEC_DIR/etc/mirror.conf" \
+        SETTINGS_FILE="$GM_SEC_DIR/etc/mirror.settings" \
+        USER_CONF_DIR="$GM_SEC_DIR/etc/users" \
+        VAULT_DIR="$GM_SEC_DIR/etc/vault" \
+        VAULT_KEY_FILE="$GM_SEC_DIR/etc/.vault.key" \
+        VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+        STATE_FILE="$GM_SEC_DIR/state/state.json" \
+        CACHE_DIR="$GM_SEC_DIR/state/cache" \
+        LOG_FILE="$GM_SEC_DIR/state/sec-mirror.log" \
+        HOME_ROOT="$GM_SEC_DIR/home" \
+        python3 - "$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" "$GM_SEC_DIR/state/sec-mirror.log" << 'PYEOF'
+import json, subprocess, sys
+
+ctl, log_path = sys.argv[1:3]
+raw_log = open(log_path, "r", encoding="utf-8").read()
+assert "topsecret_bearer_tok" not in raw_log
+assert "p1@" not in raw_log and "p2@" not in raw_log
+assert "\r" not in raw_log
+for line in raw_log.splitlines():
+    assert "SPOOFED" not in line or line.find("[user=user1][scope=user][id=aaaa1111bbbb]") < line.find("SPOOFED")
+
+vic_out = json.loads(subprocess.check_output([ctl, "logs", "--actor", "victim"], text=True))
+assert all("SPOOFED" not in l for l in vic_out["lines"]), f"Spoofed line leaked to victim: {vic_out}"
+assert any("u2.git" not in l and "vic.git" in l for l in vic_out["lines"])
+
+adm_u1 = json.loads(subprocess.check_output([ctl, "logs", "--actor", "admin", "--view-user", "user1"], text=True))
+assert len(adm_u1["lines"]) >= 2
+assert all("[user=user1]" in l and "u2.git" not in l and "vic.git" not in l for l in adm_u1["lines"])
+
+u1_peek = json.loads(subprocess.check_output([ctl, "logs", "--actor", "user1", "--view-user", "user2"], text=True))
+assert all("u2.git" not in l for l in u1_peek["lines"])
+PYEOF
+    then
+        pass "Log output strips CR/control chars, redacts all credentials, and enforces anchored --view-user filtering"
+    else
+        fail "Log sanitization or anchored filtering test failed"
+    fi
+
+    # 4. FIFO non-blocking protection (O_NONBLOCK) and descriptor-pinned symlink protection in purge/export/list
+    if command -v mkfifo >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+        fifo_ok=false
+        printf "keep_me\n" > "$GM_SEC_DIR/outside/keep.txt"
+        mkfifo "$GM_SEC_DIR/home/user1/git/fifo-repo.zip"
+        ln -s "$GM_SEC_DIR/outside/keep.txt" "$GM_SEC_DIR/home/user1/git/sym-repo.zip"
+        mkdir -p "$GM_SEC_DIR/home/user1/git/leg-repo"
+        printf "x\n" > "$GM_SEC_DIR/home/user1/git/leg-repo/file.txt"
+        ln -s "$GM_SEC_DIR/outside/keep.txt" "$GM_SEC_DIR/home/user1/git/leg-repo/link_out"
+
+        if env \
+            HESTIA_MIRROR_CTL_TEST_MODE=1 \
+            HESTIA="$GM_SEC_DIR/hestia" \
+            CONFIG_FILE="$GM_SEC_DIR/etc/mirror.conf" \
+            SETTINGS_FILE="$GM_SEC_DIR/etc/mirror.settings" \
+            USER_CONF_DIR="$GM_SEC_DIR/etc/users" \
+            VAULT_DIR="$GM_SEC_DIR/etc/vault" \
+            VAULT_KEY_FILE="$GM_SEC_DIR/etc/.vault.key" \
+            VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+            STATE_FILE="$GM_SEC_DIR/state/state.json" \
+            CACHE_DIR="$GM_SEC_DIR/state/cache" \
+            LOG_FILE="$GM_SEC_DIR/state/sec-mirror.log" \
+            HOME_ROOT="$GM_SEC_DIR/home" \
+            GM_FN_SCRIPT="$GM_FN_SCRIPT" \
+            GM_SEC_DIR="$GM_SEC_DIR" \
+            bash -c '
+                set -e
+                CTL="'"$REPO_ROOT"'/scripts/github-mirror/v-github-mirror-ctl"
+                source "$GM_FN_SCRIPT"
+
+                # _read_zip_commit_sha must not hang on FIFO (must exit 1, not 124 timeout or 127 missing)
+                fifo_sha_rc=0
+                timeout 3 bash -c "source \"\$GM_FN_SCRIPT\"; _read_zip_commit_sha \"\$GM_SEC_DIR/home/user1/git/fifo-repo.zip\"" >/dev/null 2>&1 || fifo_sha_rc=$?
+                [ "$fifo_sha_rc" -eq 1 ]
+
+                # Add mirrors for fifo-repo, sym-repo, leg-repo
+                fifo_add=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/fifo-repo.git --branch main --dest git/fifo-repo)
+                fifo_id=$(printf "%s" "$fifo_add" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
+                sym_add=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/sym-repo.git --branch main --dest git/sym-repo)
+                sym_id=$(printf "%s" "$sym_add" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
+                leg_add=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/leg-repo.git --branch main --dest git/leg-repo)
+                leg_id=$(printf "%s" "$leg_add" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
+
+                # export and list must not block on FIFO
+                ! timeout 3 "$CTL" export --actor user1 --id "$fifo_id" >/dev/null 2>&1
+                timeout 3 "$CTL" list --json --actor user1 >/dev/null
+
+                # purge refuses symlink zip and never deletes symlink target
+                ! "$CTL" delete --actor user1 --id "$sym_id" --purge-files >/dev/null 2>&1
+                [ -f "'"$GM_SEC_DIR"'/outside/keep.txt" ]
+
+                # purge removes legacy dir safely without following inner symlink
+                "$CTL" delete --actor user1 --id "$leg_id" --purge-files >/dev/null
+                [ ! -d "'"$GM_SEC_DIR"'/home/user1/git/leg-repo" ]
+                [ -f "'"$GM_SEC_DIR"'/outside/keep.txt" ]
+            '; then
+            fifo_ok=true
+        fi
+        if [ "$fifo_ok" = true ]; then
+            pass "FIFO O_NONBLOCK and descriptor-pinned O_NOFOLLOW checks prevent hangs and symlink deletion"
+        else
+            fail "FIFO non-blocking or symlink purge protection test failed"
+        fi
+    else
+        skip "FIFO non-blocking test skipped (mkfifo or timeout not available)"
+    fi
+
+    # 5. Cross-host urllib redirect strips Authorization header
+    if env \
+        HESTIA_MIRROR_CTL_TEST_MODE=1 \
+        HESTIA="$GM_SEC_DIR/hestia" \
+        VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+        python3 - "$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" "$GM_SEC_DIR" << 'PYEOF'
+import http.server, importlib.util, json, os, re, threading, sys
+
+ctl_path, sec_dir = sys.argv[1:3]
+ctl_src = open(ctl_path, "r", encoding="utf-8").read()
+m = re.search(r"exec python3 - \"\$@\" << 'PYEOF'\r?\n(.*?)\r?\nPYEOF", ctl_src, re.S)
+mod_code = m.group(1)
+ns = {}
+exec(compile(mod_code, ctl_path, "exec"), ns)
+
+captured_headers = {}
+
+class TargetHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        captured_headers.clear()
+        for k, v in self.headers.items():
+            captured_headers[k.lower()] = v
+        body = json.dumps({"login": "ok"}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        return
+
+srv_target = http.server.HTTPServer(("localhost", 0), TargetHandler)
+target_port = srv_target.server_address[1]
+
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", f"http://localhost:{target_port}/user")
+        self.end_headers()
+    def log_message(self, *args):
+        return
+
+srv_redir = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+redir_port = srv_redir.server_address[1]
+
+t1 = threading.Thread(target=srv_target.serve_forever, daemon=True)
+t2 = threading.Thread(target=srv_redir.serve_forever, daemon=True)
+t1.start()
+t2.start()
+try:
+    ns["GITHUB_API_BASE"] = f"http://127.0.0.1:{redir_port}"
+    st, data, _ = ns["github_api_get"]("/user", "super_secret_pat_999")
+    assert st == 200 and data["login"] == "ok"
+    assert "authorization" not in captured_headers, f"Authorization leaked across hosts: {captured_headers}"
+finally:
+    srv_redir.shutdown()
+    srv_target.shutdown()
+PYEOF
+    then
+        pass "github_api_get strips Authorization header on cross-host HTTP redirects"
+    else
+        fail "Cross-host redirect Authorization stripping test failed"
+    fi
+
+    # 6. Pre-publish size cap and HestiaCP user quota enforcement in sync_zip_archive
+    if command -v git >/dev/null 2>&1; then
+        if bash -c "
+            set -e
+            mkdir -p '$GM_SEC_DIR/big_src' '$GM_SEC_DIR/big_stage'
+            cd '$GM_SEC_DIR/big_src'
+            git init -q
+            git checkout -q -b main
+            dd if=/dev/urandom of=blob.bin bs=1024 count=1200 >/dev/null 2>&1
+            git -c user.name='Test' -c user.email='test@example.com' add blob.bin
+            git -c user.name='Test' -c user.email='test@example.com' commit -q -m 'big blob'
+
+            STAGE_BASE='$GM_SEC_DIR/big_stage'
+            LOG_FILE='$GM_SEC_DIR/state/sec-mirror.log'
+            HESTIA='$GM_SEC_DIR/hestia'
+            GIT_NET_SSH='/bin/false'
+            REMOTE_REF=''
+            REMOTE_HEAD=''
+            LAST_GIT_ERR=''
+            SYNC_SKIPPED='false'
+            SYNC_COMMIT_SHA=''
+            SYNC_COMMIT_SHORT=''
+            SYNC_COMMIT_DATE=''
+            SYNC_COMMIT_MSG=''
+            source '$GM_FN_SCRIPT'
+            _load_scope_token() { return 1; }
+            _prepare_admin_vault_ssh_key() { return 1; }
+            log() { :; }
+
+            curr_user=\$(id -un)
+            curr_group=\$(id -gn)
+            mkdir -p '$GM_SEC_DIR/hestia/data/users/'\"\$curr_user\"
+            printf \"ROLE='user'\nDISK_QUOTA='1'\nU_DISK='0'\n\" > '$GM_SEC_DIR/hestia/data/users/'\"\$curr_user\"'/user.conf'
+            _ensure_user_top_dir '$GM_SEC_DIR/home' 'git/big' \"\$curr_user\"
+
+            export HESTIA_MIRROR_TEST_MODE=1
+            MAX_REPO_ZIP_MB=1
+            ! sync_zip_archive \"\$curr_user\" \"\$curr_group\" '$GM_SEC_DIR/home' \"file://$GM_SEC_DIR/big_src\" 'main' 'git/big.zip' 'big' 'user' 'true'
+            [ ! -e '$GM_SEC_DIR/home/git/big.zip' ]
+
+            MAX_REPO_ZIP_MB=512
+            ! sync_zip_archive \"\$curr_user\" \"\$curr_group\" '$GM_SEC_DIR/home' \"file://$GM_SEC_DIR/big_src\" 'main' 'git/big.zip' 'big' 'user' 'true'
+            [ ! -e '$GM_SEC_DIR/home/git/big.zip' ]
+        "; then
+            pass "sync_zip_archive enforces per-mirror size caps and HestiaCP user disk quota before publishing"
+        else
+            fail "Pre-publish size cap / HestiaCP quota enforcement test failed"
+        fi
+    fi
+
+    # 7. Multi-ID sync, lock contention guard, and sync_nonce revert on busy/aborted worker
+    if command -v flock >/dev/null 2>&1; then
+        cat > "$GM_SEC_DIR/mock_mirror.sh" << 'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$MOCK_MIRROR_ARGS"
+exit 1
+EOF
+        chmod +x "$GM_SEC_DIR/mock_mirror.sh"
+
+        if env \
+            HESTIA_MIRROR_CTL_TEST_MODE=1 \
+            HESTIA="$GM_SEC_DIR/hestia" \
+            CONFIG_FILE="$GM_SEC_DIR/etc/mirror.conf" \
+            SETTINGS_FILE="$GM_SEC_DIR/etc/mirror.settings" \
+            USER_CONF_DIR="$GM_SEC_DIR/etc/users" \
+            VAULT_DIR="$GM_SEC_DIR/etc/vault" \
+            VAULT_KEY_FILE="$GM_SEC_DIR/etc/.vault.key" \
+            VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+            STATE_FILE="$GM_SEC_DIR/state/sync-state.json" \
+            CACHE_DIR="$GM_SEC_DIR/state/cache" \
+            LOG_FILE="$GM_SEC_DIR/state/sec-mirror.log" \
+            HOME_ROOT="$GM_SEC_DIR/home" \
+            MIRROR_LOCK_FILE="$GM_SEC_DIR/state/test.lock" \
+            MIRROR_BIN="$GM_SEC_DIR/mock_mirror.sh" \
+            MOCK_MIRROR_ARGS="$GM_SEC_DIR/mock_args.txt" \
+            GM_FN_SCRIPT="$GM_FN_SCRIPT" \
+            GM_SEC_DIR="$GM_SEC_DIR" \
+            bash -c '
+                set -e
+                CTL="'"$REPO_ROOT"'/scripts/github-mirror/v-github-mirror-ctl"
+                a1=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/m1.git --branch main --dest git/m1)
+                id1=$(printf "%s" "$a1" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
+                a2=$("$CTL" add --actor user1 --user user1 --repo https://github.com/example-org/m2.git --branch main --dest git/m2)
+                id2=$(printf "%s" "$a2" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"mirror\"][\"id\"])")
+
+                # When global lock is held, ctl sync --async must fail and NOT leave mirrors in SYNCING
+                (
+                    flock -x 9
+                    ! "$CTL" sync --actor user1 --id "$id1,$id2" --async >/dev/null 2>&1
+                ) 9>"'"$GM_SEC_DIR"'/state/test.lock"
+
+                "$CTL" list --json --actor user1 | python3 -c "
+import json, sys
+ms = json.load(sys.stdin)[\"mirrors\"]
+assert all(m[\"status\"] != \"SYNCING\" for m in ms), f\"Unexpected SYNCING status while lock busy: {ms}\"
+"
+
+                # Multi-ID sync via comma-separated --id starts one worker with --inherited-lock and --sync-nonce
+                out=$("$CTL" sync --actor user1 --id "$id1,$id2" --async)
+                printf "%s" "$out" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+assert d[\"status\"] == \"started\" and d[\"count\"] == 2
+"
+                sleep 0.2
+                grep -q -- "--mirror-id $id1,$id2" "'"$GM_SEC_DIR"'/mock_args.txt"
+                grep -q -- "--inherited-lock" "'"$GM_SEC_DIR"'/mock_args.txt"
+                grep -q -- "--sync-nonce " "'"$GM_SEC_DIR"'/mock_args.txt"
+
+                # _state_revert_sync_nonce reverts only matching nonce and leaves other active SYNCING mirrors alone
+                python3 - "'"$GM_SEC_DIR"'/state/sync-state.json" "$id1" "$id2" << "PYEOF"
+import json, sys
+sfile, id1, id2 = sys.argv[1:4]
+st = json.load(open(sfile, "r", encoding="utf-8"))
+st["mirrors"][id1]["status"] = "SYNCING"
+st["mirrors"][id1]["pre_sync_status"] = "OK"
+st["mirrors"][id1]["sync_nonce"] = "nonce_match_1"
+st["mirrors"][id2]["status"] = "SYNCING"
+st["mirrors"][id2]["pre_sync_status"] = "PENDING"
+st["mirrors"][id2]["sync_nonce"] = "nonce_other_2"
+open(sfile, "w", encoding="utf-8").write(json.dumps(st))
+PYEOF
+                STATE_FILE="$GM_SEC_DIR/state/sync-state.json" bash -c "
+                    source \"\$GM_FN_SCRIPT\"
+                    _state_revert_sync_nonce \"nonce_match_1\" \"busy\"
+                "
+                python3 - "'"$GM_SEC_DIR"'/state/sync-state.json" "$id1" "$id2" << "PYEOF"
+import json, sys
+sfile, id1, id2 = sys.argv[1:4]
+st = json.load(open(sfile, "r", encoding="utf-8"))
+assert st["mirrors"][id1]["status"] == "OK" and "sync_nonce" not in st["mirrors"][id1]
+assert st["mirrors"][id2]["status"] == "SYNCING" and st["mirrors"][id2]["sync_nonce"] == "nonce_other_2"
+PYEOF
+            '; then
+            pass "Multi-ID sync avoids lock races, passes inherited lock FD, and reverts aborted SYNCING state by nonce"
+        else
+            fail "Multi-ID sync / lock race regression test failed"
+        fi
+    else
+        skip "Multi-ID sync lock test skipped (flock not available)"
     fi
 fi
 

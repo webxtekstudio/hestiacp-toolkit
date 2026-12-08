@@ -6,11 +6,19 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export HESTIA="${HESTIA:-/usr/local/hestia}"
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    export HESTIA="/usr/local/hestia"
+    unset CONFIG_FILE SETTINGS_FILE TOKEN_FILE USER_CONF_DIR VAULT_DIR VAULT_KEY_FILE \
+          STATE_FILE CACHE_DIR LOG_FILE MIRROR_BIN HOME_ROOT GITHUB_API_BASE \
+          MIRROR_LOCK_FILE VAULT_LIB HESTIA_MIRROR_CTL_TEST_MODE HESTIA_MIRROR_TEST_MODE
+else
+    export HESTIA="${HESTIA:-/usr/local/hestia}"
+fi
 export GM_CTL_SCRIPT_DIR="$SCRIPT_DIR"
 
 exec python3 - "$@" << 'PYEOF'
 import datetime
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -19,6 +27,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -29,21 +38,40 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-HESTIA = os.environ.get("HESTIA", "/usr/local/hestia").rstrip("/")
-CONFIG_FILE = os.environ.get("CONFIG_FILE", "/etc/hestiacp-github-mirror.conf")
-SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "/etc/hestiacp-github-mirror.settings")
-TOKEN_FILE = os.environ.get("TOKEN_FILE", "/etc/hestiacp-github-mirror.token")
-USER_CONF_DIR = os.environ.get("USER_CONF_DIR", "/etc/hestiacp-github-mirror.d/users")
-VAULT_DIR = os.environ.get("VAULT_DIR", "/etc/hestiacp-github-mirror.d/vault")
-VAULT_KEY_FILE = os.environ.get("VAULT_KEY_FILE", "/etc/hestiacp-github-mirror.d/.vault.key")
-STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/hestiacp-github-mirror/state.json")
-CACHE_DIR = os.environ.get("CACHE_DIR", "/var/lib/hestiacp-github-mirror/cache")
-LOG_FILE = os.environ.get("LOG_FILE", "/var/log/hestia/github-mirror.log")
-MIRROR_BIN = os.environ.get("MIRROR_BIN", f"{HESTIA}/bin/v-github-mirror")
-HOME_ROOT = os.environ.get("HOME_ROOT", "/home").rstrip("/")
-GITHUB_API_BASE = os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/")
-MIRROR_LOCK_FILE = os.environ.get("MIRROR_LOCK_FILE", "/var/run/v-github-mirror.lock")
-TEST_MODE = os.environ.get("HESTIA_MIRROR_CTL_TEST_MODE", "") == "1"
+_IS_ROOT = os.geteuid() == 0
+
+if _IS_ROOT:
+    HESTIA = "/usr/local/hestia"
+    CONFIG_FILE = "/etc/hestiacp-github-mirror.conf"
+    SETTINGS_FILE = "/etc/hestiacp-github-mirror.settings"
+    TOKEN_FILE = "/etc/hestiacp-github-mirror.token"
+    USER_CONF_DIR = "/etc/hestiacp-github-mirror.d/users"
+    VAULT_DIR = "/etc/hestiacp-github-mirror.d/vault"
+    VAULT_KEY_FILE = "/etc/hestiacp-github-mirror.d/.vault.key"
+    STATE_FILE = "/var/lib/hestiacp-github-mirror/state.json"
+    CACHE_DIR = "/var/lib/hestiacp-github-mirror/cache"
+    LOG_FILE = "/var/log/hestia/github-mirror.log"
+    MIRROR_BIN = "/usr/local/hestia/bin/v-github-mirror"
+    HOME_ROOT = "/home"
+    GITHUB_API_BASE = "https://api.github.com"
+    MIRROR_LOCK_FILE = "/var/run/v-github-mirror.lock"
+    TEST_MODE = False
+else:
+    HESTIA = os.environ.get("HESTIA", "/usr/local/hestia").rstrip("/")
+    CONFIG_FILE = os.environ.get("CONFIG_FILE", "/etc/hestiacp-github-mirror.conf")
+    SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "/etc/hestiacp-github-mirror.settings")
+    TOKEN_FILE = os.environ.get("TOKEN_FILE", "/etc/hestiacp-github-mirror.token")
+    USER_CONF_DIR = os.environ.get("USER_CONF_DIR", "/etc/hestiacp-github-mirror.d/users")
+    VAULT_DIR = os.environ.get("VAULT_DIR", "/etc/hestiacp-github-mirror.d/vault")
+    VAULT_KEY_FILE = os.environ.get("VAULT_KEY_FILE", "/etc/hestiacp-github-mirror.d/.vault.key")
+    STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/hestiacp-github-mirror/state.json")
+    CACHE_DIR = os.environ.get("CACHE_DIR", "/var/lib/hestiacp-github-mirror/cache")
+    LOG_FILE = os.environ.get("LOG_FILE", "/var/log/hestia/github-mirror.log")
+    MIRROR_BIN = os.environ.get("MIRROR_BIN", f"{HESTIA}/bin/v-github-mirror")
+    HOME_ROOT = os.environ.get("HOME_ROOT", "/home").rstrip("/")
+    GITHUB_API_BASE = os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/")
+    MIRROR_LOCK_FILE = os.environ.get("MIRROR_LOCK_FILE", "/var/run/v-github-mirror.lock")
+    TEST_MODE = os.environ.get("HESTIA_MIRROR_CTL_TEST_MODE", "") == "1"
 
 VALID_SCHEDULES = ("inherit", "daily", "12h", "6h", "weekly", "manual")
 PRESET_SCHEDULES = ("daily", "12h", "6h", "weekly", "manual")
@@ -53,6 +81,10 @@ USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+MIRROR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
+LOG_LINE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} - \[user=([A-Za-z0-9._-]+)\]\[scope=(?:admin|user)\](?:\[id=([A-Za-z0-9_-]{4,32})\])?"
+)
 
 
 def fail(msg: str, code: int = 1) -> None:
@@ -61,13 +93,23 @@ def fail(msg: str, code: int = 1) -> None:
 
 
 def load_vault_module():
-    candidates = [
-        os.environ.get("VAULT_LIB", ""),
-        f"{HESTIA}/bin/v-github-mirror.d/vault.py",
-        os.path.join(os.environ.get("GM_CTL_SCRIPT_DIR", ""), "lib", "vault.py"),
-    ]
+    if _IS_ROOT:
+        candidates = [
+            f"{HESTIA}/bin/v-github-mirror.d/vault.py",
+            os.path.join(os.environ.get("GM_CTL_SCRIPT_DIR", ""), "lib", "vault.py"),
+        ]
+    else:
+        candidates = [
+            os.environ.get("VAULT_LIB", ""),
+            f"{HESTIA}/bin/v-github-mirror.d/vault.py",
+            os.path.join(os.environ.get("GM_CTL_SCRIPT_DIR", ""), "lib", "vault.py"),
+        ]
     for path in candidates:
-        if path and os.path.isfile(path):
+        if path and os.path.isfile(path) and not os.path.islink(path):
+            if _IS_ROOT:
+                st = os.lstat(path)
+                if st.st_uid != 0 or (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+                    continue
             spec = importlib.util.spec_from_file_location("gm_vault", path)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
@@ -106,7 +148,7 @@ def read_user_conf(username: str) -> dict[str, str] | None:
 
 def resolve_actor(actor_arg: str | None) -> tuple[str, bool]:
     if not actor_arg:
-        if os.geteuid() == 0 or TEST_MODE:
+        if os.geteuid() == 0 and not os.environ.get("SUDO_USER") and not os.environ.get("SUDO_UID"):
             return "admin", True
         fail("--actor is required")
     uinfo = read_user_conf(actor_arg)
@@ -246,7 +288,14 @@ def mirror_id(scope: str, user: str, dest_path: str) -> str:
 
 
 def sanitize_repo_url(url: str) -> str:
-    return re.sub(r"(https?://)[^/@]+@", r"\1***@", url)
+    return re.sub(r"(https?://)[^/@\s]+@", r"\1***@", url)
+
+
+def sanitize_log_line(line: str) -> str:
+    clean = re.sub(r"[\x00-\x1f\x7f]", "", line)
+    clean = sanitize_repo_url(clean)
+    clean = re.sub(r"(Authorization:\s*(?:Basic|Bearer)\s+)\S+", r"\1***", clean, flags=re.IGNORECASE)
+    return clean
 
 
 def validate_branch(branch: str) -> str:
@@ -278,12 +327,12 @@ def validate_repo_url(url: str, is_admin_scope: bool) -> str:
 
     if u.lower().startswith("https://"):
         parsed = urllib.parse.urlparse(u)
-        if not parsed.hostname or not parsed.path or parsed.path == "/":
+        if not parsed.hostname or parsed.hostname.startswith("-") or not parsed.path or parsed.path == "/":
             fail("Invalid HTTPS repository URL")
         return u
-    if re.match(r"^git@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+$", u):
+    if re.match(r"^git@[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9._/-]+$", u):
         return u
-    if re.match(r"^ssh://(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+(?::[0-9]+)?/[A-Za-z0-9._/-]+$", u):
+    if re.match(r"^ssh://(?:[A-Za-z0-9][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?/[A-Za-z0-9._/-]+$", u):
         return u
     fail("Invalid repository URL (expected https://..., git@host:org/repo.git, or ssh://...)")
     return u
@@ -470,7 +519,9 @@ def load_state() -> dict:
 
 def mutate_state(fn) -> None:
     state_dir = os.path.dirname(STATE_FILE) or "/var/lib/hestiacp-github-mirror"
-    os.makedirs(state_dir, mode=0o711, exist_ok=True)
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    if os.geteuid() == 0 and not os.path.islink(state_dir):
+        os.chmod(state_dir, 0o700)
     lock_path = os.path.join(state_dir, ".state.lock")
     with open(lock_path, "a+", encoding="utf-8") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
@@ -492,57 +543,102 @@ def mutate_state(fn) -> None:
         os.replace(tmp_path, STATE_FILE)
 
 
-def _find_mirror_zip_name(git_dir: str, slug: str, retention_mode: str = "overwrite") -> str:
+def _open_dir_nofollow(path: str, dir_fd: int | None = None) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if dir_fd is None:
+        return os.open(path, flags)
+    return os.open(path, flags, dir_fd=dir_fd)
+
+
+def _find_mirror_zip_name_fd(git_fd: int, slug: str, retention_mode: str = "overwrite") -> str:
+    def _is_reg_nofollow(fname: str) -> bool:
+        try:
+            st = os.stat(fname, dir_fd=git_fd, follow_symlinks=False)
+            return stat.S_ISREG(st.st_mode)
+        except OSError:
+            return False
+
     if retention_mode == "overwrite":
         cand = f"{slug}.zip"
-        full = os.path.join(git_dir, cand)
-        if os.path.isfile(full) and not os.path.islink(full):
+        if _is_reg_nofollow(cand):
             return cand
     ver_re = re.compile(rf"^{re.escape(slug)}_[0-9]{{8}}_[0-9]{{6}}\.zip$")
     matches = []
     try:
-        for fname in os.listdir(git_dir):
-            if ver_re.match(fname):
-                full = os.path.join(git_dir, fname)
-                if os.path.isfile(full) and not os.path.islink(full):
-                    matches.append(fname)
+        for fname in os.listdir(git_fd):
+            if ver_re.match(fname) and _is_reg_nofollow(fname):
+                matches.append(fname)
     except OSError:
         return ""
     if matches:
         matches.sort(reverse=True)
         return matches[0]
     cand = f"{slug}.zip"
-    full = os.path.join(git_dir, cand)
-    if os.path.isfile(full) and not os.path.islink(full):
+    if _is_reg_nofollow(cand):
         return cand
     return ""
 
 
 def probe_disk_fallback(user: str, dest_path: str) -> dict:
+    if not USER_RE.match(user) or ".." in user:
+        return {}
     parts = [p for p in dest_path.split("/") if p]
     if len(parts) != 2 or parts[0] != "git":
         return {}
     slug = parts[1]
-    git_dir = os.path.join(HOME_ROOT, user, "git")
-    if not os.path.isdir(git_dir) or os.path.islink(git_dir):
-        return {}
-    zip_name = _find_mirror_zip_name(git_dir, slug)
-    if not zip_name:
-        return {}
-    target = os.path.join(git_dir, zip_name)
+    user_home = os.path.join(HOME_ROOT, user)
     info: dict = {}
+    home_fd = -1
+    git_fd = -1
+    zfd = -1
+    fh = None
     try:
-        st = os.lstat(target)
+        home_fd = _open_dir_nofollow(user_home)
+        git_fd = _open_dir_nofollow("git", dir_fd=home_fd)
+        zip_name = _find_mirror_zip_name_fd(git_fd, slug)
+        if not zip_name:
+            return {}
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
+        zflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | o_nonblock
+        zfd = os.open(zip_name, zflags, dir_fd=git_fd)
+        st = os.fstat(zfd)
         if not stat.S_ISREG(st.st_mode):
             return {}
+        if o_nonblock:
+            fl = fcntl.fcntl(zfd, fcntl.F_GETFL)
+            if fl & o_nonblock:
+                fcntl.fcntl(zfd, fcntl.F_SETFL, fl & ~o_nonblock)
         info["disk_bytes"] = st.st_size
-        with zipfile.ZipFile(target, "r") as zf:
+        fh = os.fdopen(zfd, "rb")
+        zfd = -1
+        with zipfile.ZipFile(fh, "r") as zf:
             cmt = (zf.comment or b"").decode("ascii", errors="ignore").strip().lower()
             if re.match(r"^[0-9a-f]{40}$", cmt):
                 info["last_commit_sha"] = cmt[:7]
                 info["status"] = "OK"
     except Exception:
         pass
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        if zfd >= 0:
+            try:
+                os.close(zfd)
+            except OSError:
+                pass
+        if git_fd >= 0:
+            try:
+                os.close(git_fd)
+            except OSError:
+                pass
+        if home_fd >= 0:
+            try:
+                os.close(home_fd)
+            except OSError:
+                pass
     return info
 
 
@@ -673,6 +769,27 @@ def validate_api_base() -> str:
     return GITHUB_API_BASE
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        orig_p = urllib.parse.urlparse(req.full_url)
+        new_p = urllib.parse.urlparse(new_req.full_url)
+        if (new_p.scheme or "").lower() not in ("https", "http"):
+            raise urllib.error.HTTPError(new_req.full_url, code, "Blocked unsafe redirect scheme", headers, fp)
+        if (
+            (orig_p.scheme or "").lower() != (new_p.scheme or "").lower()
+            or (orig_p.hostname or "").lower() != (new_p.hostname or "").lower()
+            or orig_p.port != new_p.port
+        ):
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for hk in list(hdr_map.keys()):
+                    if hk.lower() == "authorization":
+                        del hdr_map[hk]
+        return new_req
+
+
 def github_api_get(path: str, token: str) -> tuple[int, object, dict]:
     base = validate_api_base()
     url = f"{base}{path}"
@@ -686,8 +803,9 @@ def github_api_get(path: str, token: str) -> tuple[int, object, dict]:
         },
         method="GET",
     )
+    opener = urllib.request.build_opener(_SafeRedirectHandler)
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with opener.open(req, timeout=12) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, json.loads(resp.read().decode("utf-8", errors="replace")), hdrs
     except urllib.error.HTTPError as err:
@@ -955,12 +1073,13 @@ def cmd_add(args: list[str]) -> None:
     retention_mode = opts.get("retention", "overwrite").strip().lower()
     if retention_mode not in VALID_RETENTIONS:
         fail(f"Invalid retention mode '{retention_mode}'")
+    max_ret = 365 if is_admin else 30
     try:
         ret_count = int(opts.get("retention-count", "1"))
-        if ret_count < 1 or ret_count > 365:
+        if ret_count < 1 or ret_count > max_ret:
             raise ValueError()
     except ValueError:
-        fail("Retention count must be an integer between 1 and 365")
+        fail(f"Retention count must be an integer between 1 and {max_ret}")
 
     schedule = opts.get("schedule", "inherit").strip().lower()
     if not is_valid_schedule(schedule, allow_inherit=True):
@@ -1101,12 +1220,13 @@ def cmd_edit(args: list[str]) -> None:
         new_ret = opts.get("retention", target["retention_mode"]).strip().lower()
         if new_ret not in VALID_RETENTIONS:
             fail(f"Invalid retention mode '{new_ret}'")
+        max_ret = 365 if is_admin else 30
         try:
             new_cnt = int(opts.get("retention-count", target["retention_count"]))
-            if new_cnt < 1 or new_cnt > 365:
+            if new_cnt < 1 or new_cnt > max_ret:
                 raise ValueError()
         except ValueError:
-            fail("Retention count must be an integer between 1 and 365")
+            fail(f"Retention count must be an integer between 1 and {max_ret}")
 
         new_sched = opts.get("schedule", target["schedule"]).strip().lower()
         if not is_valid_schedule(new_sched, allow_inherit=True):
@@ -1163,38 +1283,78 @@ def cmd_edit(args: list[str]) -> None:
     print(json.dumps({"status": "ok", "mirror": updated}))
 
 
+def _rmtree_fd(parent_fd: int, dir_name: str) -> None:
+    sub_fd = _open_dir_nofollow(dir_name, dir_fd=parent_fd)
+    try:
+        for entry in os.listdir(sub_fd):
+            st = os.stat(entry, dir_fd=sub_fd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                _rmtree_fd(sub_fd, entry)
+            else:
+                os.unlink(entry, dir_fd=sub_fd)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(dir_name, dir_fd=parent_fd)
+
+
 def safe_purge_mirror_dir(user: str, dest_path: str) -> None:
+    if not USER_RE.match(user) or ".." in user:
+        fail(f"Invalid username for purge: '{user}'")
     validate_dest_path(user, dest_path)
     slug = dest_path.split("/", 1)[1]
     user_home = os.path.join(HOME_ROOT, user)
-    if not os.path.isdir(user_home) or os.path.islink(user_home):
+    try:
+        home_fd = _open_dir_nofollow(user_home)
+    except FileNotFoundError:
         return
-    git_dir = os.path.join(user_home, "git")
-    if os.path.islink(git_dir):
-        fail(f"Refusing to purge symlink path: {git_dir}")
-    if not os.path.isdir(git_dir):
+    except NotADirectoryError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            fail(f"Refusing to purge symlink path: {user_home}")
         return
 
-    zip_main = os.path.join(git_dir, f"{slug}.zip")
-    if os.path.islink(zip_main):
-        fail(f"Refusing to purge symlink path: {zip_main}")
-    if os.path.isfile(zip_main):
-        os.unlink(zip_main)
+    try:
+        try:
+            git_fd = _open_dir_nofollow("git", dir_fd=home_fd)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                fail(f"Refusing to purge unsafe path: {os.path.join(user_home, 'git')}")
+            return
 
-    ver_re = re.compile(rf"^{re.escape(slug)}_[0-9]{{8}}_[0-9]{{6}}\.zip$")
-    for fname in os.listdir(git_dir):
-        if ver_re.match(fname):
-            fpath = os.path.join(git_dir, fname)
-            if os.path.islink(fpath):
-                fail(f"Refusing to purge symlink path: {fpath}")
-            if os.path.isfile(fpath):
-                os.unlink(fpath)
+        try:
+            def _unlink_if_regular(fname: str) -> None:
+                try:
+                    st = os.stat(fname, dir_fd=git_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+                if stat.S_ISLNK(st.st_mode):
+                    fail(f"Refusing to purge symlink path: {os.path.join(user_home, 'git', fname)}")
+                if stat.S_ISREG(st.st_mode):
+                    os.unlink(fname, dir_fd=git_fd)
 
-    legacy_dir = os.path.join(git_dir, slug)
-    if os.path.islink(legacy_dir):
-        fail(f"Refusing to purge symlink path: {legacy_dir}")
-    if os.path.isdir(legacy_dir):
-        shutil.rmtree(legacy_dir)
+            _unlink_if_regular(f"{slug}.zip")
+
+            ver_re = re.compile(rf"^{re.escape(slug)}_[0-9]{{8}}_[0-9]{{6}}\.zip$")
+            for fname in os.listdir(git_fd):
+                if ver_re.match(fname):
+                    _unlink_if_regular(fname)
+
+            try:
+                lst = os.stat(slug, dir_fd=git_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                lst = None
+            if lst is not None:
+                if stat.S_ISLNK(lst.st_mode):
+                    fail(f"Refusing to purge symlink path: {os.path.join(user_home, 'git', slug)}")
+                if stat.S_ISDIR(lst.st_mode):
+                    _rmtree_fd(git_fd, slug)
+        finally:
+            os.close(git_fd)
+    finally:
+        os.close(home_fd)
 
 
 def cmd_delete(args: list[str]) -> None:
@@ -1257,14 +1417,23 @@ def cmd_delete(args: list[str]) -> None:
 
 
 def cmd_sync(args: list[str]) -> None:
-    mid = ""
+    mids: list[str] = []
+    seen_mids: set[str] = set()
     sync_all = False
     async_mode = False
     actor_arg = None
     i = 0
     while i < len(args):
         if args[i] == "--id" and i + 1 < len(args):
-            mid = args[i + 1]
+            for raw_tok in args[i + 1].split(","):
+                tok = raw_tok.strip()
+                if not tok:
+                    continue
+                if not MIRROR_ID_RE.match(tok):
+                    fail(f"Invalid mirror ID '{tok}'", 2)
+                if tok not in seen_mids:
+                    seen_mids.add(tok)
+                    mids.append(tok)
             i += 2
         elif args[i] == "--all":
             sync_all = True
@@ -1278,27 +1447,37 @@ def cmd_sync(args: list[str]) -> None:
         else:
             fail(f"Unknown option for sync: {args[i]}", 2)
 
-    if not mid and not sync_all:
+    if not mids and not sync_all:
         fail("Specify --id <id> or --all")
+    if mids and sync_all:
+        fail("Specify either --id or --all, not both")
 
     actor, is_admin = resolve_actor(actor_arg)
     settings = load_settings()
     all_mirrors = load_all_mirrors(settings)
+    by_id = {m["id"]: m for m in all_mirrors}
 
     cmd = [MIRROR_BIN]
     targets = []
-    if mid:
-        match = next((m for m in all_mirrors if m["id"] == mid), None)
-        if match is None:
-            fail(f"Mirror '{mid}' not found")
+    if mids:
+        for mid in mids:
+            match = by_id.get(mid)
+            if match is None:
+                fail(f"Mirror '{mid}' not found")
+            if not is_admin:
+                if not settings["allow_user_mirrors"]:
+                    fail("User self-service mirrors are disabled by administrator")
+                if match["managed_by"] != "user" or match["user"] != actor:
+                    fail("Permission denied: users can only sync their own user-managed mirrors")
+            targets.append(match)
         if not is_admin:
-            if not settings["allow_user_mirrors"]:
-                fail("User self-service mirrors are disabled by administrator")
-            if match["managed_by"] != "user" or match["user"] != actor:
-                fail("Permission denied: users can only sync their own user-managed mirrors")
-        scope_flag = match["managed_by"] if match["managed_by"] == "admin" else f"user:{match['user']}"
-        cmd.extend(["--mirror-id", mid, "--scope", scope_flag])
-        targets = [match]
+            scope_flag = f"user:{actor}"
+        elif len(targets) == 1:
+            t0 = targets[0]
+            scope_flag = t0["managed_by"] if t0["managed_by"] == "admin" else f"user:{t0['user']}"
+        else:
+            scope_flag = "all"
+        cmd.extend(["--mirror-id", ",".join(mids), "--scope", scope_flag])
     else:
         if is_admin:
             cmd.extend(["--scope", "all"])
@@ -1310,18 +1489,28 @@ def cmd_sync(args: list[str]) -> None:
             targets = [m for m in all_mirrors if m["managed_by"] == "user" and m["user"] == actor]
 
     if async_mode:
-        if not TEST_MODE:
+        lfd = -1
+        use_lock = (not TEST_MODE) or bool(os.environ.get("MIRROR_LOCK_FILE"))
+        if use_lock:
+            lock_dir = os.path.dirname(MIRROR_LOCK_FILE)
+            if lock_dir:
+                os.makedirs(lock_dir, exist_ok=True)
+            lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            lfd = os.open(MIRROR_LOCK_FILE, lflags, 0o600)
             try:
-                lfd = os.open(MIRROR_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
-                try:
-                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(lfd, fcntl.LOCK_UN)
-                except BlockingIOError:
-                    fail("Another GitHub Mirror sync is already running; please wait a moment and retry.")
-                finally:
-                    os.close(lfd)
+                if os.geteuid() == 0:
+                    os.fchmod(lfd, 0o600)
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(lfd)
+                fail("Another GitHub Mirror sync is already running; please wait a moment and retry.")
             except OSError:
-                pass
+                os.close(lfd)
+                lfd = -1
+
+        sync_nonce = secrets.token_hex(8)
+        target_ids = [t["id"] for t in targets]
+
         def _mark_syncing(st):
             for t in targets:
                 prev = st["mirrors"].get(t["id"]) or {
@@ -1336,11 +1525,53 @@ def cmd_sync(args: list[str]) -> None:
                     "schedule": t["schedule"],
                     "effective_schedule": resolve_effective_schedule(t["schedule"], settings),
                 }
+                cur_status = prev.get("status") or "PENDING"
+                if cur_status != "SYNCING":
+                    prev["pre_sync_status"] = cur_status
+                elif not prev.get("pre_sync_status"):
+                    prev["pre_sync_status"] = "PENDING"
                 prev["status"] = "SYNCING"
+                prev["sync_nonce"] = sync_nonce
                 st["mirrors"][t["id"]] = prev
+
+        def _revert_syncing(st):
+            for tid in target_ids:
+                entry = st["mirrors"].get(tid)
+                if isinstance(entry, dict) and entry.get("status") == "SYNCING" and entry.get("sync_nonce") == sync_nonce:
+                    entry["status"] = entry.pop("pre_sync_status", None) or "PENDING"
+                    entry.pop("sync_nonce", None)
+
         mutate_state(_mark_syncing)
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
-        print(json.dumps({"status": "started", "async": True, "count": len(targets)}))
+        spawn_cmd = list(cmd)
+        spawn_cmd.extend(["--sync-nonce", sync_nonce])
+        popen_kwargs: dict = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+            "start_new_session": True,
+        }
+        if lfd >= 0:
+            spawn_cmd.append("--inherited-lock")
+            popen_kwargs["pass_fds"] = (lfd,)
+            if lfd != 9:
+                def _dup_lock_fd(src_fd: int = lfd) -> None:
+                    os.dup2(src_fd, 9)
+                    if src_fd != 9:
+                        os.close(src_fd)
+                popen_kwargs["preexec_fn"] = _dup_lock_fd
+        try:
+            subprocess.Popen(spawn_cmd, **popen_kwargs)
+        except Exception as exc:
+            if lfd >= 0:
+                try:
+                    os.close(lfd)
+                except OSError:
+                    pass
+            mutate_state(_revert_syncing)
+            fail(f"Failed to start mirror worker: {exc}")
+        if lfd >= 0:
+            os.close(lfd)
+        print(json.dumps({"status": "started", "async": True, "count": len(targets), "ids": target_ids}))
         return
 
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
@@ -1377,10 +1608,13 @@ def cmd_logs(args: list[str]) -> None:
     mid = ""
     lines_limit = 150
     actor_arg = None
+    view_user = ""
     i = 0
     while i < len(args):
         if args[i] == "--id" and i + 1 < len(args):
-            mid = args[i + 1]
+            mid = args[i + 1].strip()
+            if mid and not MIRROR_ID_RE.match(mid):
+                fail(f"Invalid mirror ID '{mid}'", 2)
             i += 2
         elif args[i] == "--lines" and i + 1 < len(args):
             try:
@@ -1391,10 +1625,22 @@ def cmd_logs(args: list[str]) -> None:
         elif args[i] == "--actor" and i + 1 < len(args):
             actor_arg = args[i + 1]
             i += 2
+        elif args[i] == "--view-user" and i + 1 < len(args):
+            view_user = args[i + 1].strip()
+            i += 2
         else:
             fail(f"Unknown option for logs: {args[i]}", 2)
 
     actor, is_admin = resolve_actor(actor_arg)
+    if not is_admin:
+        filter_user = actor
+    elif view_user and view_user != "all":
+        if not USER_RE.match(view_user) or ".." in view_user:
+            fail(f"Invalid --view-user '{view_user}'", 2)
+        filter_user = view_user
+    else:
+        filter_user = ""
+
     if not os.path.isfile(LOG_FILE) or os.path.islink(LOG_FILE):
         print(json.dumps({"lines": []}))
         return
@@ -1403,14 +1649,16 @@ def cmd_logs(args: list[str]) -> None:
         raw_lines = fh.readlines()
 
     out_lines = []
-    user_tag = f"[user={actor}]"
-    id_tag = f"[id={mid}]" if mid else ""
     for ln in raw_lines:
-        clean = sanitize_repo_url(ln.rstrip("\r\n"))
-        if not is_admin and user_tag not in clean:
-            continue
-        if id_tag and id_tag not in clean:
-            continue
+        clean = sanitize_log_line(ln.rstrip("\r\n"))
+        if filter_user or mid:
+            m = LOG_LINE_RE.match(clean)
+            if m is None:
+                continue
+            if filter_user and m.group(1) != filter_user:
+                continue
+            if mid and m.group(2) != mid:
+                continue
         out_lines.append(clean)
 
     print(json.dumps({"lines": out_lines[-lines_limit:]}))
@@ -1663,23 +1911,31 @@ def cmd_export(args: list[str]) -> None:
 
     validate_dest_path(match["user"], match["dest_path"])
     slug = match["dest_path"].split("/", 1)[1]
-    home_root = os.path.realpath(os.path.join(HOME_ROOT, match["user"]))
-    git_dir = os.path.join(home_root, "git")
-    if not os.path.isdir(git_dir) or os.path.islink(git_dir):
-        fail("Mirror archive (.zip) does not exist on disk yet; run Sync first")
+    user_home = os.path.join(os.path.realpath(HOME_ROOT), match["user"])
 
-    zip_name = _find_mirror_zip_name(git_dir, slug, match.get("retention_mode", "overwrite"))
-    if not zip_name:
-        fail("Mirror archive (.zip) does not exist on disk yet; run Sync first")
-
-    home_fd = os.open(home_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        git_fd = os.open("git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
+        home_fd = _open_dir_nofollow(user_home)
+    except OSError:
+        fail("Mirror archive (.zip) does not exist on disk yet; run Sync first")
+    try:
         try:
-            zfd = os.open(zip_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=git_fd)
+            git_fd = _open_dir_nofollow("git", dir_fd=home_fd)
+        except OSError:
+            fail("Mirror archive (.zip) does not exist on disk yet; run Sync first")
+        try:
+            zip_name = _find_mirror_zip_name_fd(git_fd, slug, match.get("retention_mode", "overwrite"))
+            if not zip_name:
+                fail("Mirror archive (.zip) does not exist on disk yet; run Sync first")
+            o_nonblock = getattr(os, "O_NONBLOCK", 0)
+            zflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | o_nonblock
+            zfd = os.open(zip_name, zflags, dir_fd=git_fd)
             try:
                 if not stat.S_ISREG(os.fstat(zfd).st_mode):
                     fail("Mirror archive is not a regular file")
+                if o_nonblock:
+                    fl = fcntl.fcntl(zfd, fcntl.F_GETFL)
+                    if fl & o_nonblock:
+                        fcntl.fcntl(zfd, fcntl.F_SETFL, fl & ~o_nonblock)
                 with os.fdopen(zfd, "rb") as fh:
                     zfd = -1
                     while True:
@@ -1706,10 +1962,10 @@ def usage() -> None:
         "  add --user USER --repo URL --branch BR --dest PATH [--retention MODE] [--retention-count N] [--schedule SCHED] [--actor USER]\n"
         "  edit --id ID [--repo URL] [--branch BR] [--dest PATH] [--retention MODE] [--retention-count N] [--schedule SCHED] [--actor USER]\n"
         "  delete --id ID [--purge-files] [--actor USER]\n"
-        "  sync [--id ID | --all] [--async] [--actor USER]\n"
+        "  sync [--id ID[,ID2...] | --all] [--async] [--actor USER]\n"
         "  export --id ID [--actor USER]\n"
         "  audit --json [--actor USER]\n"
-        "  logs [--id ID] [--lines N] [--actor USER]\n"
+        "  logs [--id ID] [--lines N] [--view-user USER|all] [--actor USER]\n"
         "  token-set --scope admin|user [--label TEXT] [--actor USER]  (reads PAT from stdin)\n"
         "  ssh-key-set --scope admin [--label TEXT] [--actor USER]      (reads key from stdin)\n"
         "  token-test --scope admin|user [--actor USER]\n"

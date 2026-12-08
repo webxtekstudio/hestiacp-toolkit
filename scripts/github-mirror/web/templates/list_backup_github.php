@@ -1,7 +1,19 @@
 <?php
+// Prevent direct execution outside HestiaCP
+if (!defined("HESTIA_DIR_BIN")) {
+	http_response_code(404);
+	exit();
+}
+
 $gm_data = $gm_page_data ?? [];
 $gm_payload = $gm_data["payload"] ?? [];
-$gm_is_admin = !empty($gm_payload["is_admin"]);
+$gm_is_effective_admin = array_key_exists("isEffectiveAdmin", $gm_data)
+	? !empty($gm_data["isEffectiveAdmin"])
+	: !empty($gm_payload["is_admin"]);
+$gm_is_admin = $gm_is_effective_admin && !empty($gm_payload["is_admin"]);
+$gm_read_only = array_key_exists("readOnly", $gm_data)
+	? !empty($gm_data["readOnly"])
+	: !empty($read_only);
 $gm_actor = (string) ($gm_payload["actor"] ?? $user_plain ?? "");
 $gm_settings = $gm_payload["settings"] ?? [];
 $gm_vault = $gm_payload["vault"] ?? [];
@@ -10,12 +22,16 @@ $gm_mirrors = $gm_payload["mirrors"] ?? [];
 $gm_users = $gm_data["users"] ?? [$gm_actor];
 $gm_user_domains = $gm_data["userDomains"] ?? [];
 $gm_allow_user = !empty($gm_settings["allow_user_mirrors"]);
-$gm_can_add = $gm_is_admin || $gm_allow_user;
+$gm_can_add = !$gm_read_only && ($gm_is_admin || $gm_allow_user);
 $gm_csrf = (string) ($_SESSION["token"] ?? "");
 $gm_ok_msg = (string) ($_SESSION["ok_msg"] ?? "");
 unset($_SESSION["ok_msg"]);
+$gm_error_msg = (string) ($_SESSION["gm_error_msg"] ?? "");
+unset($_SESSION["gm_error_msg"]);
 $gm_pat_configured = !empty($gm_vault_active["has_pat"]);
 $gm_ssh_configured = !empty($gm_vault_active["has_ssh_key"]);
+$gm_selected_theme = !empty($_SESSION["userTheme"]) ? (string) $_SESSION["userTheme"] : (string) ($_SESSION["THEME"] ?? "default");
+$gm_theme_class = ($gm_selected_theme === "dark") ? "gm-theme-dark" : "gm-theme-light";
 
 function gm_fmt_bytes_parts($bytes): array {
 	$b = (int) $bytes;
@@ -103,27 +119,138 @@ $gm_def_cron_parts = gm_parse_cron_parts($gm_def_sched);
 		max-width: 135px;
 	}
 }
-.gm-alert-inline {
+.gm-banner {
+	--gm-b-accent: var(--color-text-link, #4fabe9);
+	--gm-b-bg: rgba(79, 171, 233, 0.10);
+	--gm-b-border: rgba(79, 171, 233, 0.28);
+	--gm-b-icon: var(--color-text-link, #4fabe9);
+	display: flex;
 	align-items: center;
-	justify-content: space-between;
 	gap: 12px;
 	flex-wrap: wrap;
+	margin: 14px 20px;
+	padding: 11px 14px;
+	border-radius: var(--border-radius-base, 4px);
+	border: 1px solid var(--gm-b-border);
+	border-left: 3px solid var(--gm-b-accent);
+	background: var(--gm-b-bg);
+	color: var(--color-text-heading, #4b4b4b);
+	font-size: 0.85rem;
+	line-height: 1.45;
 }
-.gm-alert-inline > p {
-	flex: 1 1 260px;
+@media (min-width: 1024px) {
+	.gm-banner {
+		margin: 14px 0;
+	}
 }
-.gm-alert-inline .button {
-	white-space: nowrap;
+.gm-banner-success {
+	--gm-b-accent: #3fb950;
+	--gm-b-bg: rgba(63, 185, 80, 0.10);
+	--gm-b-border: rgba(63, 185, 80, 0.28);
+	--gm-b-icon: #2f9e44;
 }
-.gm-alert-inline .button .fas {
-	width: auto;
-	height: auto;
-	font-size: inherit;
-	line-height: inherit;
-	border-radius: 0;
-	background-color: transparent;
-	color: var(--icon-color-green);
-	margin: 0 6px 0 0;
+.gm-banner-info {
+	--gm-b-accent: var(--color-text-link, #4fabe9);
+	--gm-b-bg: rgba(79, 171, 233, 0.10);
+	--gm-b-border: rgba(79, 171, 233, 0.28);
+	--gm-b-icon: var(--color-text-link, #4fabe9);
+}
+.gm-banner-warning {
+	--gm-b-accent: #d29922;
+	--gm-b-bg: rgba(210, 153, 34, 0.11);
+	--gm-b-border: rgba(210, 153, 34, 0.30);
+	--gm-b-icon: #b0780c;
+}
+.gm-banner-danger {
+	--gm-b-accent: var(--alert-danger-color, #d13535);
+	--gm-b-bg: rgba(209, 53, 53, 0.11);
+	--gm-b-border: rgba(209, 53, 53, 0.28);
+	--gm-b-icon: #c93b3b;
+}
+.gm-theme-dark .gm-banner-success { --gm-b-icon: #4ac26b; }
+.gm-theme-dark .gm-banner-warning { --gm-b-icon: #e3b341; }
+.gm-theme-dark .gm-banner-danger  { --gm-b-icon: #f47067; }
+.gm-banner-icon {
+	flex: none;
+	font-size: 1rem;
+	line-height: 1;
+	color: var(--gm-b-icon);
+}
+.gm-banner-text {
+	flex: 1 1 240px;
+	min-width: 0;
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+.gm-banner-actions {
+	margin: 0;
+	flex: none;
+}
+.gm-banner-dismiss {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 26px;
+	height: 26px;
+	padding: 0;
+	border: 0;
+	border-radius: var(--border-radius-base, 4px);
+	background: transparent;
+	color: var(--color-text, #7c7c7c);
+	cursor: pointer;
+	transition: background-color 0.15s ease, color 0.15s ease;
+}
+.gm-banner-dismiss:hover,
+.gm-banner-dismiss:focus-visible {
+	background: rgba(128, 128, 128, 0.18);
+	color: var(--color-text-heading, #4b4b4b);
+	outline: none;
+}
+.gm-banner.is-dismissing {
+	opacity: 0;
+	transition: opacity 0.15s ease;
+}
+.gm-picker-state {
+	padding: 14px 16px;
+}
+.gm-mirror-row .inline-alert,
+.gm-repo-picker-list .inline-alert {
+	margin-top: 5px;
+	margin-right: 0;
+	font-size: 0.76rem;
+	font-weight: 500;
+	line-height: 1.4;
+	gap: 6px;
+	align-items: flex-start;
+}
+.gm-repo-picker-list .inline-alert {
+	margin-top: 0;
+	font-size: 0.82rem;
+	line-height: 1.45;
+	gap: 8px;
+}
+.gm-mirror-row .inline-alert .fas,
+.gm-repo-picker-list .inline-alert .fas {
+	margin: 2px 0 0;
+	flex-shrink: 0;
+}
+.gm-mirror-row .inline-alert > span,
+.gm-repo-picker-list .inline-alert > span {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.gm-theme-light .inline-alert-warning {
+	color: #9a6700;
+}
+.gm-theme-dark .inline-alert-warning {
+	color: #e3b341;
+}
+.gm-vault-meta {
+	margin-top: 5px;
+}
+.gm-cron-hint {
+	margin-top: 6px;
 }
 .gm-repo-meta {
 	font-style: normal;
@@ -377,10 +504,12 @@ dialog.modal.gm-modal.gm-theme-light {
 					<i class="fas fa-key icon-purple"></i><?= tohtml(_("Vault")) ?>
 				</button>
 			<?php } ?>
-			<button type="button" class="button button-secondary" id="gm-btn-logs">
-				<i class="fas fa-binoculars icon-orange"></i><?= tohtml(_("Logs")) ?>
-			</button>
-			<?php if ($gm_is_admin) { ?>
+			<?php if (!$gm_read_only) { ?>
+				<button type="button" class="button button-secondary" id="gm-btn-logs">
+					<i class="fas fa-binoculars icon-orange"></i><?= tohtml(_("Logs")) ?>
+				</button>
+			<?php } ?>
+			<?php if ($gm_is_admin && !$gm_read_only) { ?>
 				<button type="button" class="button button-secondary" id="gm-btn-settings">
 					<i class="fas fa-gear icon-maroon"></i><?= tohtml(_("Configure")) ?>
 				</button>
@@ -441,31 +570,49 @@ dialog.modal.gm-modal.gm-theme-light {
 </div>
 <!-- End toolbar -->
 
-<div class="container">
+<div class="container <?= tohtml($gm_theme_class) ?>" id="gm-page-container">
 	<h1 class="u-text-center u-hide-desktop u-mt20 u-pr30 u-mb20 u-pl30"><?= tohtml(_("GitHub Mirrors")) ?></h1>
 
 	<?php if ($gm_ok_msg !== "") { ?>
-		<div class="alert alert-success u-mt15 u-mb15" role="alert">
-			<i class="fas fa-circle-check"></i>
-			<p><?= tohtml($gm_ok_msg) ?></p>
+		<div class="gm-banner gm-banner-success" role="status">
+			<i class="fas fa-circle-check gm-banner-icon" aria-hidden="true"></i>
+			<div class="gm-banner-text"><?= tohtml($gm_ok_msg) ?></div>
+			<button type="button" class="gm-banner-dismiss" aria-label="<?= tohtml(_("Dismiss")) ?>" title="<?= tohtml(_("Dismiss")) ?>">
+				<i class="fas fa-xmark" aria-hidden="true"></i>
+			</button>
 		</div>
 	<?php } ?>
 
-	<?php if (!$gm_is_admin && !$gm_allow_user) { ?>
-		<div class="alert alert-info u-mt15 u-mb15" role="alert">
-			<i class="fas fa-lock"></i>
-			<p><?= tohtml(_("User self-service mirrors are currently disabled by the server administrator. Admin-managed mirrors on your account remain visible in read-only mode.")) ?></p>
+	<?php if ($gm_error_msg !== "") { ?>
+		<div class="gm-banner gm-banner-danger" role="alert">
+			<i class="fas fa-circle-exclamation gm-banner-icon" aria-hidden="true"></i>
+			<div class="gm-banner-text"><?= tohtml($gm_error_msg) ?></div>
+			<button type="button" class="gm-banner-dismiss" aria-label="<?= tohtml(_("Dismiss")) ?>" title="<?= tohtml(_("Dismiss")) ?>">
+				<i class="fas fa-xmark" aria-hidden="true"></i>
+			</button>
 		</div>
 	<?php } ?>
 
-	<?php if ($gm_is_admin && !empty($gm_vault_active["legacy_plaintext"])) { ?>
-		<div class="alert alert-info u-mt15 u-mb15 gm-alert-inline" role="alert">
-			<i class="fas fa-shield-halved"></i>
-			<p><?= tohtml(_("Your Admin GitHub token is currently stored in a legacy plaintext file. Encrypt it into the AES-256 Credential Vault with one click.")) ?></p>
-			<form method="post" action="/list/backup/github/">
+	<?php if ($gm_read_only) { ?>
+		<div class="gm-banner gm-banner-info" role="alert">
+			<i class="fas fa-lock gm-banner-icon" aria-hidden="true"></i>
+			<div class="gm-banner-text"><?= tohtml(_("This session is in read-only mode. Mirror modifications, vault changes, and downloads are disabled.")) ?></div>
+		</div>
+	<?php } elseif (!$gm_is_admin && !$gm_allow_user) { ?>
+		<div class="gm-banner gm-banner-info" role="alert">
+			<i class="fas fa-lock gm-banner-icon" aria-hidden="true"></i>
+			<div class="gm-banner-text"><?= tohtml(_("User self-service mirrors are currently disabled by the server administrator. Admin-managed mirrors on your account remain visible in read-only mode.")) ?></div>
+		</div>
+	<?php } ?>
+
+	<?php if ($gm_is_admin && !$gm_read_only && !empty($gm_vault_active["legacy_plaintext"])) { ?>
+		<div class="gm-banner gm-banner-warning" role="alert">
+			<i class="fas fa-shield-halved gm-banner-icon" aria-hidden="true"></i>
+			<div class="gm-banner-text"><?= tohtml(_("Your Admin GitHub token is currently stored in a legacy plaintext file. Encrypt it into the AES-256 Credential Vault with one click.")) ?></div>
+			<form class="gm-banner-actions" method="post" action="/list/backup/github/">
 				<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 				<input type="hidden" name="action" value="vault_migrate">
-				<button type="submit" class="button button-secondary"><i class="fas fa-lock"></i><?= tohtml(_("Encrypt Token Now")) ?></button>
+				<button type="submit" class="button button-secondary"><i class="fas fa-lock icon-blue"></i><?= tohtml(_("Encrypt Token Now")) ?></button>
 			</form>
 		</div>
 	<?php } ?>
@@ -473,7 +620,7 @@ dialog.modal.gm-modal.gm-theme-light {
 	<div class="units-table js-units-container" id="gm-mirrors-table">
 		<div class="units-table-header">
 			<div class="units-table-cell">
-				<input type="checkbox" class="js-toggle-all-checkbox" title="<?= tohtml(_("Select all")) ?>">
+				<input type="checkbox" class="js-toggle-all-checkbox" title="<?= tohtml(_("Select all")) ?>" <?= $gm_read_only ? "disabled" : "" ?>>
 			</div>
 			<div class="units-table-cell"><?= tohtml(_("Repository")) ?></div>
 			<div class="units-table-cell"></div>
@@ -490,10 +637,10 @@ dialog.modal.gm-modal.gm-theme-light {
 			$i++;
 			$st = (string) ($m["status"] ?? "PENDING");
 			$is_admin_managed = (($m["managed_by"] ?? "admin") === "admin");
-			$can_edit = !empty($m["can_edit"]);
-			$can_delete = !empty($m["can_delete"]);
-			$can_sync = !empty($m["can_sync"]);
-			$cb_disabled = ($is_admin_managed && !$gm_is_admin) ? "disabled" : "";
+			$can_edit = !$gm_read_only && !empty($m["can_edit"]);
+			$can_delete = !$gm_read_only && !empty($m["can_delete"]);
+			$can_sync = !$gm_read_only && !empty($m["can_sync"]);
+			$cb_disabled = ($gm_read_only || ($is_admin_managed && !$gm_is_admin)) ? "disabled" : "";
 			$size_parts = gm_fmt_bytes_parts($m["disk_bytes"] ?? 0);
 			$last_pull_str = gm_fmt_short_date($m["last_run_at"] ?? "");
 			$last_pull_title = trim(implode(" ", array_filter([
@@ -539,10 +686,12 @@ dialog.modal.gm-modal.gm-theme-light {
 						<a href="#edit" class="gm-btn-row-edit" title="<?= tohtml(_("Edit")) ?>">
 							<?= tohtml((string) ($m["slug"] ?: $m["repo_url"])) ?>
 						</a>
-					<?php } else { ?>
+					<?php } elseif (!$gm_read_only) { ?>
 						<a href="#logs" class="gm-btn-row-logs" data-id="<?= tohtml((string) $m["id"]) ?>" title="<?= tohtml(_("Logs")) ?>">
 							<?= tohtml((string) ($m["slug"] ?: $m["repo_url"])) ?>
 						</a>
+					<?php } else { ?>
+						<?= tohtml((string) ($m["slug"] ?: $m["repo_url"])) ?>
 					<?php } ?>
 					<span class="hint gm-repo-meta">
 						<i class="fas fa-code-branch icon-dim"></i> <?= tohtml((string) ($m["branch"] ?? "main")) ?>
@@ -552,14 +701,14 @@ dialog.modal.gm-modal.gm-theme-light {
 						<?php } ?>
 					</span>
 					<?php if (!empty($m["last_error"])) { ?>
-						<span class="inline-alert inline-alert-danger u-mt5">
+						<span class="inline-alert inline-alert-danger">
 							<i class="fas fa-circle-xmark"></i>
 							<span><?= tohtml((string) $m["last_error"]) ?></span>
 						</span>
 					<?php } ?>
 					<?php if (!empty($m["warnings"]) && is_array($m["warnings"])) { ?>
 						<?php foreach ($m["warnings"] as $wmsg) { ?>
-							<span class="inline-alert inline-alert-warning u-mt5">
+							<span class="inline-alert inline-alert-warning">
 								<i class="fas fa-triangle-exclamation"></i>
 								<span><?= tohtml((string) $wmsg) ?></span>
 							</span>
@@ -581,18 +730,20 @@ dialog.modal.gm-modal.gm-theme-light {
 								</form>
 							</li>
 						<?php } ?>
-						<li class="units-table-row-action">
-							<a class="units-table-row-action-link" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "download", "id" => (string) $m["id"], "token" => $gm_csrf])) ?>" title="<?= tohtml(_("Download .zip")) ?>">
-								<i class="fas fa-file-arrow-down icon-lightblue"></i>
-								<span class="u-hide-desktop"><?= tohtml(_("Download")) ?></span>
-							</a>
-						</li>
-						<li class="units-table-row-action">
-							<button type="button" class="units-table-row-action-link gm-row-btn gm-btn-row-logs" data-id="<?= tohtml((string) $m["id"]) ?>" title="<?= tohtml(_("Logs")) ?>">
-								<i class="fas fa-binoculars icon-lightblue"></i>
-								<span class="u-hide-desktop"><?= tohtml(_("Logs")) ?></span>
-							</button>
-						</li>
+						<?php if (!$gm_read_only) { ?>
+							<li class="units-table-row-action">
+								<a class="units-table-row-action-link" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "download", "id" => (string) $m["id"], "token" => $gm_csrf])) ?>" title="<?= tohtml(_("Download .zip")) ?>">
+									<i class="fas fa-file-arrow-down icon-lightblue"></i>
+									<span class="u-hide-desktop"><?= tohtml(_("Download")) ?></span>
+								</a>
+							</li>
+							<li class="units-table-row-action">
+								<button type="button" class="units-table-row-action-link gm-row-btn gm-btn-row-logs" data-id="<?= tohtml((string) $m["id"]) ?>" title="<?= tohtml(_("Logs")) ?>">
+									<i class="fas fa-binoculars icon-lightblue"></i>
+									<span class="u-hide-desktop"><?= tohtml(_("Logs")) ?></span>
+								</button>
+							</li>
+						<?php } ?>
 						<?php if ($can_edit) { ?>
 							<li class="units-table-row-action shortcut-enter">
 								<button type="button" class="units-table-row-action-link gm-row-btn gm-btn-row-edit" title="<?= tohtml(_("Edit")) ?>">
@@ -659,6 +810,7 @@ dialog.modal.gm-modal.gm-theme-light {
 </div>
 
 <!-- Add / Edit Repository Modal -->
+<?php if ($gm_can_add) { ?>
 <dialog class="modal gm-modal" id="gm-modal-mirror">
 	<form class="gm-modal-frame" method="post" action="/list/backup/github/" id="gm-form-mirror">
 		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
@@ -673,7 +825,7 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 
 		<div class="gm-modal-body">
-			<div id="gm-picker-section" class="u-mb15">
+			<div id="gm-picker-section" class="gm-field">
 				<div class="tabs-items u-mb10" role="tablist">
 					<button type="button" class="tabs-item" id="gm-tab-picker" role="tab" aria-selected="true">
 						<i class="fas fa-code-branch icon-blue"></i> <?= tohtml(_("Pick from GitHub")) ?>
@@ -705,7 +857,7 @@ dialog.modal.gm-modal.gm-theme-light {
 						</div>
 					</div>
 					<div class="gm-repo-picker-list" id="gm-picker-list">
-						<div class="u-text-center u-p15 hint"><?= tohtml(_("Loading repositories...")) ?></div>
+						<div class="u-text-center gm-picker-state hint"><?= tohtml(_("Loading repositories...")) ?></div>
 					</div>
 				</div>
 			</div>
@@ -783,7 +935,7 @@ dialog.modal.gm-modal.gm-theme-light {
 						<input type="text" class="form-control gm-cron-input" id="gm-cron-dow" name="cron_dow" value="*" maxlength="20">
 					</div>
 				</div>
-				<div class="hint u-mt5"><?= tohtml(_("Standard 5-field cron (e.g. 30 1 * * * runs daily at 01:30, 0 */6 * * 1-5 weekdays every 6h).")) ?></div>
+				<div class="hint gm-cron-hint"><?= tohtml(_("Standard 5-field cron (e.g. 30 1 * * * runs daily at 01:30, 0 */6 * * 1-5 weekdays every 6h).")) ?></div>
 			</div>
 			<?php } ?>
 
@@ -821,8 +973,10 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 	</form>
 </dialog>
+<?php } ?>
 
 <!-- Delete Confirm Modal -->
+<?php if (!$gm_read_only) { ?>
 <dialog class="modal gm-modal gm-modal-sm" id="gm-modal-delete">
 	<form class="gm-modal-frame" method="post" action="/list/backup/github/">
 		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
@@ -850,8 +1004,10 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 	</form>
 </dialog>
+<?php } ?>
 
 <!-- Keys & Encrypted Vault Modal -->
+<?php if ($gm_can_add) { ?>
 <dialog class="modal gm-modal" id="gm-modal-vault">
 	<div class="gm-modal-frame">
 		<div class="gm-modal-head">
@@ -862,9 +1018,9 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 
 		<div class="gm-modal-body">
-			<p class="hint u-mb15"><?= tohtml(_("Tokens are encrypted at rest (AES-256-CBC + HMAC-SHA256) outside /home and never exposed to user backups or browser HTML.")) ?></p>
+			<p class="hint u-mb10"><?= tohtml(_("Tokens are encrypted at rest (AES-256-CBC + HMAC-SHA256) outside /home and never exposed to user backups or browser HTML.")) ?></p>
 
-			<div class="panel u-mb15">
+			<div class="panel u-mb10">
 				<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
 					<div>
 						<strong><?= tohtml($gm_is_admin ? _("Admin GitHub PAT") : _("Your GitHub PAT")) ?>:</strong>
@@ -878,7 +1034,7 @@ dialog.modal.gm-modal.gm-theme-light {
 							<?php } elseif (!empty($gm_vault_active["legacy_plaintext"])) { ?>
 								<span class="gm-tag"><i class="fas fa-triangle-exclamation icon-orange"></i> <?= tohtml(_("Legacy Plaintext")) ?></span>
 							<?php } ?>
-							<div class="hint u-mt5">
+							<div class="hint gm-vault-meta">
 								<?php if (!empty($gm_vault_active["github_login"])) { ?>
 									@<?= tohtml((string) $gm_vault_active["github_login"]) ?>
 								<?php } ?>
@@ -925,7 +1081,7 @@ dialog.modal.gm-modal.gm-theme-light {
 				<?php } ?>
 			</div>
 
-			<div id="gm-pat-form-wrap" class="panel u-mb15" style="display:<?= $gm_pat_configured ? "none" : "block" ?>;">
+			<div id="gm-pat-form-wrap" class="panel u-mb10" style="display:<?= $gm_pat_configured ? "none" : "block" ?>;">
 				<form method="post" action="/list/backup/github/">
 					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 					<input type="hidden" name="action" value="token_set">
@@ -972,9 +1128,10 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 	</div>
 </dialog>
+<?php } ?>
 
 <!-- Admin Settings Modal -->
-<?php if ($gm_is_admin) { ?>
+<?php if ($gm_is_admin && !$gm_read_only) { ?>
 <dialog class="modal gm-modal" id="gm-modal-settings">
 	<form class="gm-modal-frame" method="post" action="/list/backup/github/">
 		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
@@ -1036,7 +1193,7 @@ dialog.modal.gm-modal.gm-theme-light {
 						<input type="text" class="form-control gm-cron-input" id="gm-set-cron-dow" name="default_cron_dow" value="<?= tohtml($gm_def_cron_parts[4]) ?>" maxlength="20">
 					</div>
 				</div>
-				<div class="hint u-mt5"><?= tohtml(_("Standard 5-field cron (e.g. 30 1 * * * runs daily at 01:30).")) ?></div>
+				<div class="hint gm-cron-hint"><?= tohtml(_("Standard 5-field cron (e.g. 30 1 * * * runs daily at 01:30).")) ?></div>
 			</div>
 
 			<div class="gm-grid-2">
@@ -1080,6 +1237,7 @@ dialog.modal.gm-modal.gm-theme-light {
 <?php } ?>
 
 <!-- Logs Viewer Modal -->
+<?php if (!$gm_read_only) { ?>
 <dialog class="modal gm-modal" id="gm-modal-logs">
 	<div class="gm-modal-frame">
 		<div class="gm-modal-head">
@@ -1112,6 +1270,7 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 	</div>
 </dialog>
+<?php } ?>
 
 <script>
 document.addEventListener('DOMContentLoaded', function () {
@@ -1131,6 +1290,41 @@ document.addEventListener('DOMContentLoaded', function () {
 		} catch (_e) {}
 		return false;
 	})();
+
+	var pageContainer = document.getElementById('gm-page-container');
+	if (pageContainer) {
+		pageContainer.classList.remove('gm-theme-dark', 'gm-theme-light');
+		pageContainer.classList.add(isDarkTheme ? 'gm-theme-dark' : 'gm-theme-light');
+	}
+
+	document.querySelectorAll('.gm-banner-dismiss').forEach(function (btn) {
+		btn.addEventListener('click', function () {
+			var banner = btn.closest('.gm-banner');
+			if (!banner || banner.classList.contains('is-dismissing')) return;
+			banner.classList.add('is-dismissing');
+			var removed = false;
+			var cleanup = function () {
+				if (removed) return;
+				removed = true;
+				banner.remove();
+			};
+			banner.addEventListener('transitionend', cleanup, { once: true });
+			setTimeout(cleanup, 160);
+		});
+	});
+
+	document.querySelectorAll('form[method="post"][action="/list/backup/github/"]').forEach(function (form) {
+		form.addEventListener('submit', function (evt) {
+			if (form.dataset.gmSubmitted === '1') {
+				evt.preventDefault();
+				return;
+			}
+			form.dataset.gmSubmitted = '1';
+			form.querySelectorAll('button[type="submit"], input[type="submit"]').forEach(function (btn) {
+				btn.disabled = true;
+			});
+		});
+	});
 
 	function openDialog(id) {
 		var el = document.getElementById(id);
@@ -1183,13 +1377,19 @@ document.addEventListener('DOMContentLoaded', function () {
 		if (!listEl) return;
 		listEl.innerHTML = '';
 		if (!cachedRepos) {
-			listEl.innerHTML = '<div class="u-text-center u-p15 hint">Loading repositories...</div>';
+			listEl.innerHTML = '<div class="u-text-center gm-picker-state hint">Loading repositories...</div>';
 			return;
 		}
 		if (cachedRepos.error) {
 			var errDiv = document.createElement('div');
-			errDiv.className = 'inline-alert inline-alert-warning u-p15';
-			errDiv.textContent = cachedRepos.error;
+			errDiv.className = 'inline-alert inline-alert-warning gm-picker-state';
+			var errIcon = document.createElement('i');
+			errIcon.className = 'fas fa-triangle-exclamation';
+			errIcon.setAttribute('aria-hidden', 'true');
+			var errSpan = document.createElement('span');
+			errSpan.textContent = cachedRepos.error;
+			errDiv.appendChild(errIcon);
+			errDiv.appendChild(errSpan);
 			listEl.appendChild(errDiv);
 			return;
 		}
@@ -1211,7 +1411,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
 		if (items.length === 0) {
 			var empty = document.createElement('div');
-			empty.className = 'u-text-center u-p15 hint';
+			empty.className = 'u-text-center gm-picker-state hint';
 			empty.textContent = 'No matching repositories found.';
 			listEl.appendChild(empty);
 			return;
@@ -1267,7 +1467,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
 	function loadGitHubCatalog(refresh) {
 		var listEl = document.getElementById('gm-picker-list');
-		if (listEl) listEl.innerHTML = '<div class="u-text-center u-p15 hint">Syncing repository list from GitHub...</div>';
+		if (listEl) listEl.innerHTML = '<div class="u-text-center gm-picker-state hint">Syncing repository list from GitHub...</div>';
 		var url = '/list/backup/github/?ajax=repos&token=' + encodeURIComponent(csrfToken) + (refresh ? '&refresh=1' : '');
 		fetch(url, { credentials: 'same-origin' })
 			.then(function (r) { return r.json(); })
@@ -1512,7 +1712,7 @@ document.addEventListener('DOMContentLoaded', function () {
 	// Poll every 3s while any mirror is SYNCING
 	if (document.querySelectorAll('.gm-is-syncing').length > 0) {
 		var timer = setInterval(function () {
-			fetch('/list/backup/github/?ajax=status', { credentials: 'same-origin' })
+			fetch('/list/backup/github/?ajax=status&token=' + encodeURIComponent(csrfToken), { credentials: 'same-origin' })
 				.then(function (r) { return r.json(); })
 				.then(function (data) {
 					if (data && data.summary && Number(data.summary.syncing || 0) === 0) {

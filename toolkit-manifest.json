@@ -69,7 +69,7 @@
       "source": "scripts/github-mirror/v-github-mirror",
       "destRelativeToHestia": "bin/v-github-mirror",
       "module": "github-mirror",
-      "sha256": "0ea3dc9abd8da5d72198edb7729820d81b35153f2d14bf8b6827e1e546b0cbe5",
+      "sha256": "6736aa754b61cd330a31f48b787eb0f46f56d51c119a5c5cdeec1f810b4d6f2a",
       "executable": true,
       "optional": false
     },
@@ -77,7 +77,7 @@
       "source": "scripts/github-mirror/v-github-mirror-ctl",
       "destRelativeToHestia": "bin/v-github-mirror-ctl",
       "module": "github-mirror",
-      "sha256": "22d6a438e9c96fb67c073d8b8313de2bdbc5fbba2fad53911ae4813d0b13976e",
+      "sha256": "929d0ca4ecd71db5e11822902e40d3a37a9324c2d82a60aeeb34eca5a0ba1d5d",
       "executable": true,
       "optional": false
     },
@@ -85,7 +85,7 @@
       "source": "scripts/github-mirror/lib/vault.py",
       "destRelativeToHestia": "bin/v-github-mirror.d/vault.py",
       "module": "github-mirror",
-      "sha256": "c9d22aece56c6be5f4d0bdefa56b991630546c7ce19c799cd8d0d06e2ef27d98",
+      "sha256": "be1feeb6a1dcaed7aacb75859b505e7730f154b636fa2a7b04baa0649da2276b",
       "executable": false,
       "optional": false
     },
@@ -469,7 +469,7 @@
       "source": "scripts/github-mirror/web/list_backup_github/index.php",
       "destRelativeToHestia": "web/list/backup/github/index.php",
       "module": "github-mirror",
-      "sha256": "04d5a12e7caba6c40523040f381d7f54b05f35df7d47f8b0c275e8bb5e0fb672",
+      "sha256": "a87fbcf537d6f810063ee079c1c55f8fdfa2e2766664f87dec7a95043077e56d",
       "executable": false,
       "optional": true
     },
@@ -477,7 +477,7 @@
       "source": "scripts/github-mirror/web/templates/list_backup_github.php",
       "destRelativeToHestia": "web/templates/pages/list_backup_github.php",
       "module": "github-mirror",
-      "sha256": "b094991ebc017a748b0dde0361bb6d957d45424348b0072a2bec327b630cc665",
+      "sha256": "19c730af52cafad4d6bfe2d105125411db6cd5b8c77b5fa9b889e528c4afb02c",
       "executable": false,
       "optional": true
     },

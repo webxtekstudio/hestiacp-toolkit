@@ -39,29 +39,81 @@ function gm_run_ctl(array $args, ?string $stdin = null): array {
 	];
 }
 
+/**
+ * Verify CSRF token against current session token using constant-time comparison.
+ */
+function gm_valid_csrf(?string $provided): bool {
+	$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
+	return is_string($provided) && $session_token !== "" && hash_equals($session_token, $provided);
+}
+
+/**
+ * Strip control characters, Python tracebacks, and internal filesystem paths from error messages.
+ */
+function gm_safe_error_msg(string $raw, string $fallback): string {
+	$msg = trim($raw);
+	if ($msg === "") {
+		return $fallback;
+	}
+	if (stripos($msg, "Traceback (most recent call last):") !== false) {
+		$lines = preg_split('/\r\n|\r|\n/', $msg) ?: [];
+		$picked = "";
+		for ($idx = count($lines) - 1; $idx >= 0; $idx--) {
+			$ln = trim($lines[$idx]);
+			if ($ln === "" || str_starts_with($ln, 'File "') || str_starts_with($ln, "Traceback ")) {
+				continue;
+			}
+			$picked = $ln;
+			break;
+		}
+		$msg = $picked !== "" ? $picked : $fallback;
+	}
+	$msg = preg_replace('/File\s+"[^"]+",\s+line\s+\d+(?:,\s+in\s+[^\s]+)?/i', "", $msg) ?? $msg;
+	$msg = preg_replace('/[\x00-\x1F\x7F]+/', " ", $msg) ?? $msg;
+	$msg = preg_replace('#/(?:etc/hestiacp-github-mirror(?:\.d)?|var/(?:lib|log|run)/hestiacp-github-mirror|var/log/hestia|usr/local/hestia|home/[A-Za-z0-9._-]+)(?:/[^\s\'",;)\]]*)?#', "[path]", $msg) ?? $msg;
+	$msg = preg_replace('/\s{2,}/', " ", $msg) ?? $msg;
+	$msg = rtrim(trim($msg), "\\");
+	if ($msg === "") {
+		return $fallback;
+	}
+	if (function_exists("mb_strlen") && function_exists("mb_substr")) {
+		if (mb_strlen($msg, "UTF-8") > 280) {
+			$msg = mb_substr($msg, 0, 277, "UTF-8") . "...";
+		}
+	} elseif (strlen($msg) > 280) {
+		$msg = substr($msg, 0, 277) . "...";
+	}
+	return $msg;
+}
+
 $gm_is_admin_ctx = (($_SESSION["userContext"] ?? "") === "admin");
-$gm_is_impersonating = !empty($_SESSION["look"]) && !$gm_is_admin_ctx;
+$gm_is_impersonating = $gm_is_admin_ctx && !empty($_SESSION["look"]);
 $gm_actor = $gm_is_impersonating
 	? (string) $_SESSION["look"]
 	: (string) ($_SESSION["user"] ?? "");
-$gm_view_user = !empty($_SESSION["look"])
-	? (string) $_SESSION["look"]
-	: ($gm_is_admin_ctx ? "all" : $gm_actor);
+$gm_is_effective_admin = $gm_is_admin_ctx && !$gm_is_impersonating;
+$gm_view_user = $gm_is_impersonating
+	? $gm_actor
+	: ($gm_is_effective_admin ? "all" : $gm_actor);
+$gm_is_read_only = !empty($read_only);
 
 // AJAX JSON & Log Download endpoints (GET)
 if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 	$ajax_mode = $_GET["ajax"];
+	header("X-Content-Type-Options: nosniff");
 
 	if ($ajax_mode === "download") {
-		$get_token = is_string($_GET["token"] ?? null) ? $_GET["token"] : "";
-		$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
-		if ($session_token === "" || !hash_equals($session_token, $get_token)) {
+		if (!gm_valid_csrf(is_string($_GET["token"] ?? null) ? $_GET["token"] : null)) {
 			http_response_code(403);
 			exit("Invalid CSRF token");
 		}
+		if ($gm_is_read_only) {
+			http_response_code(403);
+			exit("Action not allowed in read-only mode");
+		}
 		$raw_id = is_string($_GET["id"] ?? null) ? trim($_GET["id"]) : "";
 		if (preg_match('/^[a-fA-F0-9]{6,32}$/', $raw_id) !== 1) {
-			$_SESSION["error_msg"] = _("Invalid mirror ID.");
+			$_SESSION["gm_error_msg"] = _("Invalid mirror ID.");
 			header("Location: /list/backup/github/", true, 303);
 			exit();
 		}
@@ -75,7 +127,7 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 			}
 		}
 		if ($target_mirror === null) {
-			$_SESSION["error_msg"] = _("Mirror not found or permission denied.");
+			$_SESSION["gm_error_msg"] = _("Mirror not found or permission denied.");
 			header("Location: /list/backup/github/", true, 303);
 			exit();
 		}
@@ -91,7 +143,7 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		$descriptors = [0 => ["pipe", "r"], 1 => ["pipe", "w"], 2 => ["pipe", "w"]];
 		$proc = proc_open($cmd, $descriptors, $pipes);
 		if (!is_resource($proc)) {
-			$_SESSION["error_msg"] = _("Failed to start archive export.");
+			$_SESSION["gm_error_msg"] = _("Failed to start archive export.");
 			header("Location: /list/backup/github/", true, 303);
 			exit();
 		}
@@ -109,7 +161,7 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 			fclose($pipes[1]);
 			fclose($pipes[2]);
 			proc_close($proc);
-			$_SESSION["error_msg"] = $err_msg !== "" ? $err_msg : _("Unable to export mirror archive.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($err_msg, _("Unable to export mirror archive."));
 			header("Location: /list/backup/github/", true, 303);
 			exit();
 		}
@@ -139,17 +191,37 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 	}
 
 	if ($ajax_mode === "logs") {
-		$get_token = is_string($_GET["token"] ?? null) ? $_GET["token"] : "";
-		$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
-		if ($session_token === "" || !hash_equals($session_token, $get_token)) {
+		if (!gm_valid_csrf(is_string($_GET["token"] ?? null) ? $_GET["token"] : null)) {
 			http_response_code(403);
 			header("Content-Type: application/json; charset=UTF-8");
 			echo json_encode(["lines" => [], "error" => "Invalid CSRF token"]);
 			exit();
 		}
 		$is_download = !empty($_GET["download"]) && $_GET["download"] === "1";
-		$args = ["logs", "--actor", $gm_actor, "--lines", $is_download ? "1000" : "200"];
+		if ($gm_is_read_only) {
+			http_response_code(403);
+			if ($is_download) {
+				header("Content-Type: text/plain; charset=UTF-8");
+				echo "Action not allowed in read-only mode\n";
+			} else {
+				header("Content-Type: application/json; charset=UTF-8");
+				echo json_encode(["lines" => [], "error" => "Action not allowed in read-only mode"]);
+			}
+			exit();
+		}
 		$raw_id = (!empty($_GET["id"]) && is_string($_GET["id"])) ? trim($_GET["id"]) : "";
+		if ($raw_id !== "" && preg_match('/^[a-fA-F0-9]{6,32}$/', $raw_id) !== 1) {
+			http_response_code(400);
+			if ($is_download) {
+				header("Content-Type: text/plain; charset=UTF-8");
+				echo "Invalid mirror ID.\n";
+			} else {
+				header("Content-Type: application/json; charset=UTF-8");
+				echo json_encode(["lines" => [], "error" => "Invalid mirror ID"]);
+			}
+			exit();
+		}
+		$args = ["logs", "--actor", $gm_actor, "--view-user", $gm_view_user, "--lines", $is_download ? "1000" : "200"];
 		if ($raw_id !== "") {
 			$args[] = "--id";
 			$args[] = $raw_id;
@@ -159,15 +231,14 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 			if ($res["rc"] !== 0) {
 				http_response_code(400);
 				header("Content-Type: text/plain; charset=UTF-8");
-				echo ($res["stderr"] ?: "Failed to load logs") . "\n";
+				echo gm_safe_error_msg($res["stderr"], "Failed to load logs") . "\n";
 				exit();
 			}
 			$decoded_logs = json_decode($res["stdout"], true);
 			$log_lines = is_array($decoded_logs["lines"] ?? null) ? $decoded_logs["lines"] : [];
-			$safe_id = preg_match('/^[a-fA-F0-9]{6,32}$/', $raw_id) === 1 ? "-" . $raw_id : "";
+			$safe_id = $raw_id !== "" ? "-" . $raw_id : "";
 			$filename = "github-mirror-logs" . $safe_id . "-" . gmdate("Ymd") . ".log";
 			header("Content-Type: text/plain; charset=UTF-8");
-			header("X-Content-Type-Options: nosniff");
 			header('Content-Disposition: attachment; filename="' . $filename . '"');
 			echo implode("\n", array_map("strval", $log_lines)) . "\n";
 			exit();
@@ -175,7 +246,7 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		header("Content-Type: application/json; charset=UTF-8");
 		if ($res["rc"] !== 0) {
 			http_response_code(400);
-			echo json_encode(["lines" => [], "error" => $res["stderr"] ?: "Failed to load logs"]);
+			echo json_encode(["lines" => [], "error" => gm_safe_error_msg($res["stderr"], "Failed to load logs")]);
 			exit();
 		}
 		echo $res["stdout"];
@@ -185,10 +256,15 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 	header("Content-Type: application/json; charset=UTF-8");
 
 	if ($ajax_mode === "status") {
+		if (!gm_valid_csrf(is_string($_GET["token"] ?? null) ? $_GET["token"] : null)) {
+			http_response_code(403);
+			echo json_encode(["error" => "Invalid CSRF token"]);
+			exit();
+		}
 		$res = gm_run_ctl(["list", "--json", "--actor", $gm_actor, "--view-user", $gm_view_user]);
 		if ($res["rc"] !== 0) {
 			http_response_code(500);
-			echo json_encode(["error" => $res["stderr"] ?: "Failed to load mirror status"]);
+			echo json_encode(["error" => gm_safe_error_msg($res["stderr"], "Failed to load mirror status")]);
 			exit();
 		}
 		echo $res["stdout"];
@@ -196,11 +272,14 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 	}
 
 	if ($ajax_mode === "repos") {
-		$get_token = is_string($_GET["token"] ?? null) ? $_GET["token"] : "";
-		$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
-		if ($session_token === "" || !hash_equals($session_token, $get_token)) {
+		if (!gm_valid_csrf(is_string($_GET["token"] ?? null) ? $_GET["token"] : null)) {
 			http_response_code(403);
 			echo json_encode(["configured" => false, "repos" => [], "error" => "Invalid CSRF token"]);
+			exit();
+		}
+		if ($gm_is_read_only) {
+			http_response_code(403);
+			echo json_encode(["configured" => false, "repos" => [], "error" => "Action not allowed in read-only mode"]);
 			exit();
 		}
 		$args = ["repos", "--json", "--actor", $gm_actor];
@@ -210,7 +289,7 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		$res = gm_run_ctl($args);
 		if ($res["rc"] !== 0) {
 			http_response_code(400);
-			echo json_encode(["configured" => false, "repos" => [], "error" => $res["stderr"] ?: "Failed to fetch GitHub repositories"]);
+			echo json_encode(["configured" => false, "repos" => [], "error" => gm_safe_error_msg($res["stderr"], "Failed to fetch GitHub repositories")]);
 			exit();
 		}
 		echo $res["stdout"];
@@ -237,18 +316,22 @@ function gm_resolve_schedule_post(string $raw, string $prefix): string {
 
 // POST action handler (CSRF protected + PRG redirect)
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
-	$posted_token = is_string($_POST["token"] ?? null) ? $_POST["token"] : "";
-	$session_token = is_string($_SESSION["token"] ?? null) ? $_SESSION["token"] : "";
-	if ($session_token === "" || !hash_equals($session_token, $posted_token)) {
+	if (!gm_valid_csrf(is_string($_POST["token"] ?? null) ? $_POST["token"] : null)) {
 		http_response_code(403);
 		exit("Invalid CSRF token");
+	}
+	if ($gm_is_read_only) {
+		http_response_code(403);
+		exit("Action not allowed in read-only mode");
 	}
 
 	$action = is_string($_POST["action"] ?? null) ? $_POST["action"] : "";
 	$redirect_url = "/list/backup/github/";
 
 	if ($action === "add" || $action === "edit") {
-		$target_user = trim((string) ($_POST["target_user"] ?? $gm_actor));
+		$target_user = $gm_is_effective_admin
+			? trim((string) ($_POST["target_user"] ?? $gm_actor))
+			: $gm_actor;
 		$repo_url = trim((string) ($_POST["repo_url"] ?? ""));
 		$branch = trim((string) ($_POST["branch"] ?? "main"));
 		$dest_slug = trim((string) ($_POST["dest_slug"] ?? ""));
@@ -273,7 +356,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			if ($res["rc"] === 0) {
 				$_SESSION["ok_msg"] = _("Repository added to GitHub Mirrors.");
 			} else {
-				$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to add repository.");
+				$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to add repository."));
 			}
 		} else {
 			$mirror_id = trim((string) ($_POST["mirror_id"] ?? ""));
@@ -291,7 +374,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			if ($res["rc"] === 0) {
 				$_SESSION["ok_msg"] = _("Mirror updated successfully.");
 			} else {
-				$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to update mirror.");
+				$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to update mirror."));
 			}
 		}
 		header("Location: " . $redirect_url, true, 303);
@@ -308,7 +391,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("Mirror removed successfully.");
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to remove mirror.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to remove mirror."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
@@ -320,7 +403,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("Repository sync started in background.");
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to start sync.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to start sync."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
@@ -331,7 +414,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("Mirror batch sync started in background.");
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to start batch sync.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to start batch sync."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
@@ -345,17 +428,19 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			if (count($warns) === 0) {
 				$_SESSION["ok_msg"] = _("GitHub drift audit passed with 0 warnings.");
 			} else {
-				$_SESSION["error_msg"] = sprintf(_("GitHub drift audit found %d warning(s): %s"), count($warns), implode(" | ", array_slice($warns, 0, 3)));
+				$audit_summary = sprintf(_("GitHub drift audit found %d warning(s): %s"), count($warns), implode(" | ", array_slice($warns, 0, 3)));
+				$_SESSION["gm_error_msg"] = gm_safe_error_msg($audit_summary, _("GitHub drift audit found warnings."));
 			}
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to run GitHub drift audit.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to run GitHub drift audit."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
 	}
 
 	if ($action === "token_set") {
-		$scope = $gm_is_admin_ctx ? trim((string) ($_POST["scope"] ?? "admin")) : "user";
+		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
+		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
 		$label = trim((string) ($_POST["label"] ?? ""));
 		$pat = (string) ($_POST["pat"] ?? "");
 		$args = ["token-set", "--actor", $gm_actor, "--scope", $scope];
@@ -367,13 +452,17 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("GitHub token encrypted and saved in vault.");
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to save GitHub token.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to save GitHub token."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
 	}
 
 	if ($action === "ssh_key_set") {
+		if (!$gm_is_effective_admin) {
+			http_response_code(403);
+			exit("Permission denied");
+		}
 		$label = trim((string) ($_POST["label"] ?? ""));
 		$ssh_key = (string) ($_POST["ssh_key"] ?? "");
 		$args = ["ssh-key-set", "--actor", $gm_actor, "--scope", "admin"];
@@ -385,14 +474,15 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("Admin SSH deploy key encrypted and saved in vault.");
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to save SSH deploy key.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to save SSH deploy key."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
 	}
 
 	if ($action === "token_test") {
-		$scope = $gm_is_admin_ctx ? trim((string) ($_POST["scope"] ?? "admin")) : "user";
+		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
+		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
 		$res = gm_run_ctl(["token-test", "--actor", $gm_actor, "--scope", $scope]);
 		if ($res["rc"] === 0) {
 			$decoded = json_decode($res["stdout"], true);
@@ -405,40 +495,49 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 				}
 				$_SESSION["ok_msg"] = $msg;
 			} else {
-				$_SESSION["error_msg"] = $decoded["error"] ?? _("Token verification failed.");
+				$_SESSION["gm_error_msg"] = gm_safe_error_msg((string) ($decoded["error"] ?? ""), _("Token verification failed."));
 			}
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to test token.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to test token."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
 	}
 
 	if ($action === "token_clear") {
-		$scope = $gm_is_admin_ctx ? trim((string) ($_POST["scope"] ?? "admin")) : "user";
+		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
+		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
 		$field = trim((string) ($_POST["field"] ?? "all"));
 		$res = gm_run_ctl(["token-clear", "--actor", $gm_actor, "--scope", $scope, "--field", $field]);
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("Vault credential cleared.");
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to clear credential.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to clear credential."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
 	}
 
 	if ($action === "vault_migrate") {
+		if (!$gm_is_effective_admin) {
+			http_response_code(403);
+			exit("Permission denied");
+		}
 		$res = gm_run_ctl(["vault-migrate", "--actor", $gm_actor]);
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("Legacy plaintext token encrypted into the vault.");
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to migrate legacy token.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to migrate legacy token."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
 	}
 
 	if ($action === "settings_set") {
+		if (!$gm_is_effective_admin) {
+			http_response_code(403);
+			exit("Permission denied");
+		}
 		$args = [
 			"settings-set",
 			"--actor", $gm_actor,
@@ -461,7 +560,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		if ($res["rc"] === 0) {
 			$_SESSION["ok_msg"] = _("GitHub Mirror settings saved.");
 		} else {
-			$_SESSION["error_msg"] = $res["stderr"] ?: _("Failed to save settings.");
+			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to save settings."));
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
@@ -474,27 +573,21 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
 	if ($action === "bulk_sync") {
 		$selected_ids = is_array($_POST["mirror"] ?? null) ? $_POST["mirror"] : [];
-		$selected_ids = array_values(array_filter(array_map("strval", $selected_ids), function ($v) {
-			return preg_match('/^[a-fA-F0-9]{6,32}$/', trim($v)) === 1;
-		}));
+		$selected_ids = array_values(array_unique(array_filter(array_map(function ($v) {
+			return trim((string) $v);
+		}, $selected_ids), function ($v) {
+			return preg_match('/^[a-fA-F0-9]{6,32}$/', $v) === 1;
+		})));
 		if (count($selected_ids) === 0) {
-			$_SESSION["error_msg"] = _("No mirrors selected.");
+			$_SESSION["gm_error_msg"] = _("No mirrors selected.");
 		} else {
-			$started = 0;
-			$last_err = "";
-			foreach ($selected_ids as $mid) {
-				$res = gm_run_ctl(["sync", "--actor", $gm_actor, "--id", trim($mid), "--async"]);
-				if ($res["rc"] === 0) {
-					$started++;
-				} else {
-					$last_err = $res["stderr"] ?: $last_err;
-				}
-			}
-			if ($started > 0) {
+			$res = gm_run_ctl(["sync", "--actor", $gm_actor, "--id", implode(",", $selected_ids), "--async"]);
+			if ($res["rc"] === 0) {
+				$decoded = json_decode($res["stdout"], true);
+				$started = (is_array($decoded) && isset($decoded["count"])) ? (int) $decoded["count"] : count($selected_ids);
 				$_SESSION["ok_msg"] = sprintf(_("Started background sync for %d mirror(s)."), $started);
-			}
-			if ($last_err !== "") {
-				$_SESSION["error_msg"] = $last_err;
+			} else {
+				$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to start sync."));
 			}
 		}
 		header("Location: " . $redirect_url, true, 303);
@@ -503,17 +596,19 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
 	if ($action === "bulk_delete") {
 		$selected_ids = is_array($_POST["mirror"] ?? null) ? $_POST["mirror"] : [];
-		$selected_ids = array_values(array_filter(array_map("strval", $selected_ids), function ($v) {
-			return preg_match('/^[a-fA-F0-9]{6,32}$/', trim($v)) === 1;
-		}));
+		$selected_ids = array_values(array_unique(array_filter(array_map(function ($v) {
+			return trim((string) $v);
+		}, $selected_ids), function ($v) {
+			return preg_match('/^[a-fA-F0-9]{6,32}$/', $v) === 1;
+		})));
 		if (count($selected_ids) === 0) {
-			$_SESSION["error_msg"] = _("No mirrors selected.");
+			$_SESSION["gm_error_msg"] = _("No mirrors selected.");
 		} else {
 			$deleted = 0;
 			$denied = 0;
 			$last_err = "";
 			foreach ($selected_ids as $mid) {
-				$res = gm_run_ctl(["delete", "--actor", $gm_actor, "--id", trim($mid)]);
+				$res = gm_run_ctl(["delete", "--actor", $gm_actor, "--id", $mid]);
 				if ($res["rc"] === 0) {
 					$deleted++;
 				} else {
@@ -525,14 +620,15 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 				$_SESSION["ok_msg"] = sprintf(_("Removed %d mirror(s)."), $deleted);
 			}
 			if ($denied > 0) {
-				$_SESSION["error_msg"] = $last_err !== "" ? $last_err : sprintf(_("Skipped %d mirror(s) due to permissions."), $denied);
+				$fallback = sprintf(_("Skipped %d mirror(s) due to permissions."), $denied);
+				$_SESSION["gm_error_msg"] = gm_safe_error_msg($last_err, $fallback);
 			}
 		}
 		header("Location: " . $redirect_url, true, 303);
 		exit();
 	}
 
-	$_SESSION["error_msg"] = _("Unknown action.");
+	$_SESSION["gm_error_msg"] = _("Unknown action.");
 	header("Location: " . $redirect_url, true, 303);
 	exit();
 }
@@ -543,7 +639,7 @@ $gm_payload = json_decode($gm_list_res["stdout"], true);
 if (!is_array($gm_payload)) {
 	$gm_payload = [
 		"actor" => $gm_actor,
-		"is_admin" => $gm_is_admin_ctx,
+		"is_admin" => $gm_is_effective_admin,
 		"view_user" => $gm_view_user,
 		"settings" => [
 			"default_schedule" => "daily",
@@ -556,8 +652,10 @@ if (!is_array($gm_payload)) {
 		"summary" => ["total" => 0, "ok" => 0, "warning" => 0, "error" => 0, "syncing" => 0, "pending" => 0, "disk_bytes" => 0],
 	];
 	if ($gm_list_res["stderr"] !== "") {
-		$_SESSION["error_msg"] = $gm_list_res["stderr"];
+		$_SESSION["gm_error_msg"] = gm_safe_error_msg($gm_list_res["stderr"], _("Failed to load GitHub mirrors."));
 	}
+} elseif (!$gm_is_effective_admin) {
+	$gm_payload["is_admin"] = false;
 }
 
 if (!empty($_GET["q"]) && is_string($_GET["q"]) && trim($_GET["q"]) !== "") {
@@ -581,7 +679,7 @@ if (!empty($_GET["q"]) && is_string($_GET["q"]) && trim($_GET["q"]) !== "") {
 $gm_users = [];
 $gm_user_domains = [];
 
-if (!empty($gm_payload["is_admin"])) {
+if ($gm_is_effective_admin && !empty($gm_payload["is_admin"])) {
 	exec(HESTIA_CMD . "v-list-users json", $u_out, $u_rc);
 	$u_json = json_decode(implode("", $u_out), true);
 	unset($u_out);
@@ -607,6 +705,8 @@ $gm_page_data = [
 	"payload" => $gm_payload,
 	"users" => $gm_users,
 	"userDomains" => $gm_user_domains,
+	"isEffectiveAdmin" => $gm_is_effective_admin,
+	"readOnly" => $gm_is_read_only,
 ];
 
 render_page($user, $TAB, "list_backup_github");

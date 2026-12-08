@@ -391,6 +391,19 @@ def write_slot(
     master_key = ensure_master_key(master_key_file=master_key_file, vault_dir=vault_dir)
     envelope = _encrypt_payload(master_key, slot_name, payload)
     _atomic_write_json_0400(_slot_path(slot_name, vault_dir), envelope)
+
+    if scope == "admin" and legacy_token_file and os.path.exists(legacy_token_file):
+        verified = read_slot(
+            "admin",
+            vault_dir=vault_dir,
+            master_key_file=master_key_file,
+            legacy_token_file="",
+        )
+        if verified.get("pat") != payload["pat"] or verified.get("ssh_key") != payload["ssh_key"]:
+            raise VaultError("Post-write vault decryption verification failed")
+        _check_safe_path_no_symlink(legacy_token_file)
+        os.unlink(legacy_token_file)
+
     return slot_status(
         scope,
         user,
@@ -572,8 +585,9 @@ def migrate_legacy_admin_token(
     if verified.get("pat") != legacy_pat:
         raise VaultError("Post-migration vault decryption verification failed")
 
-    _check_safe_path_no_symlink(legacy_token_file)
-    os.unlink(legacy_token_file)
+    if os.path.exists(legacy_token_file):
+        _check_safe_path_no_symlink(legacy_token_file)
+        os.unlink(legacy_token_file)
 
     return {
         "migrated": True,
