@@ -116,7 +116,7 @@ fi
 # ==============================================================================
 
 _gm_usage() {
-    echo "Usage: v-github-mirror [--test-email | --force-notification | --audit | --scheduled | --mirror-id <id[,id2...]>] [--scope <all|admin|user:NAME>] [--notify-user USER] [--help]"
+    echo "Usage: v-github-mirror [--test-email | --force-notification | --audit | --scheduled | --mirror-id <id[,id2...]>] [--scope <all|admin|user:NAME>] [--notify-user USER] [--inherited-lock | --inherited-lock-fd <fd>] [--help]"
 }
 
 OPT_TEST_EMAIL="false"
@@ -127,6 +127,7 @@ OPT_MIRROR_ID=""
 OPT_SCOPE="all"
 OPT_NOTIFY_USER=""
 OPT_INHERITED_LOCK="false"
+OPT_INHERITED_LOCK_FD="9"
 OPT_SYNC_NONCE=""
 
 while [ "$#" -gt 0 ]; do
@@ -172,7 +173,18 @@ while [ "$#" -gt 0 ]; do
             ;;
         --inherited-lock)
             OPT_INHERITED_LOCK="true"
+            OPT_INHERITED_LOCK_FD="9"
             shift
+            ;;
+        --inherited-lock-fd)
+            [ "$#" -ge 2 ] || { echo "ERROR: --inherited-lock-fd requires an argument" >&2; _gm_usage >&2; exit 2; }
+            if [[ ! "$2" =~ ^[0-9]+$ ]] || ! [ "$2" -ge 3 ] 2>/dev/null; then
+                echo "ERROR: Invalid --inherited-lock-fd '$2'" >&2
+                exit 2
+            fi
+            OPT_INHERITED_LOCK="true"
+            OPT_INHERITED_LOCK_FD="$((10#$2))"
+            shift 2
             ;;
         --sync-nonce)
             [ "$#" -ge 2 ] || { echo "ERROR: --sync-nonce requires an argument" >&2; _gm_usage >&2; exit 2; }
@@ -297,19 +309,22 @@ _send_fatal_email_mirror() {
     local puser
     puser=$(_resolve_panel_notify_user 2>/dev/null || true)
     if [ -n "$puser" ]; then
-        local sched_bell_l="warnings"
+        local allow_crash_bell="false"
         if [ "${OPT_SCHEDULED_ONLY:-false}" = "true" ]; then
+            local sched_bell_l
             sched_bell_l=$(printf '%s' "${PANEL_NOTIFY_SCHEDULED:-warnings}" | tr '[:upper:]' '[:lower:]')
-        fi
-        if [ "$sched_bell_l" != "off" ]; then
-            local safe_code safe_line pbell
+            [ "$sched_bell_l" != "off" ] && allow_crash_bell="true"
+        else
+            local pbell
             pbell=$(_read_user_panel_bell "$puser")
-            if [ "$pbell" != "off" ]; then
-                safe_code=$(html_escape "$exit_code")
-                safe_line=$(html_escape "$line")
-                _emit_panel_notification "$puser" "GitHub Mirror sync crashed" \
-                    "<p><span class=\"u-text-bold\">Exit:</span> <code>${safe_code}</code> (line ${safe_line}). Check logs.</p>" "true"
-            fi
+            [ "$pbell" != "off" ] && allow_crash_bell="true"
+        fi
+        if [ "$allow_crash_bell" = "true" ]; then
+            local safe_code safe_line
+            safe_code=$(html_escape "$exit_code")
+            safe_line=$(html_escape "$line")
+            _emit_panel_notification "$puser" "GitHub Mirror sync crashed" \
+                "<p><span class=\"u-text-bold\">Exit:</span> <code>${safe_code}</code> (line ${safe_line}). Check logs.</p>" "true" || true
         fi
     fi
     [ -z "$ADMIN_EMAIL" ] && return 0
@@ -404,7 +419,18 @@ log() {
 
 LOCK_FILE="${MIRROR_LOCK_FILE:-/var/run/v-github-mirror.lock}"
 if [ "$OPT_INHERITED_LOCK" = "true" ]; then
-    if ! flock -n 9 2>/dev/null; then
+    _lock_ok="true"
+    if [ "${OPT_INHERITED_LOCK_FD:-9}" != "9" ]; then
+        if ! eval "exec 9>&${OPT_INHERITED_LOCK_FD}" 2>/dev/null; then
+            _lock_ok="false"
+        else
+            eval "exec ${OPT_INHERITED_LOCK_FD}>&-" 2>/dev/null || true
+        fi
+    fi
+    if [ "$_lock_ok" = "true" ] && ! flock -n 9 2>/dev/null; then
+        _lock_ok="false"
+    fi
+    if [ "$_lock_ok" != "true" ]; then
         _ts=$(date '+%Y-%m-%d %H:%M:%S')
         echo "$_ts - Another instance is already running. Skipping this run." >> "$LOG_FILE"
         echo "Another instance is already running. Skipping this run."
@@ -580,21 +606,22 @@ send_html_email() {
     
     local SENDMAIL="$HESTIA/web/inc/mail-wrapper.php"
     [ ! -f "$SENDMAIL" ] && SENDMAIL="/usr/local/hestia/web/inc/mail-wrapper.php"
-    
+
+    local mail_rc=0
     if [ -f "$SENDMAIL" ]; then
-        cat "$temp_html" | "$SENDMAIL" -s "$subject" "$admin_email" "yes" 9>&- 2>/dev/null
+        "$SENDMAIL" -s "$subject" "$admin_email" "yes" < "$temp_html" 9>&- 2>/dev/null || mail_rc=$?
     else
-        (
+        {
             echo "Subject: $subject"
             echo "MIME-Version: 1.0"
             echo "Content-Type: text/html; charset=UTF-8"
             echo
             cat "$temp_html"
-        ) | /usr/sbin/sendmail -i -- "$admin_email" 9>&- 2>/dev/null
+        } | /usr/sbin/sendmail -i -- "$admin_email" 9>&- 2>/dev/null || mail_rc=$?
     fi
-    
+
     rm -f "$temp_html" 2>/dev/null
-    return 0
+    return "$mail_rc"
 }
 
 sanitize_repo_url() {
@@ -632,21 +659,37 @@ PYEOF
     fi
 }
 
-_dedup_panel_topic() {
+_list_unread_panel_ids() {
     local target_user="$1"
     local topic="$2"
     local h_root="${HESTIA:-/usr/local/hestia}"
     local nfile="$h_root/data/users/$target_user/notifications.conf"
     [ -f "$nfile" ] && [ ! -L "$nfile" ] || return 0
-    [ -x "$h_root/bin/v-delete-user-notification" ] || return 0
-    local esc_topic nids nid
+    local esc_topic
     topic=$(printf '%s' "$topic" | tr -d '\r\n')
     [ -n "$topic" ] || return 0
     esc_topic=$(printf '%s' "$topic" | sed "s/'/%quote%/g")
-    nids=$(grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true)
+    grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true
+}
+
+_delete_panel_ids() {
+    local target_user="$1"
+    local nids="$2"
+    local h_root="${HESTIA:-/usr/local/hestia}"
+    [ -n "$target_user" ] && [ -n "$nids" ] || return 0
+    [ -x "$h_root/bin/v-delete-user-notification" ] || return 0
+    local nid
     for nid in $nids; do
         "$h_root/bin/v-delete-user-notification" "$target_user" "$nid" 9>&- >/dev/null 2>&1 || true
     done
+}
+
+_dedup_panel_topic() {
+    local target_user="$1"
+    local topic="$2"
+    local nids
+    nids=$(_list_unread_panel_ids "$target_user" "$topic")
+    _delete_panel_ids "$target_user" "$nids"
 }
 
 _resolve_admin_user() {
@@ -700,12 +743,12 @@ _emit_panel_notification() {
     local notice="$3"
     local dedup_unread="${4:-false}"
     local h_root="${HESTIA:-/usr/local/hestia}"
-    [ -n "$target_user" ] || return 0
-    [ -x "$h_root/bin/v-add-user-notification" ] || return 0
+    [ -n "$target_user" ] || return 1
+    [ -x "$h_root/bin/v-add-user-notification" ] || return 1
     topic=$(printf '%s' "$topic" | tr -d '\r\n')
     topic="${topic:0:240}"
     notice=$(printf '%s' "$notice" | tr -d '\r\n')
-    [ -n "$topic" ] && [ -n "$notice" ] || return 0
+    [ -n "$topic" ] && [ -n "$notice" ] || return 1
     local notice_bytes
     notice_bytes=$(LC_ALL=C printf '%s' "$notice" | wc -c | tr -d '[:space:]')
     if [ "${notice_bytes:-0}" -gt 3900 ]; then
@@ -715,12 +758,22 @@ _emit_panel_notification() {
             notice="$(LC_ALL=C printf '%s' "$notice" | head -c 3897)..."
         fi
     fi
+    local old_nids=""
+    local dedup_enabled="false"
     if [ "$dedup_unread" = "true" ]; then
         local dedup_l
         dedup_l=$(printf '%s' "${PANEL_NOTIFY_DEDUP:-true}" | tr '[:upper:]' '[:lower:]')
-        [ "$dedup_l" = "true" ] && _dedup_panel_topic "$target_user" "$topic"
+        if [ "$dedup_l" = "true" ]; then
+            dedup_enabled="true"
+            old_nids=$(_list_unread_panel_ids "$target_user" "$topic")
+        fi
     fi
-    "$h_root/bin/v-add-user-notification" "$target_user" "$topic" "$notice" 9>&- >/dev/null 2>&1 || true
+    local add_rc=0
+    "$h_root/bin/v-add-user-notification" "$target_user" "$topic" "$notice" 9>&- >/dev/null 2>&1 || add_rc=$?
+    if [ "$add_rc" -eq 0 ] && [ "$dedup_enabled" = "true" ] && [ -n "$old_nids" ]; then
+        _delete_panel_ids "$target_user" "$old_nids"
+    fi
+    return "$add_rc"
 }
 
 _dispatch_panel_notification() {
@@ -728,10 +781,9 @@ _dispatch_panel_notification() {
     local override_detail="${2:-}"
     local target_user
     target_user=$(_resolve_panel_notify_user)
-    [ -n "$target_user" ] || return 0
+    [ -n "$target_user" ] || return 2
 
-    local user_pref should_notify="false" dedup_unread="true"
-    user_pref=$(_read_user_panel_bell "$target_user")
+    local should_notify="false" dedup_unread="true"
     if [ "${OPT_SCHEDULED_ONLY:-false}" = "true" ]; then
         local sched_mode
         sched_mode=$(printf '%s' "${PANEL_NOTIFY_SCHEDULED:-warnings}" | tr '[:upper:]' '[:lower:]')
@@ -747,15 +799,9 @@ _dispatch_panel_notification() {
                 [ "$final_status" = "FAILED" ] || [ "$final_status" = "WARNING" ] && should_notify="true"
                 ;;
         esac
-        if [ "$should_notify" = "true" ]; then
-            case "$user_pref" in
-                off) should_notify="false" ;;
-                errors)
-                    [ "$final_status" = "FAILED" ] || should_notify="false"
-                    ;;
-            esac
-        fi
     else
+        local user_pref
+        user_pref=$(_read_user_panel_bell "$target_user")
         case "$user_pref" in
             off) should_notify="false" ;;
             errors)
@@ -765,7 +811,7 @@ _dispatch_panel_notification() {
         esac
     fi
 
-    [ "$should_notify" = "true" ] || return 0
+    [ "$should_notify" = "true" ] || return 2
 
     local ok_cnt=${#REPOS_SUCCESS[@]}
     local warn_cnt=${#REPOS_WARNINGS[@]}
@@ -805,11 +851,15 @@ _dispatch_panel_notification() {
         fi
     fi
 
-    _emit_panel_notification "$target_user" "$topic" "$notice" "$dedup_unread"
+    if _emit_panel_notification "$target_user" "$topic" "$notice" "$dedup_unread"; then
+        return 0
+    fi
+    return 1
 }
 
 _state_check_alert_cooldown() {
     local final_status="$1"
+    local mode="${2:-check_and_record}"
     local cooldown_hrs="${ALERT_COOLDOWN_HOURS:-24}"
     [[ "$cooldown_hrs" =~ ^[0-9]+$ ]] || cooldown_hrs=24
     [ "$cooldown_hrs" -gt 0 ] || return 0
@@ -825,10 +875,12 @@ _state_check_alert_cooldown() {
         payload="${payload}WARN|$(_sanitize_notice_detail "$item" 400)"$'\n'
     done
 
-    python3 - "$STATE_FILE" "$final_status" "$cooldown_hrs" 3<<< "$payload" << 'PYEOF' 9>&-
+    python3 - "$STATE_FILE" "$final_status" "$cooldown_hrs" "$mode" 3<<< "$payload" << 'PYEOF' 9>&-
 import datetime, fcntl, hashlib, json, os, re, secrets, sys, time
 
-sfile, final_status, cooldown_hrs_s = sys.argv[1:4]
+sfile, final_status, cooldown_hrs_s, mode = sys.argv[1:5]
+if mode not in ("check", "record", "check_and_record"):
+    sys.exit(2)
 cooldown_sec = int(cooldown_hrs_s) * 3600
 with os.fdopen(3, "r", encoding="utf-8") as fh:
     raw_lines = [ln.strip() for ln in fh if ln.strip()]
@@ -840,6 +892,9 @@ def _norm_fp_line(ln):
 
 norm_lines = sorted(_norm_fp_line(ln) for ln in raw_lines[1:]) if len(raw_lines) > 1 else []
 fp = hashlib.sha256(("\n".join([final_status] + norm_lines)).encode("utf-8")).hexdigest()
+
+if mode == "check" and (not os.path.exists(sfile) or os.path.islink(sfile)):
+    sys.exit(0)
 
 state_dir = os.path.dirname(sfile) or "/var/lib/hestiacp-github-mirror"
 os.makedirs(state_dir, mode=0o750, exist_ok=True)
@@ -873,16 +928,19 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
             continue
         if 0 <= age < cooldown_sec:
             pruned[k] = entry
-    if fp in pruned:
-        sys.exit(10)
-    prev = data.get("last_scheduled_alert")
-    if isinstance(prev, dict) and prev.get("fingerprint") == fp and not isinstance(data.get("scheduled_alert_cooldowns"), dict):
-        try:
-            age = now_ts - int(prev.get("ts") or 0)
-        except (TypeError, ValueError):
-            age = cooldown_sec + 1
-        if 0 <= age < cooldown_sec:
+    if mode in ("check", "check_and_record"):
+        if fp in pruned:
             sys.exit(10)
+        prev = data.get("last_scheduled_alert")
+        if isinstance(prev, dict) and prev.get("fingerprint") == fp and not isinstance(data.get("scheduled_alert_cooldowns"), dict):
+            try:
+                age = now_ts - int(prev.get("ts") or 0)
+            except (TypeError, ValueError):
+                age = cooldown_sec + 1
+            if 0 <= age < cooldown_sec:
+                sys.exit(10)
+        if mode == "check":
+            sys.exit(0)
     pruned[fp] = {"ts": now_ts, "status": final_status}
     data["scheduled_alert_cooldowns"] = pruned
     data["last_scheduled_alert"] = {"fingerprint": fp, "ts": now_ts, "status": final_status}
@@ -899,6 +957,10 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
     os.replace(tmp_path, sfile)
     sys.exit(0)
 PYEOF
+}
+
+_state_record_alert_cooldown() {
+    _state_check_alert_cooldown "$1" "record"
 }
 
 _state_clear_alert_cooldown() {
@@ -2594,11 +2656,42 @@ if [ ! -f "$CONFIG_FILE" ]; then
     msg="ERROR: Config file $CONFIG_FILE not found."
     log "$msg"
     REPOS_FAILED+=("Config: $msg")
-    send_html_email "FAILED" "$ADMIN_EMAIL"
-    if [ -n "$OPT_NOTIFY_USER" ] && [[ "$OPT_SCOPE" == user:* ]]; then
-        _dispatch_panel_notification "FAILED" "Mirror configuration is missing; contact administrator."
-    else
-        _dispatch_panel_notification "FAILED"
+    ALERT_COOLDOWN_APPLIES="false"
+    ALERT_COOLDOWN_SUPPRESSED="false"
+    ALERT_DELIVERED="false"
+    if [ "$OPT_SCHEDULED_ONLY" = "true" ] && [ -z "$OPT_NOTIFY_USER" ] && [ "$OPT_FORCE_NOTIFY" != "true" ]; then
+        ALERT_COOLDOWN_APPLIES="true"
+        rc=0
+        _state_check_alert_cooldown "FAILED" "check" || rc=$?
+        if [ "$rc" -eq 10 ]; then
+            ALERT_COOLDOWN_SUPPRESSED="true"
+            log "Suppressing duplicate scheduled alert (identical FAILED state within ${ALERT_COOLDOWN_HOURS:-24}h cooldown)."
+        elif [ "$rc" -ne 0 ]; then
+            log "Warning: alert cooldown check failed (exit $rc); proceeding with alert delivery."
+        fi
+    fi
+    if [ "$ALERT_COOLDOWN_SUPPRESSED" != "true" ]; then
+        if [ -n "$ADMIN_EMAIL" ]; then
+            if send_html_email "FAILED" "$ADMIN_EMAIL"; then
+                ALERT_DELIVERED="true"
+            else
+                log "Warning: failed to send email report to $ADMIN_EMAIL."
+            fi
+        fi
+        panel_rc=0
+        if [ -n "$OPT_NOTIFY_USER" ] && [[ "$OPT_SCOPE" == user:* ]]; then
+            _dispatch_panel_notification "FAILED" "Mirror configuration is missing; contact administrator." || panel_rc=$?
+        else
+            _dispatch_panel_notification "FAILED" || panel_rc=$?
+        fi
+        if [ "$panel_rc" -eq 0 ]; then
+            ALERT_DELIVERED="true"
+        elif [ "$panel_rc" -eq 1 ]; then
+            log "Warning: failed to deliver panel bell notification."
+        fi
+    fi
+    if [ "$ALERT_COOLDOWN_APPLIES" = "true" ] && [ "$ALERT_COOLDOWN_SUPPRESSED" != "true" ] && [ "$ALERT_DELIVERED" = "true" ]; then
+        _state_record_alert_cooldown "FAILED" || true
     fi
     FATAL_HANDLED="true"
     exit 1
@@ -3014,11 +3107,14 @@ else
     log_event "$E_UPDATE" "GitHub Mirror Process Completed with Failures" 9>&-
 fi
 
+ALERT_COOLDOWN_APPLIES="false"
 ALERT_COOLDOWN_SUPPRESSED="false"
+ALERT_DELIVERED="false"
 if [ "$OPT_SCHEDULED_ONLY" = "true" ] && [ -z "$OPT_NOTIFY_USER" ] && [ "$OPT_FORCE_NOTIFY" != "true" ]; then
     if [ "$FINAL_STATUS" = "WARNING" ] || [ "$FINAL_STATUS" = "FAILED" ]; then
+        ALERT_COOLDOWN_APPLIES="true"
         rc=0
-        _state_check_alert_cooldown "$FINAL_STATUS" || rc=$?
+        _state_check_alert_cooldown "$FINAL_STATUS" "check" || rc=$?
         if [ "$rc" -eq 10 ]; then
             ALERT_COOLDOWN_SUPPRESSED="true"
             log "Suppressing duplicate scheduled alert (identical $FINAL_STATUS state within ${ALERT_COOLDOWN_HOURS:-24}h cooldown)."
@@ -3039,14 +3135,28 @@ if [ "$ALERT_COOLDOWN_SUPPRESSED" != "true" ] && [ -n "$ADMIN_EMAIL" ] && { [ -z
        { [ "$FINAL_STATUS" = "WARNING" ] && [ "$NOTIFY_ON_WARNINGS_LOWER" = "true" ]; } || \
        [ "$NOTIFY_ON_SUCCESS_LOWER" = "true" ]; then
         log "Sending email report to $ADMIN_EMAIL..."
-        send_html_email "$FINAL_STATUS" "$ADMIN_EMAIL"
+        if send_html_email "$FINAL_STATUS" "$ADMIN_EMAIL"; then
+            ALERT_DELIVERED="true"
+        else
+            log "Warning: failed to send email report to $ADMIN_EMAIL."
+        fi
     else
         log "Skipping email report (Status=$FINAL_STATUS, NOTIFY_ON_SUCCESS=$NOTIFY_ON_SUCCESS, NOTIFY_ON_WARNINGS=$NOTIFY_ON_WARNINGS)"
     fi
 fi
 
 if [ "$ALERT_COOLDOWN_SUPPRESSED" != "true" ]; then
-    _dispatch_panel_notification "$FINAL_STATUS"
+    panel_rc=0
+    _dispatch_panel_notification "$FINAL_STATUS" || panel_rc=$?
+    if [ "$panel_rc" -eq 0 ]; then
+        ALERT_DELIVERED="true"
+    elif [ "$panel_rc" -eq 1 ]; then
+        log "Warning: failed to deliver panel bell notification."
+    fi
+fi
+
+if [ "$ALERT_COOLDOWN_APPLIES" = "true" ] && [ "$ALERT_COOLDOWN_SUPPRESSED" != "true" ] && [ "$ALERT_DELIVERED" = "true" ]; then
+    _state_record_alert_cooldown "$FINAL_STATUS" || true
 fi
 
 FATAL_HANDLED="true"

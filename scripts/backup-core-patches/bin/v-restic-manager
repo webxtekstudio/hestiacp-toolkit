@@ -148,8 +148,9 @@ enable_incremental_packages() {
 
 list_active_users() {
     if [ -x "$BIN/v-list-sys-users" ]; then
-        "$BIN/v-list-sys-users" plain 2>/dev/null
-        return 0
+        local rc=0
+        "$BIN/v-list-sys-users" plain 2>/dev/null || rc=$?
+        return "$rc"
     fi
     local d
     for d in "$HESTIA/data/users"/*; do
@@ -387,7 +388,7 @@ resolve_admin_email() {
     return 0
 }
 
-dedup_panel_topic() {
+collect_unread_panel_nids() {
     local admin_user="$1"
     local topic="$2"
     topic="$(printf '%s' "$topic" | tr -d '\r\n')"
@@ -397,13 +398,9 @@ dedup_panel_topic() {
     [ "$dedup_l" = "true" ] || return 0
     local nfile="$HESTIA/data/users/$admin_user/notifications.conf"
     [ -f "$nfile" ] && [ ! -L "$nfile" ] || return 0
-    [ -x "$BIN/v-delete-user-notification" ] || return 0
-    local esc_topic nids nid
+    local esc_topic
     esc_topic="$(printf '%s' "$topic" | sed "s/'/%quote%/g")"
-    nids="$(grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true)"
-    for nid in $nids; do
-        "$BIN/v-delete-user-notification" "$admin_user" "$nid" 9>&- >/dev/null 2>&1 || true
-    done
+    grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true
 }
 
 emit_panel_notification() {
@@ -417,8 +414,15 @@ emit_panel_notification() {
     topic="${topic:0:240}"
     notice="$(printf '%s' "$notice" | tr -d '\r\n')"
     [ -n "$topic" ] && [ -n "$notice" ] || return 0
-    dedup_panel_topic "$admin_user" "$topic"
-    "$BIN/v-add-user-notification" "$admin_user" "$topic" "$notice" 9>&- >/dev/null 2>&1 || true
+
+    local old_nids="" add_rc=0 nid
+    old_nids="$(collect_unread_panel_nids "$admin_user" "$topic")"
+    "$BIN/v-add-user-notification" "$admin_user" "$topic" "$notice" 9>&- >/dev/null 2>&1 || add_rc=$?
+    if [ "$add_rc" -eq 0 ] && [ -n "$old_nids" ] && [ -x "$BIN/v-delete-user-notification" ]; then
+        for nid in $old_nids; do
+            "$BIN/v-delete-user-notification" "$admin_user" "$nid" 9>&- >/dev/null 2>&1 || true
+        done
+    fi
 }
 
 emit_failure_alerts() {
@@ -505,8 +509,21 @@ do_run_daily() {
     local ok_users=0
     local fail_users=()
     local user
+    local users_raw=""
+    local enum_rc=0
+    local trimmed_users=""
 
-    for user in $(list_active_users); do
+    users_raw="$(list_active_users)" || enum_rc=$?
+    trimmed_users="$(printf '%s' "$users_raw" | tr -d '[:space:]')"
+    if [ "$enum_rc" -ne 0 ]; then
+        echo "$(date '+%F %T') [ERROR] User enumeration failed (rc=$enum_rc)." >&2
+        fail_users+=("user_enumeration")
+    elif [ -z "$trimmed_users" ] && grep -ql "^SUSPENDED='no'" "$HESTIA/data/users"/*/user.conf 2>/dev/null; then
+        echo "$(date '+%F %T') [ERROR] User enumeration returned empty while active users exist." >&2
+        fail_users+=("user_enumeration_empty")
+    fi
+
+    for user in $users_raw; do
         local u_dir="$HESTIA/data/users/$user"
         local u_conf="$u_dir/user.conf"
         [ -f "$u_conf" ] || continue
@@ -522,10 +539,10 @@ do_run_daily() {
         } >> "$HESTIA_LOG"
 
         local user_rc=0
-        if ! run_low_prio "$BIN/v-backup-user-restic" "$user" >> "$HESTIA_LOG" 2>&1 9>&-; then
+        if ! RESTIC_SUPPRESS_NATIVE_EMAIL=1 run_low_prio "$BIN/v-backup-user-restic" "$user" >> "$HESTIA_LOG" 2>&1 9>&-; then
             echo "$(date '+%F %T') [WARN] First Restic attempt failed for $user; retrying in 15s..."
             sleep 15
-            if ! run_low_prio "$BIN/v-backup-user-restic" "$user" >> "$HESTIA_LOG" 2>&1 9>&-; then
+            if ! RESTIC_SUPPRESS_NATIVE_EMAIL=1 run_low_prio "$BIN/v-backup-user-restic" "$user" >> "$HESTIA_LOG" 2>&1 9>&-; then
                 user_rc=1
             fi
         fi

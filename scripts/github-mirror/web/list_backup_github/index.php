@@ -644,8 +644,11 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	}
 
 	if ($action === "prefs_set") {
+		$expected_actor = trim((string) ($_POST["expected_actor"] ?? ""));
 		$panel_bell = strtolower(trim((string) ($_POST["panel_bell"] ?? "all")));
-		if (!in_array($panel_bell, ["all", "errors", "off"], true)) {
+		if ($expected_actor !== $gm_actor) {
+			$_SESSION["gm_error_msg"] = _("Session account changed. Reload the page and try again.");
+		} elseif (!in_array($panel_bell, ["all", "errors", "off"], true)) {
 			$_SESSION["gm_error_msg"] = _("Invalid panel bell notification mode.");
 		} else {
 			$res = gm_run_ctl(["prefs-set", "--actor", $gm_actor, "--panel-bell", $panel_bell]);

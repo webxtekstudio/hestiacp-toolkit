@@ -49,7 +49,7 @@ fi
 MAIL_FROM_NAME=$(printf '%s' "${MAIL_FROM_NAME:-HestiaCP Backup}" | tr -d '\r\n')
 
 # Check for errors in the log
-if grep -qE "Error:|Failed|failed|command not found|Unable to|Cannot |FATAL|Fatal:" "$LOG_FILE"; then
+if grep -qE "Error:|(^|[^A-Za-z0-9._-])(Failed|failed)([^A-Za-z0-9._-]|$)|command not found|Unable to|Cannot |FATAL|Fatal:" "$LOG_FILE"; then
     STATUS="FAILED"
     STATUS_COLOR="#F44336"
     STATUS_TEXT="[!] ERRORS DETECTED"
@@ -69,8 +69,12 @@ fi
 
 if [ "$BACKUP_TYPE" = "restic" ]; then
     FOOTER_LABEL="HestiaCP Restic Backup"
+    RUNTIME_LABEL="Config Staging Runtime"
+    ATTACHMENT_NOTE="The user configuration staging log is attached to this email."
 else
     FOOTER_LABEL="HestiaCP Native Override"
+    RUNTIME_LABEL="Runtime"
+    ATTACHMENT_NOTE="The complete system execution log is attached to this email."
 fi
 
 # Get size and runtime if available from summary
@@ -124,13 +128,13 @@ HTML_BODY="<!DOCTYPE html>
           <div style=\"font-size:14px; color:#E0E0E0; font-weight:bold;\">${SIZE}</div>
         </td>
         <td style=\"padding:12px; text-align:center; width:33%;\">
-          <div style=\"font-size:11px; color:#A0A0A0; margin-bottom:4px;\">Runtime</div>
+          <div style=\"font-size:11px; color:#A0A0A0; margin-bottom:4px;\">${RUNTIME_LABEL}</div>
           <div style=\"font-size:14px; color:#E0E0E0; font-weight:bold;\">${RUNTIME}</div>
         </td>
       </tr>
     </table>
     <div style=\"margin-top:20px; text-align:center; color:#A0A0A0; font-size:13px;\">
-      The complete system execution log is attached to this email.
+      ${ATTACHMENT_NOTE}
     </div>
   </div>
   <div style=\"background:#2C2C2C; padding:12px; text-align:center; font-size:11px; color:#A0A0A0; border-top:1px solid #555;\">

@@ -360,34 +360,52 @@ PATCH_EOF
 patch_v_backup_users_interactive() {
     local script="$HESTIA/bin/v-backup-users"
     [ ! -f "$script" ] && return 1
-    grep -q "hestia-custom-interactive" "$script" 2>/dev/null && return 0
+    grep -q "hestia-custom-interactive-v2" "$script" 2>/dev/null && return 0
 
-    if ! grep -q "hestia-custom-" "$script" 2>/dev/null; then
+    if grep -q "hestia-custom-interactive" "$script" 2>/dev/null; then
+        [ -f "${script}.original" ] && cp -f "${script}.original" "$script" 2>/dev/null || true
+    elif ! grep -q "hestia-custom-" "$script" 2>/dev/null; then
         cp -f "$script" "${script}.original" 2>/dev/null || true
     elif [ ! -f "${script}.original" ]; then
-        cp "$script" "${script}.original" 2>/dev/null || true
+        cp -f "$script" "${script}.original" 2>/dev/null || true
     fi
 
-    local temp=$(umask 077 && mktemp /run/patch-interactive.XXXXXX)
-    local line_num=$(grep -n 'nice -n 19 ionice -c2 -n7 $BIN/v-backup-user $user >> $log' "$script" | cut -d: -f1 | head -1)
+    local patch_tmp_root="/run"
+    [ -d "$patch_tmp_root" ] && [ -w "$patch_tmp_root" ] || patch_tmp_root="${TMPDIR:-/tmp}"
+    local temp
+    temp=$(umask 077 && mktemp "$patch_tmp_root/patch-interactive.XXXXXX") || return 1
 
-    if [ -n "$line_num" ]; then
-        sed -n "1,$((line_num-1))p" "$script" > "$temp"
-        cat >> "$temp" << 'PATCH_EOF'
-		# hestia-custom-interactive
-		if [ -t 1 ]; then
-			nice -n 19 ionice -c2 -n7 $BIN/v-backup-user $user 2>&1 | tee -a $log
-		else
-			nice -n 19 ionice -c2 -n7 $BIN/v-backup-user $user >> $log 2>&1
-		fi
-PATCH_EOF
-        sed -n "$((line_num+1)),\$p" "$script" >> "$temp"
-
-        if grep -q "hestia-custom-interactive" "$temp" 2>/dev/null && bash -n "$temp" 2>/dev/null; then
-            mv "$temp" "$script" && chmod 755 "$script"
-            _log "[$(date)] : Patched v-backup-users (Interactive Console Mode)"
-            return 0
-        fi
+    if awk '
+        !found_loop && /^[[:space:]]*for user in / {
+            match($0, /^[[:space:]]*/)
+            indent = substr($0, RSTART, RLENGTH)
+            print indent "BACKUP_RUN_FAIL_FILE=\"${BACKUP_RUN_FAIL_FILE:-/run/hestia-backup-users-failed.list}\""
+            print indent "(umask 077; printf '\''# DATE=%s\\n'\'' \"$(date +%F)\" > \"$BACKUP_RUN_FAIL_FILE\") 2>/dev/null || true"
+            found_loop = 1
+        }
+        !found_cmd && /nice -n 19 ionice -c2 -n7 \$BIN\/v-backup-user \$user >> \$log/ {
+            match($0, /^[[:space:]]*/)
+            indent = substr($0, RSTART, RLENGTH)
+            print indent "# hestia-custom-interactive-v2"
+            print indent "rc=0"
+            print indent "if [ -t 1 ]; then"
+            print indent "\tnice -n 19 ionice -c2 -n7 $BIN/v-backup-user $user 2>&1 | tee -a $log"
+            print indent "\trc=${PIPESTATUS[0]}"
+            print indent "else"
+            print indent "\tnice -n 19 ionice -c2 -n7 $BIN/v-backup-user $user >> $log 2>&1 || rc=$?"
+            print indent "fi"
+            print indent "if [ \"$rc\" -ne 0 ]; then"
+            print indent "\tprintf '\''%s\\n'\'' \"$user\" >> \"$BACKUP_RUN_FAIL_FILE\" 2>/dev/null || true"
+            print indent "fi"
+            found_cmd = 1
+            next
+        }
+        { print }
+        END { if (!found_loop || !found_cmd) exit 1 }
+    ' "$script" > "$temp" && grep -q "hestia-custom-interactive-v2" "$temp" 2>/dev/null && bash -n "$temp" 2>/dev/null; then
+        mv -f "$temp" "$script" && chmod 755 "$script"
+        _log "[$(date)] : Patched v-backup-users (Interactive Console Mode v2)"
+        return 0
     fi
     rm -f "$temp" 2>/dev/null
     return 1
@@ -1024,6 +1042,7 @@ apply_hestia_patches() {
     patch_restic_read_and_delete || true
     patch_restic_staging_perms || true
     patch_restic_backup_exclusions || true
+    patch_restic_batch_quiet || true
     return 0
 }
 
@@ -1589,5 +1608,44 @@ EXC_EOF
         rm -f -- "$patched_exc"
     fi
     rm -rf -- "$work_exc"
+    return 0
+}
+
+# Suppress native per-user emails from v-backup-user-restic during --run-daily batch retries.
+patch_restic_batch_quiet() {
+    local cli_bkp="$HESTIA/bin/v-backup-user-restic"
+    [ -f "$cli_bkp" ] || return 0
+    grep -q "hestia-restic-batch-quiet-v1" "$cli_bkp" 2>/dev/null && return 0
+
+    if [ ! -f "${cli_bkp}.original" ] || ! grep -qE "hestia-custom-|hestia-restic-" "$cli_bkp" 2>/dev/null; then
+        cp -f "$cli_bkp" "${cli_bkp}.original" 2>/dev/null || true
+    fi
+
+    if ! grep -qE 'source_conf[[:space:]]+"?\$HESTIA/conf/restic\.conf"?' "$cli_bkp" 2>/dev/null; then
+        return 0
+    fi
+
+    local patch_tmp_root="/run"
+    [ -d "$patch_tmp_root" ] && [ -w "$patch_tmp_root" ] || patch_tmp_root="${TMPDIR:-/tmp}"
+
+    local patched_bkp
+    patched_bkp=$(umask 077 && mktemp "$patch_tmp_root/hestia-restic-batch-quiet.XXXXXX") || return 1
+    if awk '
+        !found && /source_conf[[:space:]]+"?\$HESTIA\/conf\/restic\.conf"?/ {
+            print
+            print "# hestia-restic-batch-quiet-v1: suppress native per-user emails during batch --run-daily retries"
+            print "[ \"${RESTIC_SUPPRESS_NATIVE_EMAIL:-0}\" = \"1\" ] && SENDMAIL=/bin/true"
+            found = 1
+            next
+        }
+        { print }
+        END { if (!found) exit 1 }
+    ' "$cli_bkp" > "$patched_bkp" && grep -q "hestia-restic-batch-quiet-v1" "$patched_bkp" && bash -n "$patched_bkp"; then
+        chmod 0755 "$patched_bkp"
+        mv -f -- "$patched_bkp" "$cli_bkp"
+        _log "[$(date)] : Patched v-backup-user-restic (batch email suppression flag)"
+    else
+        rm -f -- "$patched_bkp"
+    fi
     return 0
 }

@@ -29,7 +29,7 @@
       "source": "scripts/backup-core-patches/hooks/v-backup-user-notify-hook",
       "destRelativeToHestia": "bin/v-backup-user-notify-hook",
       "module": "backup-core-patches",
-      "sha256": "ebd8db0867ff71dcf697750cc2a3bce474fa038758b4b94a4d72dfdad10abe08",
+      "sha256": "d274a47b74e49b1af9b651a0962b1292b9abb24f9cfdbe15b7bae1e67092e52f",
       "executable": true,
       "optional": false
     },
@@ -37,7 +37,7 @@
       "source": "scripts/backup-core-patches/hooks/v-backup-users-notify-hook",
       "destRelativeToHestia": "bin/v-backup-users-notify-hook",
       "module": "backup-core-patches",
-      "sha256": "422d8cd8153513f0bed79d80ada577fc2759f116c035344c7ac7c96e51959490",
+      "sha256": "f64d75fb87068ae8479bbed74214806aecb1e86611e103ce7db89acca96e61d3",
       "executable": true,
       "optional": false
     },
@@ -69,7 +69,7 @@
       "source": "scripts/github-mirror/v-github-mirror",
       "destRelativeToHestia": "bin/v-github-mirror",
       "module": "github-mirror",
-      "sha256": "3eaf6a9eac94aa5f1c61148706de3c3bd073a4cefb042f2c16ca4d21b209b153",
+      "sha256": "ae2ae457ca8ca945d7fa723ebcca28eede131061b4d10d3fce8d37f4fc0f687c",
       "executable": true,
       "optional": false
     },
@@ -77,7 +77,7 @@
       "source": "scripts/github-mirror/v-github-mirror-ctl",
       "destRelativeToHestia": "bin/v-github-mirror-ctl",
       "module": "github-mirror",
-      "sha256": "a3571d22d48d3fa4e39e8e0fac96d9bdd5e5fa5b679dde679a3726dd589b1f2c",
+      "sha256": "ac382d18314e06d24c83e1236f482be6176208f40873b2315e161454f614744a",
       "executable": true,
       "optional": false
     },
@@ -141,7 +141,7 @@
       "source": "scripts/backup-core-patches/bin/v-restic-manager",
       "destRelativeToHestia": "bin/v-restic-manager",
       "module": "backup-core-patches",
-      "sha256": "945cb72c487552dd628536d5bb19b0e1aa34e40d8315721ebfd1c06f13d7544e",
+      "sha256": "9c0992815c9bdc7232dafeb3cffadec894759a3eb03f5351f664f50e97da2711",
       "executable": true,
       "optional": false
     },
@@ -469,7 +469,7 @@
       "source": "scripts/github-mirror/web/list_backup_github/index.php",
       "destRelativeToHestia": "web/list/backup/github/index.php",
       "module": "github-mirror",
-      "sha256": "048b458b06bcd7e08309bf719c3ff220c02f98ffce4ccc2218b955020a69309f",
+      "sha256": "168e116a386cffca19ce3617587ca41a645673b1424f2dd794a825a80b6eb778",
       "executable": false,
       "optional": true
     },
@@ -477,7 +477,7 @@
       "source": "scripts/github-mirror/web/templates/list_backup_github.php",
       "destRelativeToHestia": "web/templates/pages/list_backup_github.php",
       "module": "github-mirror",
-      "sha256": "1b22d39970afb737f14d06c85db10bbdf297a47f9aa2d30e831381cb0c4c74db",
+      "sha256": "a34f5c01cce47a1d927635e8d357fcf7e0866f3cd3b2c518562d8ced7d34def2",
       "executable": false,
       "optional": true
     },

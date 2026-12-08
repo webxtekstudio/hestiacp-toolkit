@@ -14,6 +14,7 @@ fi
 source "$HESTIA/conf/hestia.conf" 2>/dev/null
 BACKUP_PANEL_NOTIFY_GLOBAL="${BACKUP_PANEL_NOTIFY_GLOBAL:-errors}"
 BACKUP_PANEL_NOTIFY_DEDUP="${BACKUP_PANEL_NOTIFY_DEDUP:-true}"
+BACKUP_RUN_FAIL_FILE="${BACKUP_RUN_FAIL_FILE:-/run/hestia-backup-users-failed.list}"
 if [ -n "$BACKUP_NOTIFY_CONF" ] && [ -f "$BACKUP_NOTIFY_CONF" ] && [ ! -L "$BACKUP_NOTIFY_CONF" ]; then
     _nc_uid=$(stat -c '%u' "$BACKUP_NOTIFY_CONF" 2>/dev/null || echo "")
     _nc_mode=$(stat -c '%a' "$BACKUP_NOTIFY_CONF" 2>/dev/null || echo "777")
@@ -136,6 +137,13 @@ collect_backups_for_date() {
     SUCCESS_COUNT=0
     FAIL_COUNT=0
 
+    local fail_file_ok=0
+    if [ -f "$BACKUP_RUN_FAIL_FILE" ] && [ ! -L "$BACKUP_RUN_FAIL_FILE" ]; then
+        if [ "$(head -n 1 "$BACKUP_RUN_FAIL_FILE" 2>/dev/null)" = "# DATE=$target_date" ]; then
+            fail_file_ok=1
+        fi
+    fi
+
     for USER_DIR in "$HESTIA/data/users"/*; do
         [ ! -d "$USER_DIR" ] && continue
         USER=$(basename "$USER_DIR")
@@ -149,10 +157,13 @@ collect_backups_for_date() {
             if [ -n "$LATEST" ] || ! { [ -f "$USER_DIR/user.conf" ] && grep -q "^SUSPENDED='yes'" "$USER_DIR/user.conf" 2>/dev/null; }; then
                 LOG_DATE=$(stat -c %y "$BACKUP_DIR/$USER.log" 2>/dev/null | cut -d' ' -f1)
                 if [ "$LOG_DATE" = "$target_date" ] && \
-                   grep -qE '(Error:|Failed|failed|command not found|Unable to|Cannot |FATAL|Fatal:)' "$BACKUP_DIR/$USER.log"; then
+                   grep -qE '(Error:|(^|[^A-Za-z0-9._-])(Failed|failed)([^A-Za-z0-9._-]|$)|command not found|Unable to|Cannot |FATAL|Fatal:)' "$BACKUP_DIR/$USER.log"; then
                     USER_FAILED=1
                 fi
             fi
+        fi
+        if [ "$USER_FAILED" -eq 0 ] && [ "$fail_file_ok" -eq 1 ] && grep -Fxq "$USER" "$BACKUP_RUN_FAIL_FILE" 2>/dev/null; then
+            USER_FAILED=1
         fi
 
         if [ "$USER_FAILED" -eq 1 ]; then
@@ -282,19 +293,15 @@ HTML_BODY="<!DOCTYPE html>
 </body>
 </html>"
 
-_dedup_panel_topic() {
+_collect_unread_panel_nids() {
     local user="$1" topic="$2"
     topic=$(printf '%s' "$topic" | tr -d '\r\n')
     [ -n "$topic" ] || return 0
     local nfile="$HESTIA/data/users/$user/notifications.conf"
     [ -f "$nfile" ] && [ ! -L "$nfile" ] || return 0
-    [ -x "$HESTIA/bin/v-delete-user-notification" ] || return 0
-    local esc_topic nids nid
+    local esc_topic
     esc_topic=$(printf '%s' "$topic" | sed "s/'/%quote%/g")
-    nids=$(grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true)
-    for nid in $nids; do
-        "$HESTIA/bin/v-delete-user-notification" "$user" "$nid" 9>&- >/dev/null 2>&1 || true
-    done
+    grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true
 }
 
 PANEL_NOTIFY_MODE=$(printf '%s' "$BACKUP_PANEL_NOTIFY_GLOBAL" | tr '[:upper:]' '[:lower:]')
@@ -315,8 +322,15 @@ if [ "$PANEL_NOTIFY_MODE" != "off" ] && [ -n "$ADMIN_USER" ] && [ -x "$HESTIA/bi
     if [ -n "$PANEL_TOPIC" ] && [ -n "$PANEL_NOTICE" ]; then
         PANEL_TOPIC=$(printf '%s' "$PANEL_TOPIC" | tr -d '\r\n')
         PANEL_NOTICE=$(printf '%s' "$PANEL_NOTICE" | tr -d '\r\n')
-        [ "$PANEL_DEDUP_MODE" = "true" ] && _dedup_panel_topic "$ADMIN_USER" "$PANEL_TOPIC"
-        "$HESTIA/bin/v-add-user-notification" "$ADMIN_USER" "$PANEL_TOPIC" "$PANEL_NOTICE" 9>&- >/dev/null 2>&1 || true
+        OLD_NIDS=""
+        [ "$PANEL_DEDUP_MODE" = "true" ] && OLD_NIDS=$(_collect_unread_panel_nids "$ADMIN_USER" "$PANEL_TOPIC")
+        add_rc=0
+        "$HESTIA/bin/v-add-user-notification" "$ADMIN_USER" "$PANEL_TOPIC" "$PANEL_NOTICE" 9>&- >/dev/null 2>&1 || add_rc=$?
+        if [ "$add_rc" -eq 0 ] && [ "$PANEL_DEDUP_MODE" = "true" ] && [ -n "$OLD_NIDS" ] && [ -x "$HESTIA/bin/v-delete-user-notification" ]; then
+            for nid in $OLD_NIDS; do
+                "$HESTIA/bin/v-delete-user-notification" "$ADMIN_USER" "$nid" 9>&- >/dev/null 2>&1 || true
+            done
+        fi
     fi
 fi
 

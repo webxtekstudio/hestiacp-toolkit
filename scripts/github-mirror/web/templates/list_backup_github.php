@@ -851,10 +851,11 @@ dialog.modal.gm-modal.gm-theme-light {
 				<form method="post" action="/list/backup/github/" style="display:inline-flex;align-items:center;gap:6px;margin:0;">
 					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 					<input type="hidden" name="action" value="prefs_set">
-					<select class="form-select" id="gm-pref-panel-bell" name="panel_bell" aria-label="<?= tohtml(_("Panel bell notifications")) ?>" title="<?= tohtml(_("Panel bell notifications for your manual syncs")) ?>" onchange="this.form.submit()" style="width:auto;min-width:128px;height:34px;padding-top:4px;padding-bottom:4px;font-size:0.84rem;">
+					<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+					<select class="form-select" id="gm-pref-panel-bell" name="panel_bell" aria-label="<?= tohtml(_("Panel bell notifications")) ?>" title="<?= tohtml(_("Panel bell notifications for manual syncs only (emails and scheduled alerts unaffected)")) ?>" onchange="this.form.submit()" style="width:auto;min-width:128px;height:34px;padding-top:4px;padding-bottom:4px;font-size:0.84rem;">
 						<option value="all" <?= $gm_cur_bell === "all" ? "selected" : "" ?>><?= tohtml(_("Bell: All")) ?></option>
 						<option value="errors" <?= $gm_cur_bell === "errors" ? "selected" : "" ?>><?= tohtml(_("Bell: Errors")) ?></option>
-						<option value="off" <?= $gm_cur_bell === "off" ? "selected" : "" ?>><?= tohtml(_("Bell: Off")) ?></option>
+						<option value="off" <?= $gm_cur_bell === "off" ? "selected" : "" ?>><?= tohtml(_("Bell: Off (Manual)")) ?></option>
 					</select>
 				</form>
 			<?php } ?>
