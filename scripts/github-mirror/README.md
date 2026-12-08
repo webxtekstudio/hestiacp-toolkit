@@ -21,10 +21,10 @@ By mirroring repositories pull-only into `/home/<user>/git/<repo>.zip` (exclusiv
 |---|---|---|
 | **View mirrors** | All accounts (`Admin Managed` + `User Managed`) | Own account (`User Managed` + read-only `Admin Managed`) |
 | **Add / Edit / Delete Admin mirrors** | Full CRUD across any user | Read-only (`Admin Managed` lock; edit/delete/collision blocked) |
-| **Add / Edit / Delete User mirrors** | Full CRUD | Own account only (up to `MAX_USER_MIRRORS`, default `10`) |
+| **Add / Edit / Delete User mirrors** | Full CRUD | Own account only (up to `MAX_USER_MIRRORS`, default `10`, and `MAX_USER_ACCOUNTS`, default `3` connections) |
 | **Allowed URLs** | `https://`, `git@host:org/repo.git`, `ssh://` | `https://` only (private/loopback SSRF hosts blocked) |
 | **Allowed Destinations** | `git/<slug>` (exclusive) | `git/<slug>` (exclusive) |
-| **Credentials Used** | Admin vault slot (`admin.enc`, legacy `.token`, or `/root/.ssh`) | Strictly user vault slot (`user-<user>.enc`) or public HTTPS |
+| **Credentials Used** | Admin vault slot (`admin.enc` multi-account profiles, legacy `.token`, or `/root/.ssh`) | Strictly user vault slot (`user-<user>.enc`, up to `MAX_USER_ACCOUNTS`) or public HTTPS |
 | **Logs & Drift Audit** | Full server log + full org/user drift audit | Filtered strictly to `[user=<actor>]` and own PAT |
 
 ---
@@ -45,7 +45,7 @@ By mirroring repositories pull-only into `/home/<user>/git/<repo>.zip` (exclusiv
 | **Execution Log** | `/var/log/hestia/github-mirror.log` | `0640` (tagged with `[user=...][scope=...][id=...]`) |
 
 ### Encrypted Credential Vault (AES-256-CBC + HMAC-SHA256)
-- All PATs and optional Admin SSH deploy keys are encrypted at rest inside `/etc/hestiacp-github-mirror.d/vault/` (`admin.enc` and `user-<user>.enc`) using per-slot keys derived from `/etc/hestiacp-github-mirror.d/.vault.key` (`0400 root:root`).
+- All PATs (including named multi-account GitHub connections per actor, up to `MAX_USER_ACCOUNTS`, default `3` for non-admin users) and optional Admin SSH deploy keys are encrypted at rest inside `/etc/hestiacp-github-mirror.d/vault/` (`admin.enc` and `user-<user>.enc`) using per-slot keys derived from `/etc/hestiacp-github-mirror.d/.vault.key` (`0400 root:root`). Mirrors reference a specific vault profile via the optional 8th `GITHUB_PROFILE` column (`default` when omitted).
 - Encryption and decryption run via `openssl enc -aes-256-cbc -pbkdf2 -iter 100000` with secrets passed over `os.pipe()` file descriptors (`-pass fd:<fd>`), verified with Encrypt-then-MAC (`HMAC-SHA256`) before decryption.
 - Secrets are never passed on CLI arguments, never stored inside `/home/<user>/`, never archived into user backups, and never returned to the browser.
 - Legacy plaintext `/etc/hestiacp-github-mirror.token` files remain supported transparently until migrated via `v-github-mirror-ctl vault-migrate` (or the 1-click banner in the Web UI).
@@ -70,11 +70,11 @@ bash install.sh --disable-ui
 ## Backups -> GitHub Mirrors Web UI (`/list/backup/github/`)
 
 Open **Backups -> GitHub Mirrors** in the HestiaCP panel to:
-1. **Inspect all mirrors sorted and searchable** by user, repository, status (`OK`, `WARNING`, `ERROR`, `SYNCING`, `PENDING`), last commit SHA/date, schedule, disk usage, and unified `Per page: 10 / 25 / 50 / 100 / All` pagination.
-2. **Add Repositories via Live GitHub Search:** Click **Add Mirror** to load your accessible GitHub repositories in real time (`?ajax=repos`), search by name/description, filter out archived/forked/already-mirrored repos, and click any repository to auto-fill its URL, default branch, and private `git/<slug>` destination.
+1. **Inspect all mirrors sorted and searchable** by user, GitHub account filter pills, repository, status (`OK`, `WARNING`, `ERROR`, `SYNCING`, `PENDING`), last commit SHA/date, schedule, disk usage, and unified `Per page: 10 / 25 / 50 / 100 / All` pagination.
+2. **Add Repositories via Live GitHub Search:** Click **Add Mirror** to choose a connected GitHub account profile and load your accessible GitHub repositories in real time (`?ajax=repos`), search by name/description, filter out archived/forked/already-mirrored repos, and click any repository to auto-fill its URL, default branch, and private `git/<slug>` destination.
 3. **Assign to Any User (Admin) or Manage Own Repos (User):** Admins assign repos to any HestiaCP account (`Admin Managed`), while users manage only their own `User Managed` repos.
 4. **Sync On Demand, Per-User Bell Toggle, Download `.zip`, & Logs:** Trigger asynchronous background pulls (`Sync Now`, bulk `Sync`, `Sync All`) with live polling, choose your personal panel bell mode (`Bell: All` / `Bell: Errors` / `Bell: Off (Manual)` stored per account in `/etc/hestiacp-github-mirror.d/prefs.json`, applying to manual syncs only without silencing email reports or scheduled alerts), receive anti-spam scheduled alerts (`PANEL_NOTIFY_SCHEDULED="warnings"` with unread bell deduplication and 24-hour identical alert cooldown), download the inert `.zip` archive with one click (`?ajax=download`), run on-demand **Audit Drift**, and view or download scoped execution logs (`?ajax=logs&download=1`).
-5. **Manage Encrypted Keys, Custom Cron & Settings:** Store/test/rotate PATs (and optional SSH deploy keys for `git@`/`ssh://` remotes) in the **Vault** modal, configure global or per-mirror schedules (including 5-field **Custom cron...**), and click inline `i` info popovers for field help.
+5. **Manage Multi-Account Encrypted Keys, Custom Cron & Settings:** Add, test, switch, or rotate named GitHub PAT connections (plus optional SSH deploy keys for `git@`/`ssh://` remotes) in the **Vault** modal, configure global or per-mirror schedules (including 5-field **Custom cron...**), and click inline `i` info popovers for field help.
 
 ---
 
