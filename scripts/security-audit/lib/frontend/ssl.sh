@@ -10,7 +10,7 @@ check_ssl() {
     fi
 
     local ssl_output
-    ssl_output=$(echo | openssl s_client -servername "$domain" -connect "${domain}:443" 2>/dev/null)
+    ssl_output=$(timeout 8 openssl s_client -servername "$domain" -connect "${domain}:443" </dev/null 2>/dev/null)
 
     if [ -z "$ssl_output" ]; then
         result_fail "F01" "Cannot establish SSL connection [${domain}]"
@@ -55,27 +55,37 @@ check_ssl() {
     fi
 
     local tls10
-    tls10=$(echo | openssl s_client -tls1 -connect "${domain}:443" 2>&1)
-    if echo "$tls10" | grep -q "handshake failure\|wrong version\|no protocols\|alert protocol"; then
+    tls10=$(timeout 8 openssl s_client -servername "$domain" -tls1 -connect "${domain}:443" </dev/null 2>&1)
+    if grep -qi "no protocols available" <<< "$tls10"; then
+        result_skip "F04" "Local OpenSSL disabled TLS 1.0 (cannot probe) [${domain}]"
+    elif grep -qiE "handshake failure|wrong version|alert protocol|unsupported protocol|Cipher is \(NONE\)|no peer certificate" <<< "$tls10"; then
         result_pass "F04" "TLS 1.0 is disabled [${domain}]"
-    else
+    elif grep -qE "Cipher is |BEGIN CERTIFICATE|Verify return code:" <<< "$tls10" && ! grep -q "Cipher is (NONE)" <<< "$tls10"; then
         result_fail "F04" "TLS 1.0 is still enabled [${domain}]"
+    else
+        result_info "F04" "Could not probe TLS 1.0 (connection error/timeout) [${domain}]"
     fi
 
     local tls11
-    tls11=$(echo | openssl s_client -tls1_1 -connect "${domain}:443" 2>&1)
-    if echo "$tls11" | grep -q "handshake failure\|wrong version\|no protocols\|alert protocol"; then
+    tls11=$(timeout 8 openssl s_client -servername "$domain" -tls1_1 -connect "${domain}:443" </dev/null 2>&1)
+    if grep -qi "no protocols available" <<< "$tls11"; then
+        result_skip "F05" "Local OpenSSL disabled TLS 1.1 (cannot probe) [${domain}]"
+    elif grep -qiE "handshake failure|wrong version|alert protocol|unsupported protocol|Cipher is \(NONE\)|no peer certificate" <<< "$tls11"; then
         result_pass "F05" "TLS 1.1 is disabled [${domain}]"
-    else
+    elif grep -qE "Cipher is |BEGIN CERTIFICATE|Verify return code:" <<< "$tls11" && ! grep -q "Cipher is (NONE)" <<< "$tls11"; then
         result_fail "F05" "TLS 1.1 is still enabled [${domain}]"
+    else
+        result_info "F05" "Could not probe TLS 1.1 (connection error/timeout) [${domain}]"
     fi
 
     local tls12
-    tls12=$(echo | openssl s_client -tls1_2 -connect "${domain}:443" 2>&1)
-    if echo "$tls12" | grep -q "CONNECTED"; then
+    tls12=$(timeout 8 openssl s_client -servername "$domain" -tls1_2 -connect "${domain}:443" </dev/null 2>&1)
+    if grep -qE "Cipher is |BEGIN CERTIFICATE|Verify return code:" <<< "$tls12" && ! grep -q "Cipher is (NONE)" <<< "$tls12"; then
         result_pass "F06" "TLS 1.2 is supported [${domain}]"
-    else
+    elif grep -qiE "handshake failure|wrong version|alert protocol|unsupported protocol|Cipher is \(NONE\)|no protocols available" <<< "$tls12"; then
         result_fail "F06" "TLS 1.2 is NOT supported [${domain}]"
+    else
+        result_warn "F06" "Could not verify TLS 1.2 (connection error/timeout) [${domain}]"
     fi
 
     local http_response

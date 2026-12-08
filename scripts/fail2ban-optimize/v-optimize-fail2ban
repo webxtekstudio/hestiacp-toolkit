@@ -125,8 +125,19 @@ if [ "$CHECK_STATUS" = true ]; then
             mr=$(fail2ban-client get "$jail" maxretry 2>/dev/null || echo "N/A")
             bt=$(fail2ban-client get "$jail" bantime 2>/dev/null || echo "N/A")
             ft=$(fail2ban-client get "$jail" findtime 2>/dev/null || echo "N/A")
-            banned=$(fail2ban-client status "$jail" | grep "Currently banned:" | awk '{print $NF}')
-            echo -e "${GREEN}[$jail]${NC} maxretry: ${YELLOW}$mr${NC} | findtime: ${YELLOW}${ft}s${NC} | bantime: ${YELLOW}${bt}s ($((bt/3600))h)${NC} | currently banned: ${YELLOW}$banned${NC}"
+            banned=$(fail2ban-client status "$jail" 2>/dev/null | grep "Currently banned:" | awk '{print $NF}' || true)
+            [ -n "$banned" ] || banned="0"
+            if [[ "$bt" =~ ^[0-9]+$ ]]; then
+                bt_display="${bt}s ($((bt / 3600))h)"
+            else
+                bt_display="${bt}"
+            fi
+            if [[ "$ft" =~ ^[0-9]+$ ]]; then
+                ft_display="${ft}s"
+            else
+                ft_display="${ft}"
+            fi
+            echo -e "${GREEN}[$jail]${NC} maxretry: ${YELLOW}$mr${NC} | findtime: ${YELLOW}${ft_display}${NC} | bantime: ${YELLOW}${bt_display}${NC} | currently banned: ${YELLOW}$banned${NC}"
         else
             echo -e "${RED}[$jail] Jail not active or not found.${NC}"
         fi

@@ -110,7 +110,7 @@ b2_backup() {
 
 	# Checking retention (compatible with both B2 CLI v4 b2:// URI and v3 positional bucket)
 	backup_list=$({ TMPDIR="$_b2_tmpdir" B2_APPLICATION_KEY_ID="$B2_KEYID" B2_APPLICATION_KEY="$B2_KEY" b2 ls "b2://$BUCKET" --recursive --long 2>/dev/null || TMPDIR="$_b2_tmpdir" B2_APPLICATION_KEY_ID="$B2_KEYID" B2_APPLICATION_KEY="$B2_KEY" b2 ls "$BUCKET" --recursive --long 2>/dev/null; } | awk -v user="$user" '
-		$NF ~ ("(^|/)" user "/" user "\\.[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\\.tar$") {
+		$NF ~ ("(^|/)" user "/" user "\\.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]\\.tar$") {
 			archive = $NF
 			sub(/^.*\//, "", archive)
 			print archive "|" $1 "|" $NF
@@ -274,7 +274,7 @@ PATCH_EOF
 patch_delete_command() {
     local script="$HESTIA/bin/v-delete-user-backup"
     [ ! -f "$script" ] && return 1
-    grep -q "hestia-backup-symlink-handler-v2" "$script" 2>/dev/null && return 0
+    grep -q "hestia-backup-symlink-handler-v3" "$script" 2>/dev/null && return 0
 
     if grep -q "hestia-backup-symlink-handler" "$script" 2>/dev/null; then
         [ -f "${script}.original" ] && cp "${script}.original" "$script" 2>/dev/null || true
@@ -289,12 +289,15 @@ patch_delete_command() {
     if [ -n "$line_num" ]; then
         sed -n "1,$((line_num-1))p" "$script" > "$temp"
         cat >> "$temp" << 'PATCH_EOF'
-		# hestia-backup-symlink-handler-v2
+		# hestia-backup-symlink-handler-v3
 		backup_file_path="$backup_folder/$2"
 		if [ -L "$backup_file_path" ]; then
 			real_root=$(readlink -f "$backup_folder" 2>/dev/null)
 			real_file=$(readlink -f "$backup_file_path" 2>/dev/null)
 			rm -f -- "$backup_file_path"
+			if [ -L "$backup_folder/${2%.tar}.log" ]; then
+				rm -f -- "$backup_folder/${2%.tar}.log" 2>/dev/null || true
+			fi
 			if [ -n "$real_file" ] && [ -n "$real_root" ] && [[ "$real_file" == "${real_root%/}/"* ]] && [ -f "$real_file" ]; then
 				rm -f -- "$real_file" "${real_file%.tar}.log" 2>/dev/null
 			fi
@@ -304,9 +307,9 @@ patch_delete_command() {
 PATCH_EOF
         sed -n "$((line_num+1)),\$p" "$script" >> "$temp"
 
-        if grep -q "hestia-backup-symlink-handler-v2" "$temp" 2>/dev/null && bash -n "$temp" 2>/dev/null; then
+        if grep -q "hestia-backup-symlink-handler-v3" "$temp" 2>/dev/null && bash -n "$temp" 2>/dev/null; then
             mv "$temp" "$script" && chmod 755 "$script"
-            _log "[$(date)] : Patched v-delete-user-backup (symlink-aware v2)"
+            _log "[$(date)] : Patched v-delete-user-backup (symlink-aware v3)"
             return 0
         fi
     fi
@@ -937,6 +940,10 @@ $snapshot = quoteshellarg($raw_snapshot);
 		if (empty($_GET["folder"])) {
 			$_GET["folder"] = "/home/" . $user_plain;
 		}
+		if (!is_string($_GET["folder"]) || substr($_GET["folder"], 0, 1) !== "/" || strpos($_GET["folder"], "\0") !== false) {
+			header("Location: /list/backup/incremental/");
+			exit();
+		}
 		$folder = quoteshellarg($_GET["folder"]);
 		$raw_snapshot = trim((string) ($_GET["snapshot"] ?? ""));
 if (preg_match('/^(?:latest|[a-fA-F0-9]{8,64})$/', $raw_snapshot) !== 1) {
@@ -1225,29 +1232,39 @@ DETAIL_EOF
         fi
     fi
 
-    # 2. v-list-user-files-restic (--no-lock)
+    # 2. v-list-user-files-restic (--no-lock + -- separator)
     local cli_files="$HESTIA/bin/v-list-user-files-restic"
-    if [ -f "$cli_files" ] && ! grep -q "hestia-restic-nolock-v1" "$cli_files" 2>/dev/null; then
-        if ! grep -q "hestia-restic-" "$cli_files" 2>/dev/null || [ ! -f "${cli_files}.original" ]; then
+    if [ -f "$cli_files" ] && { ! grep -q "hestia-restic-nolock-v1" "$cli_files" 2>/dev/null || ! grep -q -- "--json ls -- " "$cli_files" 2>/dev/null; }; then
+        if grep -q "hestia-restic-nolock-v" "$cli_files" 2>/dev/null; then
+            [ -f "${cli_files}.original" ] && cp -f "${cli_files}.original" "$cli_files" 2>/dev/null || true
+        elif ! grep -q "hestia-restic-" "$cli_files" 2>/dev/null || [ ! -f "${cli_files}.original" ]; then
             cp -f "$cli_files" "${cli_files}.original" 2>/dev/null || true
         fi
-        if grep -q '^restic --repo .* --json ls ' "$cli_files"; then
+        if grep -qE '^restic (--no-lock )?--repo .* --json ls ' "$cli_files"; then
             local patched_fl
             patched_fl=$(umask 077 && mktemp "${cli_files}.patch.XXXXXX") || return 1
             awk '
-                /^restic --repo .* --json ls / {
-                    print "# hestia-restic-nolock-v1: read-only file listing without remote B2 lock"
-                    sub(/^restic --repo/, "restic --no-lock --repo")
+                /^# hestia-restic-nolock-v1:/ { seen_marker = 1; print; next }
+                /^restic (--no-lock )?--repo .* --json ls / {
+                    if (!seen_marker) {
+                        print "# hestia-restic-nolock-v1: read-only file listing without remote B2 lock"
+                    }
+                    if ($0 !~ /^restic --no-lock /) {
+                        sub(/^restic --repo/, "restic --no-lock --repo")
+                    }
+                    if ($0 !~ /--json ls -- /) {
+                        sub(/--json ls /, "--json ls -- ")
+                    }
                     print
                     found = 1
                     next
                 }
                 { print }
                 END { if (!found) exit 1 }
-            ' "$cli_files" > "$patched_fl" && grep -q "hestia-restic-nolock-v1" "$patched_fl" && bash -n "$patched_fl" && {
+            ' "$cli_files" > "$patched_fl" && grep -q "hestia-restic-nolock-v1" "$patched_fl" && grep -q -- "--json ls -- " "$patched_fl" && bash -n "$patched_fl" && {
                 chmod 0755 "$patched_fl"
                 mv -f -- "$patched_fl" "$cli_files"
-                _log "[$(date)] : Patched v-list-user-files-restic (--no-lock)"
+                _log "[$(date)] : Patched v-list-user-files-restic (--no-lock + -- separator)"
             } || rm -f -- "$patched_fl"
         fi
     fi
@@ -1363,7 +1380,7 @@ DEL_MOD_EOF
                     found = 1
                     next
                 }
-                in_skip && (/^# Preserve/ || /^if snapshots_json=/ || /^sed -i .*backup\.pipe/ || /^#-{10,}/) {
+                in_skip && (/^# Preserve/ || /^if snapshots_json=/ || /^sed -i .*backup\.pipe/ || /^#----------/) {
                     in_skip = 0
                     print
                     next

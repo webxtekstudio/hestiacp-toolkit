@@ -119,9 +119,14 @@ if grep -qE "Message size exceeds the limit of [0-9]+MB" "$CONFIG_FILE"; then
 
     # Check if it matches the desired LIMIT_OUTGOING_ONLY configuration inside our managed Exim limit block
     if grep -q "\[hestia-exim-limit-start\]" "$CONFIG_FILE" 2>/dev/null; then
-        HAS_AUTH_LIMIT=$(sed -n '/# \[hestia-exim-limit-start\]/,/# \[hestia-exim-limit-end\]/p' "$CONFIG_FILE" | grep -c "authenticated *= *")
+        HAS_AUTH_LIMIT=$(sed -n '/# \[hestia-exim-limit-start\]/,/# \[hestia-exim-limit-end\]/p' "$CONFIG_FILE" | grep -c "authenticated *= *" || true)
     else
-        HAS_AUTH_LIMIT=$(awk '/Message size exceeds the limit of [0-9]+MB/{flag=1} flag{print} /continue *=/{if(flag) exit}' "$CONFIG_FILE" | grep -c "authenticated *= *")
+        HAS_AUTH_LIMIT=$(awk '
+            /# Warn admin about large message before rejecting/ { in_blk=1 }
+            /Message size exceeds the limit of [0-9]+MB/ { in_blk=1; in_deny=1; print; next }
+            in_deny && (/^[[:space:]]*$/ || /^[[:space:]]*#/ || /^[[:space:]]*(accept|deny|defer|discard|drop|require|warn|begin)[[:space:]]/) { exit }
+            in_blk { print }
+        ' "$CONFIG_FILE" | grep -c "authenticated *= *" || true)
     fi
 
     if [ "$LIMIT_OUTGOING_ONLY" == "TRUE" ]; then
@@ -143,9 +148,17 @@ if grep -qE "Message size exceeds the limit of [0-9]+MB" "$CONFIG_FILE"; then
         if [ "$HAS_AUTH_LIMIT" -gt 0 ]; then
             log_wrapper "Updating patch: Removing 'authenticated = *' to limit ALL mails (incoming & outgoing)..."
             if grep -q "\[hestia-exim-limit-start\]" "$CONFIG_FILE" 2>/dev/null; then
-                sed -i '/# \[hestia-exim-limit-start\]/,/# \[hestia-exim-limit-end\]/{/authenticated  = \*/d}' "$CONFIG_FILE"
+                sed -i '/# \[hestia-exim-limit-start\]/,/# \[hestia-exim-limit-end\]/{/authenticated *= *\*/d}' "$CONFIG_FILE"
             else
-                sed -i '/# Warn admin about large message before rejecting/,/Message size exceeds the limit/{/authenticated  = \*/d}' "$CONFIG_FILE"
+                tmp_exim=$(mktemp)
+                awk '
+                    /# Warn admin about large message before rejecting/ { in_blk=1 }
+                    /Message size exceeds the limit of [0-9]+MB/ { in_blk=1; in_deny=1; print; next }
+                    in_deny && (/^[[:space:]]*$/ || /^[[:space:]]*#/ || /^[[:space:]]*(accept|deny|defer|discard|drop|require|warn|begin)[[:space:]]/) { in_blk=0; in_deny=0 }
+                    in_blk && /^[[:space:]]*authenticated[[:space:]]*=[[:space:]]*\*/ { next }
+                    { print }
+                ' "$CONFIG_FILE" > "$tmp_exim" && cat "$tmp_exim" > "$CONFIG_FILE"
+                rm -f "$tmp_exim"
             fi
             UPDATE_NEEDED=1
         else

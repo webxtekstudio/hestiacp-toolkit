@@ -84,12 +84,20 @@ check_advanced_frontend() {
         result_pass "F43" "No technology version in generator meta tag [${domain}]"
     fi
 
-    local mixed_content
-    mixed_content=$(curl -s -m 10 -L "${url}/" 2>/dev/null | grep -oE 'src="http://[^"]+"|href="http://[^"]+' | grep -v "http://${domain}" | head -3)
-    if [ -n "$mixed_content" ]; then
-        result_warn "F44" "Mixed content detected (HTTP resources on HTTPS page) [${domain}]"
+    local page_body eff_url
+    page_body=$(curl -s -m 10 -L "${url}/" 2>/dev/null)
+    eff_url=$(curl -sL -m 10 -o /dev/null -w "%{url_effective}" "${url}/" 2>/dev/null)
+
+    if [[ "$eff_url" == https://* ]]; then
+        local mixed_content
+        mixed_content=$(grep -oiE '(src=["'\'']http://[^"'\'']+["'\'']|<link[^>]+href=["'\'']http://[^"'\'']+["'\''])' <<< "$page_body" | head -3 || true)
+        if [ -n "$mixed_content" ]; then
+            result_warn "F44" "Mixed content detected (HTTP resources on HTTPS page) [${domain}]"
+        else
+            result_pass "F44" "No mixed content [${domain}]"
+        fi
     else
-        result_pass "F44" "No mixed content [${domain}]"
+        result_info "F44" "Mixed content check skipped (target not served over HTTPS) [${domain}]"
     fi
 
     # Benchmark TTFB
@@ -122,17 +130,23 @@ check_advanced_frontend() {
         fi
     fi
 
-    local page_body
-    page_body=$(curl -s -m 10 -L "${url}/" 2>/dev/null)
-    local external_scripts
-    external_scripts=$(echo "$page_body" | grep -oE '<script[^>]+src="https?://[^"]+' | grep -v "integrity" | wc -l)
-    local sri_scripts
-    sri_scripts=$(echo "$page_body" | grep -oE '<script[^>]+integrity="[^"]+"' | wc -l)
+    local script_tags total_ext sri_scripts no_sri
+    script_tags=$(grep -oiE '<script[^>]+src=["'\'']https?://[^>]*>' <<< "$page_body" || true)
+    if [ -n "$script_tags" ]; then
+        total_ext=$(wc -l <<< "$script_tags" | tr -d '[:space:]')
+        sri_scripts=$(grep -icE '([[:space:]]|^)integrity=' <<< "$script_tags" || true)
+        sri_scripts=${sri_scripts:-0}
+        no_sri=$((total_ext - sri_scripts))
+    else
+        total_ext=0
+        sri_scripts=0
+        no_sri=0
+    fi
 
-    if [ "$external_scripts" -gt 0 ] && [ "$sri_scripts" -eq 0 ]; then
-        result_warn "F47" "${external_scripts} external script(s) without Subresource Integrity (SRI) [${domain}]"
-    elif [ "$external_scripts" -gt 0 ]; then
-        result_info "F47" "${sri_scripts}/${external_scripts} external scripts use SRI [${domain}]"
+    if [ "$no_sri" -gt 0 ] && [ "$sri_scripts" -eq 0 ]; then
+        result_warn "F47" "${no_sri} external script(s) without Subresource Integrity (SRI) [${domain}]"
+    elif [ "$no_sri" -gt 0 ]; then
+        result_info "F47" "${sri_scripts}/${total_ext} external scripts use SRI [${domain}]"
     else
         result_pass "F47" "No external scripts or all have SRI [${domain}]"
     fi

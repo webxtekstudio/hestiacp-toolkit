@@ -6,16 +6,16 @@ check_hestia_panel() {
 
     local hestia_conf="/usr/local/hestia/conf/hestia.conf"
     if [ ! -f "$hestia_conf" ]; then
-        result_skip "S19" "HestiaCP not found"
+        result_skip "S69" "HestiaCP not found"
         return
     fi
 
     local backend_port
     backend_port=$(grep "^BACKEND_PORT=" "$hestia_conf" 2>/dev/null | cut -d"'" -f2)
     if [ "$backend_port" = "8083" ] || [ -z "$backend_port" ]; then
-        result_info "S19" "Panel is on default port 8083"
+        result_info "S69" "Panel is on default port 8083"
     else
-        result_pass "S19" "Panel is on non-standard port ${backend_port}"
+        result_pass "S69" "Panel is on non-standard port ${backend_port}"
     fi
 
     local panel_cert="/usr/local/hestia/ssl/certificate.crt"

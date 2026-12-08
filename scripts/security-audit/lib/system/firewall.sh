@@ -98,30 +98,75 @@ check_firewall() {
 check_f2b_iptables_sync() {
     section "SYSTEM" "Fail2Ban ↔ iptables Sync"
 
-    # Maps jail names to their Hestia iptables chain names
-    local jails="wordpress-xmlrpc:WEB dovecot-iptables:MAIL ssh-iptables:SSH exim-iptables:MAIL"
+    # Maps jail names to their Hestia iptables chain names (supporting ssh-iptables or sshd)
+    local jails="wordpress-xmlrpc:WEB dovecot-iptables:MAIL ssh-iptables|sshd:SSH exim-iptables:MAIL"
     local total_desync=0
 
     for jail_chain in $jails; do
-        local jail="${jail_chain%%:*}"
-        local chain="fail2ban-${jail_chain##*:}"
+        local jail_spec="${jail_chain%%:*}"
+        local chain_suffix="${jail_chain##*:}"
+        local chain="fail2ban-${chain_suffix}"
 
-        local f2b_count
-        f2b_count=$(fail2ban-client status "$jail" 2>/dev/null | grep "Currently banned" | awk '{print $NF}')
+        local jail="" f2b_out="" f2b_count=""
+        local cand
+        IFS='|' read -ra cand_jails <<< "$jail_spec"
+        for cand in "${cand_jails[@]}"; do
+            f2b_out=$(fail2ban-client status "$cand" 2>/dev/null || true)
+            f2b_count=$(grep "Currently banned" <<< "$f2b_out" | awk '{print $NF}')
+            if [ -n "$f2b_count" ]; then
+                jail="$cand"
+                break
+            fi
+        done
         if [ -z "$f2b_count" ]; then continue; fi
 
-        local ipt_count
-        ipt_count=$(iptables -L "$chain" -n 2>/dev/null | grep -cE 'REJECT|DROP')
+        # Compare IPv4-only count against iptables when Banned IP list includes IPv6 entries
+        local compare_count="$f2b_count"
+        local banned_list
+        banned_list=$(sed -n 's/.*Banned IP list:[[:space:]]*//p' <<< "$f2b_out" | head -1)
+        if [ -n "$banned_list" ]; then
+            local tok_count=0 v4_count=0 tok
+            for tok in $banned_list; do
+                tok_count=$((tok_count + 1))
+                if [[ "$tok" != *:* ]]; then
+                    v4_count=$((v4_count + 1))
+                fi
+            done
+            if [ "$tok_count" -eq "$f2b_count" ] 2>/dev/null && [ "$v4_count" -ne "$f2b_count" ]; then
+                compare_count="$v4_count"
+            fi
+        fi
+
+        local ipt_count=0 ipt_rc=0
+        local ipt_out
+        ipt_out=$(iptables -L "$chain" -n 2>/dev/null) || ipt_rc=$?
+        if [ "$ipt_rc" -eq 0 ] && [ -n "$ipt_out" ]; then
+            ipt_count=$(grep -cE 'REJECT|DROP' <<< "$ipt_out" || true)
+        elif [ "$ipt_rc" -ne 0 ] || [ -z "$ipt_out" ]; then
+            # Fallback for f2b-<jail> / nftables setups when fail2ban-<CHAIN> is absent
+            local alt_out alt_rc=0
+            alt_out=$(iptables -L "f2b-${jail}" -n 2>/dev/null) || alt_rc=$?
+            if [ "$alt_rc" -eq 0 ] && [ -n "$alt_out" ]; then
+                ipt_count=$(grep -cE 'REJECT|DROP' <<< "$alt_out" || true)
+            elif [ "$ipt_rc" -ne 0 ] && command -v nft >/dev/null 2>&1; then
+                local nft_out
+                nft_out=$(nft list ruleset 2>/dev/null | grep -A20 -E "set (f2b|addr-set)-(${jail}|${chain_suffix})" || true)
+                if [ -n "$nft_out" ]; then
+                    ipt_count=$(grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' <<< "$nft_out" | wc -l | tr -d '[:space:]')
+                fi
+            fi
+        fi
+        ipt_count=${ipt_count:-0}
 
         # Shared chains (MAIL for exim + dovecot, WEB for wordpress + roundcube)
-        # hold the union of bans across jails, so ipt_count >= f2b_count is healthy.
-        local missing=$(( f2b_count - ipt_count ))
+        # hold the union of bans across jails, so ipt_count >= compare_count is healthy.
+        local missing=$(( compare_count - ipt_count ))
 
-        if [ "$f2b_count" -gt 0 ] && [ "$ipt_count" -eq 0 ]; then
-            result_fail "S18" "DESYNC: ${jail} has ${f2b_count} bans but ${chain} has 0 iptables rules — bans are NOT blocking traffic"
+        if [ "$compare_count" -gt 0 ] && [ "$ipt_count" -eq 0 ]; then
+            result_fail "S18" "DESYNC: ${jail} has ${compare_count} bans but ${chain} has 0 iptables rules — bans are NOT blocking traffic"
             total_desync=$((total_desync + 1))
-        elif [ "$f2b_count" -gt 0 ] && [ "$missing" -gt $(( f2b_count / 5 + 1 )) ]; then
-            result_warn "S18" "DRIFT: ${jail} has ${f2b_count} bans vs ${ipt_count} iptables rules in ${chain} (>20% missing)"
+        elif [ "$compare_count" -gt 0 ] && [ "$missing" -gt $(( compare_count / 5 + 1 )) ]; then
+            result_warn "S18" "DRIFT: ${jail} has ${compare_count} bans vs ${ipt_count} iptables rules in ${chain} (>20% missing)"
             total_desync=$((total_desync + 1))
         fi
     done
@@ -155,12 +200,18 @@ check_wp_xmlrpc_blocks() {
 
         total=$((total + 1))
 
-        # Check for xmlrpc block: either _xmlrpc file or _security file containing xmlrpc
-        local has_block=false
-        if [ -f "${conf_dir}/nginx.ssl.conf_xmlrpc" ] || [ -f "${conf_dir}/nginx.conf_xmlrpc" ]; then
-            has_block=true
-        elif [ -f "${conf_dir}/nginx.ssl.conf_security" ] && grep -q 'xmlrpc' "${conf_dir}/nginx.ssl.conf_security" 2>/dev/null; then
-            has_block=true
+        # Check for xmlrpc block: require SSL xmlrpc block when SSL is enabled
+        local has_http_block=false has_ssl_block=false has_block=false
+        if [ -f "${conf_dir}/nginx.conf_xmlrpc" ] || { [ -f "${conf_dir}/nginx.conf_security" ] && grep -q 'xmlrpc' "${conf_dir}/nginx.conf_security" 2>/dev/null; }; then
+            has_http_block=true
+        fi
+        if [ -f "${conf_dir}/nginx.ssl.conf_xmlrpc" ] || { [ -f "${conf_dir}/nginx.ssl.conf_security" ] && grep -q 'xmlrpc' "${conf_dir}/nginx.ssl.conf_security" 2>/dev/null; }; then
+            has_ssl_block=true
+        fi
+        if [ -f "${conf_dir}/nginx.ssl.conf" ]; then
+            $has_ssl_block && has_block=true
+        else
+            $has_http_block && has_block=true
         fi
 
         if ! $has_block; then

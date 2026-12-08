@@ -96,7 +96,7 @@ check_permissions() {
         result_pass "B43" "No suspicious hidden files [${domain}]"
     fi
 
-    if [ -f "${docroot}/timthumb.php" ] || find "$docroot" -maxdepth 3 -name "timthumb.php" 2>/dev/null | grep -q .; then
+    if [ -f "${docroot}/timthumb.php" ] || [ -n "$(find "$docroot" -maxdepth 3 -name "timthumb.php" -print -quit 2>/dev/null)" ]; then
         result_critical "B44" "timthumb.php found (known RCE vulnerability) [${domain}]"
     else
         result_pass "B44" "No timthumb.php [${domain}]"
@@ -159,7 +159,7 @@ check_permissions() {
     fi
 
     local include_pattern
-    include_pattern=$(grep -rlE '@include\s+["\x27]\\' "$docroot" --include="*.php" 2>/dev/null | wc -l)
+    include_pattern=$(grep -rlE '@include\s+["'\'']\\' "$docroot" --include="*.php" 2>/dev/null | wc -l)
     if [ "$include_pattern" -gt 0 ]; then
         result_critical "B49" "${include_pattern} file(s) with @include obfuscation (common CMS malware) [${domain}]"
     else

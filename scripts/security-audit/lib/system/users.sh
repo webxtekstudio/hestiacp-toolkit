@@ -65,23 +65,94 @@ check_user_accounts() {
     local cron_vulnerable=false
     local cron_files="/etc/crontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/* /var/spool/cron/crontabs/root"
     for cfile in $cron_files; do
-        if [ -f "$cfile" ]; then
-            local risky_jobs
-            risky_jobs=$(grep -v '^#' "$cfile" 2>/dev/null | grep -E "(/home/|/tmp/|/var/www/|/var/tmp/)" | awk '{for(i=6;i<=NF;i++) print $i}' | sed 's/;//' | grep -v 'root' 2>/dev/null || true)
-            if [ -n "$risky_jobs" ]; then
-                for task in $risky_jobs; do
-                    if [ -f "$task" ]; then
-                        local file_owner
-                        file_owner=$(stat -c '%U' "$task" 2>/dev/null)
-                        local file_perms
-                        file_perms=$(stat -c '%a' "$task" 2>/dev/null)
-                        if [ "$file_owner" != "root" ] || echo "$file_perms" | grep -qE "(.[2367].)|(..[2367])"; then
-                            result_critical "S64" "Root cron job executes user-writable script: ${task} [LPE risk in ${cfile}]"
-                            cron_vulnerable=true
-                        fi
-                    fi
-                done
-            fi
+        [ -f "$cfile" ] || continue
+        local risky_jobs=""
+        case "$cfile" in
+            /etc/cron.hourly/*|/etc/cron.daily/*|/etc/cron.weekly/*|/etc/cron.monthly/*)
+                # Periodic cron directories hold executable scripts directly, not crontab tables
+                local c_owner c_perms c_perm3
+                c_owner=$(stat -c '%U' "$cfile" 2>/dev/null || true)
+                c_perms=$(stat -c '%a' "$cfile" 2>/dev/null || true)
+                c_perm3="${c_perms: -3}"
+                if { [ -n "$c_owner" ] && [ "$c_owner" != "root" ]; } || [[ "$c_perm3" =~ ^[0-7]([2367][0-7]|[0-7][2367])$ ]]; then
+                    result_critical "S64" "Root cron job executes user-writable script: ${cfile} [LPE risk in ${cfile}]"
+                    cron_vulnerable=true
+                fi
+                risky_jobs=$(awk '
+                    /^[[:space:]]*(#|$)/ { next }
+                    {
+                        for (i = 1; i <= NF; i++) {
+                            tok = $i; gsub(/[;"'\'']/, "", tok)
+                            if (tok ~ /^(\/home\/|\/tmp\/|\/var\/www\/|\/var\/tmp\/)/) {
+                                prev = (i > 1) ? $(i-1) : ""
+                                if (i == 1 || prev ~ /(^|\/)(sh|bash|dash|zsh|php|python|python3|perl|ruby|env|source|\.|exec)$/ || prev ~ /^[;&|]+$/) {
+                                    print tok
+                                } else {
+                                    print "EXEC:" tok
+                                }
+                            }
+                        }
+                    }' "$cfile" 2>/dev/null || true)
+                ;;
+            /var/spool/cron/crontabs/root)
+                risky_jobs=$(awk '
+                    /^[[:space:]]*(#|$|[A-Za-z_][A-Za-z0-9_]*=)/ { next }
+                    {
+                        start = ($1 ~ /^@/) ? 2 : 6
+                        for (i = start; i <= NF; i++) {
+                            tok = $i; gsub(/[;"'\'']/, "", tok)
+                            if (tok ~ /^(\/home\/|\/tmp\/|\/var\/www\/|\/var\/tmp\/)/) {
+                                prev = (i > start) ? $(i-1) : ""
+                                if (i == start || prev ~ /(^|\/)(sh|bash|dash|zsh|php|python|python3|perl|ruby|env|source|\.|exec)$/ || prev ~ /^[;&|]+$/) {
+                                    print tok
+                                } else {
+                                    print "EXEC:" tok
+                                }
+                            }
+                        }
+                    }' "$cfile" 2>/dev/null || true)
+                ;;
+            *)
+                # System crontabs (/etc/crontab, /etc/cron.d/*): column 6 is the run-as user
+                risky_jobs=$(awk '
+                    /^[[:space:]]*(#|$|[A-Za-z_][A-Za-z0-9_]*=)/ { next }
+                    {
+                        if ($1 ~ /^@/) { user=$2; start=3 } else { user=$6; start=7 }
+                        if (user != "root") next
+                        for (i = start; i <= NF; i++) {
+                            tok = $i; gsub(/[;"'\'']/, "", tok)
+                            if (tok ~ /^(\/home\/|\/tmp\/|\/var\/www\/|\/var\/tmp\/)/) {
+                                prev = (i > start) ? $(i-1) : ""
+                                if (i == start || prev ~ /(^|\/)(sh|bash|dash|zsh|php|python|python3|perl|ruby|env|source|\.|exec)$/ || prev ~ /^[;&|]+$/) {
+                                    print tok
+                                } else {
+                                    print "EXEC:" tok
+                                }
+                            }
+                        }
+                    }' "$cfile" 2>/dev/null || true)
+                ;;
+        esac
+        if [ -n "$risky_jobs" ]; then
+            for task in $risky_jobs; do
+                local require_exec=false
+                if [[ "$task" == EXEC:* ]]; then
+                    task="${task#EXEC:}"
+                    require_exec=true
+                fi
+                [ -f "$task" ] || continue
+                if $require_exec && [ ! -x "$task" ]; then
+                    continue
+                fi
+                local file_owner file_perms perm3
+                file_owner=$(stat -c '%U' "$task" 2>/dev/null || true)
+                file_perms=$(stat -c '%a' "$task" 2>/dev/null || true)
+                perm3="${file_perms: -3}"
+                if { [ -n "$file_owner" ] && [ "$file_owner" != "root" ]; } || [[ "$perm3" =~ ^[0-7]([2367][0-7]|[0-7][2367])$ ]]; then
+                    result_critical "S64" "Root cron job executes user-writable script: ${task} [LPE risk in ${cfile}]"
+                    cron_vulnerable=true
+                fi
+            done
         fi
     done
     if ! $cron_vulnerable; then

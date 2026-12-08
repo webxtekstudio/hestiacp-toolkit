@@ -222,7 +222,7 @@ list_rclone() {
 
     rclone lsf -R --files-only "$remote" 2>/dev/null | while read -r path; do
         [ -n "$path" ] || continue
-        add_record "rclone" "$path" "${delete_prefix}/${path}"
+        add_record "rclone" "$path" "${delete_prefix}${BPATH:+/}${path}"
     done
 }
 
@@ -266,7 +266,8 @@ sync_hestia_backup_metadata() {
         sed -i "/BACKUP='$base'/d" "$bconf"
         if [ -f "$uconf" ]; then
             local count
-            count=$(grep -c "^BACKUP=" "$bconf" 2>/dev/null || echo 0)
+            count=$(grep -c "^BACKUP=" "$bconf" 2>/dev/null || true)
+            count="${count:-0}"
             sed -i "s/^U_BACKUPS=.*/U_BACKUPS='$count'/" "$uconf"
         fi
     fi

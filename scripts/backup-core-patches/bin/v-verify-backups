@@ -285,7 +285,8 @@ for user_dir in "$HESTIA/data/users"/*; do
                             printf '%s\n' "$b_line" >> "$tmp_bconf"
                         fi
                     done < "$bkp_conf"
-                    new_cnt=$(grep -c "BACKUP=" "$tmp_bconf" 2>/dev/null || echo 0)
+                    new_cnt=$(grep -c "BACKUP=" "$tmp_bconf" 2>/dev/null || true)
+                    new_cnt="${new_cnt:-0}"
                     if [ "${new_cnt:-0}" -ge 1 ] && [ "$new_cnt" -lt "$line_cnt" ]; then
                         chmod 0660 "$tmp_bconf" 2>/dev/null || true
                         mv -f "$tmp_bconf" "$bkp_conf"
@@ -297,7 +298,24 @@ for user_dir in "$HESTIA/data/users"/*; do
             fi
         fi
         latest_line=""
-        [ -f "$bkp_conf" ] && latest_line=$(tail -n 1 "$bkp_conf" 2>/dev/null || true)
+        if [ -f "$bkp_conf" ]; then
+            latest_epoch=-1
+            while IFS= read -r b_line || [ -n "$b_line" ]; do
+                [[ "$b_line" =~ ^[[:space:]]*$ ]] && continue
+                [[ "$b_line" =~ (^|[[:space:]])BACKUP= ]] || continue
+                cand_date=$(extract_conf_val "$b_line" "DATE")
+                cand_time=$(extract_conf_val "$b_line" "TIME")
+                cand_epoch=0
+                if [ -n "$cand_date" ]; then
+                    cand_epoch=$(date -d "${cand_date} ${cand_time:-00:00:00}" +%s 2>/dev/null || date -d "${cand_date}" +%s 2>/dev/null || echo 0)
+                    [[ "$cand_epoch" =~ ^[0-9]+$ ]] || cand_epoch=0
+                fi
+                if [ -z "$latest_line" ] || [ "$cand_epoch" -ge "$latest_epoch" ]; then
+                    latest_epoch="$cand_epoch"
+                    latest_line="$b_line"
+                fi
+            done < "$bkp_conf"
+        fi
         if [ -z "$latest_line" ]; then
             if [ "$u_age_days" -le "$MAX_AGE_DAYS" ]; then
                 user_tar_state="PENDING"

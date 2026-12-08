@@ -14,13 +14,7 @@ source "${LIB_DIR}/backend/main.sh"
 source "${LIB_DIR}/frontend/main.sh"
 source "${LIB_DIR}/pentest/main.sh"
 
-# Single-instance guard (prevents concurrent runs from cron + manual)
 LOCK_FILE="/var/run/v-security-audit.lock"
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    echo "[$(date)] : v-security-audit is already running. Exiting."
-    exit 1
-fi
 trap cleanup_on_exit EXIT INT TERM
 
 usage() {
@@ -66,6 +60,8 @@ RUN_ALL=false
 TARGET_USER=""
 TARGET_DOMAIN=""
 TARGET_URL=""
+FRONTEND_TARGET=""
+PENTEST_TARGET=""
 
 parse_args() {
     if [ $# -eq 0 ]; then usage; fi
@@ -92,6 +88,7 @@ parse_args() {
                 RUN_FRONTEND=true
                 shift
                 if [ $# -gt 0 ] && [[ ! "$1" == -* ]]; then
+                    FRONTEND_TARGET="$1"
                     TARGET_URL="$1"
                     shift
                 fi
@@ -100,6 +97,7 @@ parse_args() {
                 RUN_PENTEST=true
                 shift
                 if [ $# -gt 0 ] && [[ ! "$1" == -* ]]; then
+                    PENTEST_TARGET="$1"
                     TARGET_URL="$1"
                     shift
                 fi
@@ -177,6 +175,13 @@ main() {
 
     check_root
 
+    # Single-instance guard (deferred until after --help and root check)
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        echo "[$(date)] : v-security-audit is already running. Exiting."
+        exit 1
+    fi
+
     if $MODE_NO_COLOR; then
         disable_colors
     fi
@@ -217,7 +222,9 @@ main() {
         run_backend_checks "$TARGET_USER" "$TARGET_DOMAIN"
     fi
     if $RUN_FRONTEND; then
-        if [ -n "$TARGET_URL" ]; then
+        if [ -n "$FRONTEND_TARGET" ]; then
+            run_frontend_checks "$FRONTEND_TARGET"
+        elif [ -n "$TARGET_URL" ]; then
             run_frontend_checks "$TARGET_URL"
         elif [ -n "$TARGET_USER" ]; then
             run_frontend_checks "$TARGET_USER"
@@ -226,7 +233,9 @@ main() {
         fi
     fi
     if $RUN_PENTEST; then
-        if [ -n "$TARGET_URL" ]; then
+        if [ -n "$PENTEST_TARGET" ]; then
+            run_pentest_checks "$PENTEST_TARGET"
+        elif [ -n "$TARGET_URL" ]; then
             run_pentest_checks "$TARGET_URL"
         elif [ -n "$TARGET_USER" ]; then
             run_pentest_checks "$TARGET_USER"

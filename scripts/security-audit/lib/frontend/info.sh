@@ -5,7 +5,7 @@ check_info_disclosure() {
     local url="$1" domain="$2"
 
     local env_status
-    env_status=$(curl -sI -m 5 "${url}/.env" 2>/dev/null | head -1 | awk '{print $2}')
+    env_status=$(curl -sL -m 5 -o /dev/null -w "%{http_code}" "${url}/.env" 2>/dev/null)
     if [ "$env_status" = "200" ]; then
         result_critical "F50" "/.env is accessible (HTTP 200) [${domain}]"
     else
@@ -13,7 +13,7 @@ check_info_disclosure() {
     fi
 
     local git_status
-    git_status=$(curl -sI -m 5 "${url}/.git/config" 2>/dev/null | head -1 | awk '{print $2}')
+    git_status=$(curl -sL -m 5 -o /dev/null -w "%{http_code}" "${url}/.git/config" 2>/dev/null)
     if [ "$git_status" = "200" ]; then
         result_critical "F51" "/.git/config is accessible (HTTP 200) [${domain}]"
     else
@@ -21,15 +21,15 @@ check_info_disclosure() {
     fi
 
     local wpconfig_status
-    wpconfig_status=$(curl -s -m 5 "${url}/wp-config.php" 2>/dev/null)
-    if echo "$wpconfig_status" | grep -q '<?php'; then
+    wpconfig_status=$(curl -sL -m 5 "${url}/wp-config.php" 2>/dev/null)
+    if grep -q '<?php' <<< "$wpconfig_status"; then
         result_critical "F20" "wp-config.php source code is accessible [${domain}]"
     else
         result_pass "F20" "wp-config.php not leaking source [${domain}]"
     fi
 
     local server_status
-    server_status=$(curl -sI -m 5 "${url}/server-status" 2>/dev/null | head -1 | awk '{print $2}')
+    server_status=$(curl -sL -m 5 -o /dev/null -w "%{http_code}" "${url}/server-status" 2>/dev/null)
     if [ "$server_status" = "200" ]; then
         result_fail "F21" "/server-status is exposed [${domain}]"
     else
@@ -37,7 +37,7 @@ check_info_disclosure() {
     fi
 
     local server_info_sc
-    server_info_sc=$(curl -sI -m 5 "${url}/server-info" 2>/dev/null | head -1 | awk '{print $2}')
+    server_info_sc=$(curl -sL -m 5 -o /dev/null -w "%{http_code}" "${url}/server-info" 2>/dev/null)
     if [ "$server_info_sc" = "200" ]; then
         result_fail "F22" "/server-info is exposed [${domain}]"
     else
@@ -45,35 +45,35 @@ check_info_disclosure() {
     fi
 
     local traversal
-    traversal=$(curl -s -m 5 "${url}/../../../../etc/passwd" 2>/dev/null)
-    if echo "$traversal" | grep -q "root:x:0:0"; then
+    traversal=$(curl -sL -m 5 "${url}/../../../../etc/passwd" 2>/dev/null)
+    if grep -q "root:x:0:0" <<< "$traversal"; then
         result_critical "F23" "Path traversal vulnerability detected [${domain}]"
     else
         result_pass "F23" "Path traversal blocked [${domain}]"
     fi
 
     local body
-    body=$(curl -s -m 10 -L "${url}/" 2>/dev/null | head -200)
-    if echo "$body" | grep -qE "Warning:.*on line|Fatal error:|Parse error:|Notice:.*on line|Stack trace:"; then
+    body=$(curl -sL -m 10 "${url}/" 2>/dev/null)
+    if grep -qE "Warning:.*on line|Fatal error:|Parse error:|Notice:.*on line|Stack trace:" <<< "$body"; then
         result_fail "F24" "PHP errors visible in page output [${domain}]"
     else
         result_pass "F24" "No PHP errors visible [${domain}]"
     fi
 
     local dirlist
-    dirlist=$(curl -s -m 5 "${url}/wp-content/" 2>/dev/null)
-    if echo "$dirlist" | grep -qi "Index of /"; then
+    dirlist=$(curl -sL -m 5 "${url}/wp-content/" 2>/dev/null)
+    if grep -qi "Index of /" <<< "$dirlist"; then
         result_fail "F25" "Directory listing is enabled [${domain}]"
     else
         result_pass "F25" "Directory listing is disabled [${domain}]"
     fi
 
     local xmlrpc_status
-    xmlrpc_status=$(curl -sI -m 5 "${url}/xmlrpc.php" 2>/dev/null | head -1 | awk '{print $2}')
+    xmlrpc_status=$(curl -sL -m 5 -o /dev/null -w "%{http_code}" "${url}/xmlrpc.php" 2>/dev/null)
     if [ "$xmlrpc_status" = "200" ] || [ "$xmlrpc_status" = "405" ]; then
         local xmlrpc_body
-        xmlrpc_body=$(curl -s -m 5 -d '<?xml version="1.0"?><methodCall><methodName>system.listMethods</methodName></methodCall>' "${url}/xmlrpc.php" 2>/dev/null)
-        if echo "$xmlrpc_body" | grep -q "methodResponse"; then
+        xmlrpc_body=$(curl -sL -m 5 --post301 --post302 -d '<?xml version="1.0"?><methodCall><methodName>system.listMethods</methodName></methodCall>' "${url}/xmlrpc.php" 2>/dev/null)
+        if grep -q "methodResponse" <<< "$xmlrpc_body"; then
             result_warn "F26" "xmlrpc.php is active and responding [${domain}]"
         else
             result_pass "F26" "xmlrpc.php exists but methods are restricted [${domain}]"
@@ -83,21 +83,21 @@ check_info_disclosure() {
     fi
 
     local users_api
-    users_api=$(curl -s -m 5 "${url}/wp-json/wp/v2/users" 2>/dev/null)
-    if echo "$users_api" | grep -q '"slug"'; then
+    users_api=$(curl -sL -m 5 "${url}/wp-json/wp/v2/users" 2>/dev/null)
+    if grep -q '"slug"' <<< "$users_api"; then
         result_warn "F27" "WordPress user enumeration is possible via REST API [${domain}]"
     else
         result_pass "F27" "WordPress user enumeration is blocked [${domain}]"
     fi
 
     local batch_api
-    batch_api=$(curl -s -m 5 "${url}/wp-json/batch/v1" 2>/dev/null)
-    if echo "$batch_api" | grep -qi "rest_no_route"; then
-        result_pass "F28" "WordPress REST API /batch/v1 endpoint disabled or not routed [${domain}]"
-    elif echo "$batch_api" | grep -qiE '"code"|"endpoints"'; then
-        result_info "F28" "WordPress REST API /batch/v1 active (ensure WP core & plugins are kept updated) [${domain}]"
+    batch_api=$(curl -sL -m 5 "${url}/wp-json/batch/v1" 2>/dev/null)
+    if grep -qi "rest_no_route" <<< "$batch_api"; then
+        result_pass "F52" "WordPress REST API /batch/v1 endpoint disabled or not routed [${domain}]"
+    elif grep -qiE '"code"|"endpoints"' <<< "$batch_api"; then
+        result_info "F52" "WordPress REST API /batch/v1 active (ensure WP core & plugins are kept updated) [${domain}]"
     else
-        result_pass "F28" "WordPress REST API /batch/v1 endpoint is restricted [${domain}]"
+        result_pass "F52" "WordPress REST API /batch/v1 endpoint is restricted [${domain}]"
     fi
 }
 

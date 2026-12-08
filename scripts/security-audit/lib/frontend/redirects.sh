@@ -10,7 +10,7 @@ check_redirects() {
         redirect_test=$(curl -sI -m 5 "${url}/?${rparam}=https://evil.com" 2>/dev/null)
         local redirect_loc
         redirect_loc=$(echo "$redirect_test" | grep -i "^location:" | tr -d '\r')
-        if echo "$redirect_loc" | grep -qi "evil.com"; then
+        if grep -qiE "^location:[[:space:]]*(https?:)?//evil\.com([/:?#]|$)" <<< "$redirect_loc"; then
             result_fail "F31" "Open redirect vulnerability via ?${rparam}= [${domain}]"
             open_redirect_found=true
             break

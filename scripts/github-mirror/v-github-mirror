@@ -295,6 +295,8 @@ fi
 
 GIT_NET_SSH="ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
 FATAL_HANDLED="false"
+CURRENT_SYNC_MIRROR_ID=""
+CURRENT_SYNC_PRE_STATUS=""
 
 _cleanup_mirror_stage() {
     rm -rf "$STAGE_BASE"/stage.$$.* "$STAGE_BASE"/ssh.$$.* 2>/dev/null || true
@@ -331,25 +333,28 @@ _send_fatal_email_mirror() {
     local hostname
     hostname=$(hostname -f 2>/dev/null || echo "HestiaCP Server")
     local subject="[FATAL] v-github-mirror crashed on $hostname"
-    local body="Script v-github-mirror terminated unexpectedly.\nExit code: $exit_code at line $line.\nCheck $LOG_FILE for details."
-    local SENDMAIL="/usr/local/hestia/web/inc/mail-wrapper.php"
+    local body
+    printf -v body 'Script v-github-mirror terminated unexpectedly.\nExit code: %s at line %s.\nCheck %s for details.' "$exit_code" "$line" "$LOG_FILE"
+    local SENDMAIL="${HESTIA:-/usr/local/hestia}/web/inc/mail-wrapper.php"
     if [ -f "$SENDMAIL" ]; then
-        echo -e "$body" | "$SENDMAIL" -s "$subject" "$ADMIN_EMAIL" 9>&- 2>/dev/null
+        printf '%s\n' "$body" | "$SENDMAIL" -s "$subject" "$ADMIN_EMAIL" 9>&- 2>/dev/null
     else
-        { echo "Subject: $subject"; echo; echo -e "$body"; } | /usr/sbin/sendmail -i -- "$ADMIN_EMAIL" 9>&- 2>/dev/null
+        { printf 'Subject: %s\n\n' "$subject"; printf '%s\n' "$body"; } | /usr/sbin/sendmail -i -- "$ADMIN_EMAIL" 9>&- 2>/dev/null
     fi
 }
 
-_state_revert_sync_nonce() {
-    local sync_nonce="$1"
-    local err_msg="${2:-Mirror sync interrupted before completion}"
-    [ -n "$sync_nonce" ] || return 0
+_state_revert_sync() {
+    local match_mode="$1"
+    local match_val="$2"
+    local fallback_status="${3:-PENDING}"
+    local err_msg="${4:-Mirror sync interrupted before completion}"
+    [ -n "$match_val" ] || return 0
     command -v python3 >/dev/null 2>&1 || return 0
     [ -f "$STATE_FILE" ] || return 0
-    python3 - "$STATE_FILE" "$sync_nonce" "$err_msg" << 'PYEOF' 9>&- 2>/dev/null || true
+    python3 - "$STATE_FILE" "$match_mode" "$match_val" "$fallback_status" "$err_msg" << 'PYEOF' 9>&- 2>/dev/null || true
 import datetime, fcntl, json, os, secrets, sys
 
-sfile, nonce, err_msg = sys.argv[1:4]
+sfile, mode, target_val, fallback_st, err_msg = sys.argv[1:6]
 state_dir = os.path.dirname(sfile) or "/var/lib/hestiacp-github-mirror"
 lock_path = os.path.join(state_dir, ".state.lock")
 now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -364,9 +369,12 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
     if not isinstance(mirrors, dict):
         sys.exit(0)
     changed = False
-    for m in mirrors.values():
-        if isinstance(m, dict) and m.get("status") == "SYNCING" and m.get("sync_nonce") == nonce:
-            prev_st = m.pop("pre_sync_status", None) or "PENDING"
+    for mid, m in mirrors.items():
+        if not isinstance(m, dict) or m.get("status") != "SYNCING":
+            continue
+        is_match = (mode == "nonce" and m.get("sync_nonce") == target_val) or (mode == "id" and mid == target_val)
+        if is_match:
+            prev_st = m.pop("pre_sync_status", None) or fallback_st or "PENDING"
             m.pop("sync_nonce", None)
             m["status"] = prev_st
             if err_msg and prev_st == "ERROR" and not m.get("last_error"):
@@ -388,12 +396,19 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
 PYEOF
 }
 
+_state_revert_sync_nonce() {
+    _state_revert_sync "nonce" "$1" "PENDING" "${2:-Mirror sync interrupted before completion}"
+}
+
 _on_exit_mirror() {
     local exit_code="$1"
     local line="$2"
     _cleanup_mirror_stage
     if [ -n "${OPT_SYNC_NONCE:-}" ]; then
         _state_revert_sync_nonce "$OPT_SYNC_NONCE" "Mirror sync did not complete"
+    fi
+    if [ -n "${CURRENT_SYNC_MIRROR_ID:-}" ] && [ "$exit_code" -ne 0 ]; then
+        _state_revert_sync "id" "$CURRENT_SYNC_MIRROR_ID" "${CURRENT_SYNC_PRE_STATUS:-PENDING}" "Mirror sync did not complete"
     fi
     _send_fatal_email_mirror "$exit_code" "$line"
 }
@@ -418,36 +433,38 @@ log() {
 }
 
 LOCK_FILE="${MIRROR_LOCK_FILE:-/var/run/v-github-mirror.lock}"
-if [ "$OPT_INHERITED_LOCK" = "true" ]; then
-    _lock_ok="true"
-    if [ "${OPT_INHERITED_LOCK_FD:-9}" != "9" ]; then
-        if ! eval "exec 9>&${OPT_INHERITED_LOCK_FD}" 2>/dev/null; then
-            _lock_ok="false"
-        else
-            eval "exec ${OPT_INHERITED_LOCK_FD}>&-" 2>/dev/null || true
+if [ "$OPT_AUDIT_ONLY" != "true" ]; then
+    if [ "$OPT_INHERITED_LOCK" = "true" ]; then
+        _lock_ok="true"
+        if [ "${OPT_INHERITED_LOCK_FD:-9}" != "9" ]; then
+            if ! eval "exec 9>&${OPT_INHERITED_LOCK_FD}" 2>/dev/null; then
+                _lock_ok="false"
+            else
+                eval "exec ${OPT_INHERITED_LOCK_FD}>&-" 2>/dev/null || true
+            fi
         fi
-    fi
-    if [ "$_lock_ok" = "true" ] && ! flock -n 9 2>/dev/null; then
-        _lock_ok="false"
-    fi
-    if [ "$_lock_ok" != "true" ]; then
-        _ts=$(date '+%Y-%m-%d %H:%M:%S')
-        echo "$_ts - Another instance is already running. Skipping this run." >> "$LOG_FILE"
-        echo "Another instance is already running. Skipping this run."
-        [ -n "$OPT_SYNC_NONCE" ] && _state_revert_sync_nonce "$OPT_SYNC_NONCE" "Another GitHub Mirror sync is already running"
-        FATAL_HANDLED="true"
-        exit 0
-    fi
-else
-    exec 9>"$LOCK_FILE"
-    chmod 600 "$LOCK_FILE" 2>/dev/null || true
-    if ! flock -n 9; then
-        _ts=$(date '+%Y-%m-%d %H:%M:%S')
-        echo "$_ts - Another instance is already running. Skipping this run." >> "$LOG_FILE"
-        echo "Another instance is already running. Skipping this run."
-        [ -n "$OPT_SYNC_NONCE" ] && _state_revert_sync_nonce "$OPT_SYNC_NONCE" "Another GitHub Mirror sync is already running"
-        FATAL_HANDLED="true"
-        exit 0
+        if [ "$_lock_ok" = "true" ] && ! flock -n 9 2>/dev/null; then
+            _lock_ok="false"
+        fi
+        if [ "$_lock_ok" != "true" ]; then
+            _ts=$(date '+%Y-%m-%d %H:%M:%S')
+            echo "$_ts - Another instance is already running. Skipping this run." >> "$LOG_FILE"
+            echo "Another instance is already running. Skipping this run."
+            [ -n "$OPT_SYNC_NONCE" ] && _state_revert_sync_nonce "$OPT_SYNC_NONCE" "Another GitHub Mirror sync is already running"
+            FATAL_HANDLED="true"
+            exit 0
+        fi
+    else
+        exec 9>"$LOCK_FILE"
+        chmod 600 "$LOCK_FILE" 2>/dev/null || true
+        if ! flock -n 9; then
+            _ts=$(date '+%Y-%m-%d %H:%M:%S')
+            echo "$_ts - Another instance is already running. Skipping this run." >> "$LOG_FILE"
+            echo "Another instance is already running. Skipping this run."
+            [ -n "$OPT_SYNC_NONCE" ] && _state_revert_sync_nonce "$OPT_SYNC_NONCE" "Another GitHub Mirror sync is already running"
+            FATAL_HANDLED="true"
+            exit 0
+        fi
     fi
 fi
 
@@ -1321,7 +1338,11 @@ _prepare_admin_vault_ssh_key() {
     fi
     command -v python3 >/dev/null 2>&1 || return 1
     vlib=$(_resolve_vault_lib) || return 1
-    install -d -m 0700 -o root -g root "$STAGE_BASE" 2>/dev/null || return 1
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        install -d -m 0700 -o root -g root "$STAGE_BASE" 2>/dev/null || return 1
+    else
+        install -d -m 0700 "$STAGE_BASE" 2>/dev/null || return 1
+    fi
     python3 - "$vlib" "$VAULT_DIR" "$VAULT_KEY_FILE" "$TOKEN_FILE" "$out_key_path" "$profile" << 'PYEOF' 9>&- 2>/dev/null
 import importlib.util, os, sys
 vlib, vdir, kfile, legacy, out_path, prof = sys.argv[1:7]
@@ -1346,6 +1367,24 @@ finally:
 PYEOF
     rc=$?
     return $rc
+}
+
+_state_get_status() {
+    local mirror_id="$1"
+    [ -f "$STATE_FILE" ] || { printf 'PENDING'; return 0; }
+    command -v python3 >/dev/null 2>&1 || { printf 'PENDING'; return 0; }
+    python3 - "$STATE_FILE" "$mirror_id" << 'PYEOF' 9>&- 2>/dev/null || printf 'PENDING'
+import json, sys
+sfile, mid = sys.argv[1:3]
+try:
+    with open(sfile, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    entry = (data.get("mirrors") or {}).get(mid) or {}
+    st = str(entry.get("status") or "PENDING")
+    print(st if st != "SYNCING" else (str(entry.get("pre_sync_status") or "PENDING")))
+except Exception:
+    print("PENDING")
+PYEOF
 }
 
 _state_get_last_run() {
@@ -1386,7 +1425,11 @@ _state_update_mirror() {
     local last_error="${17}"
 
     command -v python3 >/dev/null 2>&1 || return 0
-    install -d -m 0700 -o root -g root "$(dirname "$STATE_FILE")" 2>/dev/null || return 0
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        install -d -m 0700 -o root -g root "$(dirname "$STATE_FILE")" 2>/dev/null || return 0
+    else
+        install -d -m 0700 "$(dirname "$STATE_FILE")" 2>/dev/null || return 0
+    fi
     python3 - "$STATE_FILE" "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_sched" "$eff_sched" "$status" "$commit_sha" "$commit_date" "$commit_msg" "$disk_bytes" "$duration_sec" "$last_error" << 'PYEOF' 9>&- 2>/dev/null || true
 import datetime, fcntl, json, os, secrets, sys
 
@@ -1417,7 +1460,10 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
     last_success = prev.get("last_success_at") or ""
     if status in ("OK", "WARNING"):
         last_success = now_iso
-    warnings = prev.get("warnings") if isinstance(prev.get("warnings"), list) else []
+    if status == "OK":
+        warnings = []
+    else:
+        warnings = prev.get("warnings") if isinstance(prev.get("warnings"), list) else []
     if status == "SYNCING":
         run_epoch = int(prev.get("last_run_epoch") or 0)
         run_iso = prev.get("last_run_at") or ""
@@ -1484,13 +1530,20 @@ PYEOF
 
 _state_record_drift() {
     local drift_json_lines="$1"
+    local scope_arg="${2:-${OPT_SCOPE:-all}}"
+    local audited_mids_nl="${3:-}"
+    local use_audited="${4:-0}"
     command -v python3 >/dev/null 2>&1 || return 0
     [ -f "$STATE_FILE" ] || return 0
-    python3 - "$STATE_FILE" 3<<< "$drift_json_lines" << 'PYEOF' 9>&- 2>/dev/null || true
+    python3 - "$STATE_FILE" "$scope_arg" "$use_audited" 3<<< "$drift_json_lines" 4<<< "$audited_mids_nl" << 'PYEOF' 9>&- 2>/dev/null || true
 import fcntl, json, os, secrets, sys
 
 sfile = sys.argv[1]
-by_slug = {}
+scope_arg = (sys.argv[2] if len(sys.argv) > 2 else "all") or "all"
+use_audited = (len(sys.argv) > 3 and sys.argv[3] == "1")
+
+by_mid = {}
+by_scoped_slug = {}
 with os.fdopen(3, "r", encoding="utf-8") as _drift_fh:
     for raw in _drift_fh:
         line = raw.strip()
@@ -1500,10 +1553,35 @@ with os.fdopen(3, "r", encoding="utf-8") as _drift_fh:
             item = json.loads(line)
         except Exception:
             continue
+        mid_item = (item.get("mirror_id") or "").strip()
+        sc_item = (item.get("scope") or "").strip()
+        user_item = (item.get("user") or "").strip()
         slug = (item.get("slug") or "").lower()
         msg = item.get("msg") or ""
-        if slug and msg:
-            by_slug.setdefault(slug, []).append(msg)
+        if not msg:
+            continue
+        if mid_item:
+            by_mid.setdefault(mid_item, []).append(msg)
+        if slug:
+            by_scoped_slug.setdefault((sc_item, user_item, slug), []).append(msg)
+
+audited_mids = set()
+with os.fdopen(4, "r", encoding="utf-8") as _aud_fh:
+    for raw in _aud_fh:
+        tok = raw.strip()
+        if tok:
+            audited_mids.add(tok)
+
+def _in_scope(m):
+    m_scope = m.get("managed_by") or "admin"
+    m_user = m.get("user") or ""
+    if scope_arg == "all":
+        return True
+    if scope_arg == "admin":
+        return m_scope == "admin"
+    if scope_arg.startswith("user:"):
+        return m_scope == "user" and m_user == scope_arg[5:]
+    return False
 
 state_dir = os.path.dirname(sfile)
 lock_path = os.path.join(state_dir, ".state.lock")
@@ -1514,15 +1592,33 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
     with open(sfile, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     mirrors = data.get("mirrors") or {}
+    changed = False
     for mid, m in mirrors.items():
+        if not isinstance(m, dict) or not _in_scope(m):
+            continue
+        m_scope = m.get("managed_by") or "admin"
+        m_user = m.get("user") or ""
         url = (m.get("repo_url") or "").lower()
-        matched = []
-        for slug, msgs in by_slug.items():
-            if f"/{slug}.git" in url or url.endswith(f"/{slug}") or f":{slug}.git" in url or url.endswith(f":{slug}"):
-                matched.extend(msgs)
-        m["warnings"] = matched
-        if m.get("status") in ("OK", "WARNING"):
-            m["status"] = "WARNING" if matched else "OK"
+        matched = list(by_mid.get(mid, []))
+        if not matched:
+            for (sc_k, u_k, slug), msgs in by_scoped_slug.items():
+                if sc_k and sc_k != m_scope:
+                    continue
+                if u_k and u_k != m_user:
+                    continue
+                if f"/{slug}.git" in url or url.endswith(f"/{slug}") or f":{slug}.git" in url or url.endswith(f":{slug}"):
+                    matched.extend(msgs)
+        if use_audited and (mid not in audited_mids) and (mid not in by_mid) and (not matched):
+            continue
+        old_w = m.get("warnings") if isinstance(m.get("warnings"), list) else []
+        old_st = m.get("status")
+        new_st = ("WARNING" if matched else "OK") if old_st in ("OK", "WARNING") else old_st
+        if old_w != matched or old_st != new_st:
+            m["warnings"] = matched
+            m["status"] = new_st
+            changed = True
+    if not changed:
+        sys.exit(0)
     tmp_path = os.path.join(state_dir, f".state.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
     try:
@@ -1534,6 +1630,17 @@ with open(lock_path, "a+", encoding="utf-8") as lfh:
         os.close(fd)
     os.replace(tmp_path, sfile)
 PYEOF
+}
+
+_is_ssh_only_repo_url() {
+    local u="$1"
+    [[ "${u,,}" == ssh://* ]] && return 0
+    if [[ "$u" != http://* ]] && [[ "$u" != https://* ]] && [[ "$u" != file://* ]] && [[ "$u" == *@*:* ]]; then
+        if [[ ! "$u" =~ ^git@github\.com: ]]; then
+            return 0
+        fi
+    fi
+    return 1
 }
 
 # Execute network git ONLY as isolated root (never as tenant user, never reading tenant files).
@@ -1569,18 +1676,60 @@ _run_root_git_net() {
         return $?
     fi
 
+    if _is_ssh_only_repo_url "$repo_url"; then
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh" "${GM_CURRENT_PROFILE:-default}"; then
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            git -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false "$@" "$repo_url" 9>&-
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+            return $rc
+        fi
+        GIT_TERMINAL_PROMPT=0 \
+        GIT_SSH_COMMAND="$GIT_NET_SSH" \
+        git -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false "$@" "$repo_url" 9>&-
+        return $?
+    fi
+
+    if [[ "$repo_url" =~ ^git@github\.com:(.+)$ ]]; then
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh" "${GM_CURRENT_PROFILE:-default}"; then
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            git -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false "$@" "$repo_url" 9>&-
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+            return $rc
+        fi
+        if tok=$(_load_scope_token "admin" "" "${GM_CURRENT_PROFILE:-default}"); then
+            auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
+            https_url="https://github.com/${BASH_REMATCH[1]}"
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_SSH_COMMAND=/bin/false \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="$auth_hdr" \
+            git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false "$@" "$https_url" 9>&-
+            return $?
+        fi
+        GIT_TERMINAL_PROMPT=0 \
+        GIT_SSH_COMMAND="$GIT_NET_SSH" \
+        git -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false "$@" "$repo_url" 9>&-
+        return $?
+    fi
+
     if tok=$(_load_scope_token "admin" "" "${GM_CURRENT_PROFILE:-default}"); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         https_url=$(strip_https_userinfo "$repo_url")
-        if [[ "$https_url" =~ ^git@github\.com:(.+)$ ]]; then
-            https_url="https://github.com/${BASH_REMATCH[1]}"
-        fi
         GIT_TERMINAL_PROMPT=0 \
+        GIT_SSH_COMMAND=/bin/false \
         GIT_CONFIG_NOSYSTEM=1 \
         GIT_CONFIG_COUNT=1 \
         GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
         GIT_CONFIG_VALUE_0="$auth_hdr" \
-        git -c http.followRedirects=false "$@" "$https_url" 9>&-
+        git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false "$@" "$https_url" 9>&-
         return $?
     fi
 
@@ -1588,7 +1737,7 @@ _run_root_git_net() {
     if _prepare_admin_vault_ssh_key "$vault_ssh" "${GM_CURRENT_PROFILE:-default}"; then
         GIT_TERMINAL_PROMPT=0 \
         GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
-        git -c http.followRedirects=false "$@" "$repo_url" 9>&-
+        git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always -c http.followRedirects=false "$@" "$repo_url" 9>&-
         rc=$?
         rm -f "$vault_ssh" 2>/dev/null || true
         return $rc
@@ -1596,7 +1745,7 @@ _run_root_git_net() {
 
     GIT_TERMINAL_PROMPT=0 \
     GIT_SSH_COMMAND="$GIT_NET_SSH" \
-    git -c http.followRedirects=false "$@" "$repo_url" 9>&-
+    git -c protocol.allow=never -c protocol.https.allow=always -c protocol.ssh.allow=always -c http.followRedirects=false "$@" "$repo_url" 9>&-
 }
 
 _parse_ls_remote_output() {
@@ -1655,16 +1804,38 @@ resolve_remote_ref() {
             out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
             rc=$?
         fi
+    elif [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+        rc=$?
+    elif _is_ssh_only_repo_url "$repo"; then
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh" "$profile"; then
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+        fi
+    elif [[ "$repo" =~ ^git@github\.com:(.+)$ ]]; then
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh" "$profile"; then
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+        elif tok=$(_load_scope_token "admin" "" "$profile"); then
+            auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
+            effective_repo="https://github.com/${BASH_REMATCH[1]}"
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" git -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
+            rc=$?
+        fi
     elif tok=$(_load_scope_token "admin" "" "$profile"); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         effective_repo=$(strip_https_userinfo "$effective_repo")
-        if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
-            effective_repo="https://github.com/${BASH_REMATCH[1]}"
-        fi
         out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false ls-remote -- "$effective_repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
-        rc=$?
-    elif [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always ls-remote -- "$repo" "refs/heads/$branch" "refs/tags/$branch^{}" "refs/tags/$branch" 9>&- 2>&1)
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
@@ -1694,7 +1865,8 @@ resolve_remote_ref() {
 # exists as a real 0700 <uid>:<gid> directory without following symlinks, since HestiaCP
 # owns /home/<user> as 0751 root:root for SFTP chroot isolation.
 _ensure_user_top_dir() {
-    local user_home="$1"
+    local user_home="${1%/}"
+    [ -z "$user_home" ] && user_home="/"
     local dest_rel="$2"
     local user="$3"
     local target_uid target_gid
@@ -1707,6 +1879,7 @@ import stat
 import sys
 
 user_home, dest_rel, uid_s, gid_s = sys.argv[1:5]
+user_home = user_home.rstrip("/") or "/"
 uid, gid = int(uid_s), int(gid_s)
 
 parts = [p for p in dest_rel.split("/") if p]
@@ -2013,16 +2186,38 @@ sync_zip_archive() {
             out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
             rc=$?
         fi
+    elif [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
+        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.file.allow=always fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+        rc=$?
+    elif _is_ssh_only_repo_url "$repo"; then
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh" "$profile"; then
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+        fi
+    elif [[ "$repo" =~ ^git@github\.com:(.+)$ ]]; then
+        vault_ssh="$STAGE_BASE/ssh.$$.key"
+        if _prepare_admin_vault_ssh_key "$vault_ssh" "$profile"; then
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i $vault_ssh -o BatchMode=yes -o ConnectTimeout=30 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+            rm -f "$vault_ssh" 2>/dev/null || true
+        elif tok=$(_load_scope_token "admin" "" "$profile"); then
+            auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
+            effective_repo="https://github.com/${BASH_REMATCH[1]}"
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+        else
+            out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$GIT_NET_SSH" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.ssh.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
+            rc=$?
+        fi
     elif tok=$(_load_scope_token "admin" "" "$profile"); then
         auth_hdr="Authorization: Basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"
         effective_repo=$(strip_https_userinfo "$effective_repo")
-        if [[ "$effective_repo" =~ ^git@github\.com:(.+)$ ]]; then
-            effective_repo="https://github.com/${BASH_REMATCH[1]}"
-        fi
         out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth_hdr" "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false fetch --no-tags --depth 1 -- "$effective_repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
-        rc=$?
-    elif [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${HESTIA_MIRROR_TEST_MODE:-0}" = "1" ] && [[ "$repo" == file://* ]]; then
-        out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=/bin/false GIT_CONFIG_NOSYSTEM=1 "${t_prefix[@]}" git --git-dir="$stage_git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c protocol.allow=never -c protocol.file.allow=always fetch --no-tags --depth 1 -- "$repo" "+${REMOTE_REF}:refs/mirror/target" 9>&- 2>&1)
         rc=$?
     else
         vault_ssh="$STAGE_BASE/ssh.$$.key"
@@ -2210,7 +2405,7 @@ PYEOF
 audit_github_drift() {
     command -v python3 >/dev/null 2>&1 || return 0
     local scope_arg="${1:-${OPT_SCOPE:-all}}"
-    local check_unmirrored warn_days audit_out line payload drift_lines=""
+    local check_unmirrored warn_days audit_out line payload drift_lines="" audited_mids=""
     local -A seen_warns=()
     check_unmirrored=$(printf '%s' "${AUDIT_UNMIRRORED_ORG_REPOS:-true}" | tr '[:upper:]' '[:lower:]')
     warn_days="${TOKEN_EXPIRY_WARN_DAYS:-14}"
@@ -2222,11 +2417,14 @@ audit_github_drift() {
         local unmirrored_flag="$3"
         local target_profile="${4:-default}"
         local profile_label="${5:-}"
+        local conf_scope="${6:-admin}"
+        local conf_owner="${7:-}"
         [ -f "$cfile" ] || return 0
         [ -n "$tok" ] || return 0
 
-        audit_out=$(python3 - "$cfile" "${GITHUB_API_BASE:-https://api.github.com}" "$unmirrored_flag" "${AUDIT_IGNORE_REPOS:-}" "$warn_days" "$target_profile" "$profile_label" 3<<< "$tok" << 'PYEOF' 9>&-
+        audit_out=$(python3 - "$cfile" "${GITHUB_API_BASE:-https://api.github.com}" "$unmirrored_flag" "${AUDIT_IGNORE_REPOS:-}" "$warn_days" "$target_profile" "$profile_label" "$conf_scope" "$conf_owner" 3<<< "$tok" << 'PYEOF' 9>&-
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -2239,6 +2437,9 @@ import urllib.request
 config_path, api_base, check_unmirrored, ignore_raw, warn_days_raw = sys.argv[1:6]
 target_profile = (sys.argv[6].strip().lower() if len(sys.argv) > 6 and sys.argv[6].strip() else "default")
 profile_label = (sys.argv[7].strip() if len(sys.argv) > 7 else "")
+conf_scope = (sys.argv[8].strip() if len(sys.argv) > 8 and sys.argv[8].strip() else "admin")
+conf_owner = (sys.argv[9].strip() if len(sys.argv) > 9 else "")
+acct_tag = f" [account={profile_label}]" if (profile_label and target_profile != "default") else ""
 with os.fdopen(3, "r", encoding="utf-8") as _tok_fh:
     token = _tok_fh.readline().strip()
 if not token:
@@ -2275,6 +2476,7 @@ slug_re_ssh_url = re.compile(
 
 configured_repos = []
 seen_slugs = set()
+mids_by_key = {}
 
 try:
     with open(config_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -2285,14 +2487,22 @@ try:
             parts = line.split("|")
             if len(parts) < 2:
                 continue
+            row_user = re.sub(r"\s+", "", parts[0])
+            eff_user = conf_owner if conf_scope == "user" else row_user
             repo_url = re.sub(r"\s+", "", parts[1])
+            dest_path = re.sub(r"\s+", "", parts[3]) if len(parts) >= 4 else ""
             row_prof = re.sub(r"\s+", "", parts[7]).lower() if len(parts) >= 8 and re.sub(r"\s+", "", parts[7]) else "default"
+            mid = ""
+            if eff_user and dest_path:
+                mid = hashlib.sha256(f"{conf_scope}|{eff_user}|{dest_path}".encode("utf-8")).hexdigest()[:12]
             m = (
                 slug_re_https.match(repo_url)
                 or slug_re_ssh.match(repo_url)
                 or slug_re_ssh_url.match(repo_url)
             )
             if not m:
+                if row_prof == target_profile and mid:
+                    print(f"AUDITED|{mid}")
                 continue
             owner, repo = m.group(1), m.group(2)
             key = f"{owner}/{repo}".lower()
@@ -2300,6 +2510,8 @@ try:
             if row_prof == target_profile:
                 if (owner, repo) not in configured_repos and key not in {f"{o}/{r}".lower() for o, r in configured_repos}:
                     configured_repos.append((owner, repo))
+                if mid:
+                    mids_by_key.setdefault(key, []).append((mid, eff_user))
 except OSError as exc:
     print(f"INFO|Could not read {config_path} for GitHub drift audit: {exc}")
     sys.exit(0)
@@ -2375,7 +2587,6 @@ def check_token_expiry(exp_raw):
         except ValueError:
             return
     now_utc = datetime.datetime.now(datetime.timezone.utc)
-    acct_tag = f" [account={profile_label}]" if (profile_label and target_profile != "default") else ""
     if exp_dt <= now_utc:
         print(f"WARN|GitHub PAT{acct_tag} has expired ({exp_raw})")
     else:
@@ -2387,7 +2598,6 @@ if not configured_repos:
     try:
         st_u, _, _ = api_get("/user")
         if st_u == 401:
-            acct_tag = f" [account={profile_label}]" if (profile_label and target_profile != "default") else ""
             print(f"WARN|GitHub API authentication failed{acct_tag} (HTTP 401): check or renew token")
     except Exception as exc:
         print(f"INFO|GitHub API token check skipped: {exc}")
@@ -2400,9 +2610,20 @@ orgs = []
 seen_orgs = set()
 aborted = False
 
+def _emit_drift(key, slug, msg):
+    entries = mids_by_key.get(key, [])
+    if entries:
+        for mid_e, user_e in entries:
+            print("DRIFT|" + json.dumps({"mirror_id": mid_e, "scope": conf_scope, "user": user_e, "slug": slug, "msg": msg}))
+    else:
+        print("DRIFT|" + json.dumps({"scope": conf_scope, "user": conf_owner, "slug": slug, "msg": msg}))
+
 for owner, repo in configured_repos:
     slug = f"{owner}/{repo}"
+    key = slug.lower()
     if slug.lower() in ignore_set or repo.lower() in ignore_set:
+        for mid_e, _ in mids_by_key.get(key, []):
+            print(f"AUDITED|{mid_e}")
         continue
     q_owner = urllib.parse.quote(owner, safe="")
     q_repo = urllib.parse.quote(repo, safe="")
@@ -2413,7 +2634,7 @@ for owner, repo in configured_repos:
         continue
 
     if status == 401:
-        print("WARN|GitHub API authentication failed (HTTP 401): check or renew token")
+        print(f"WARN|GitHub API authentication failed{acct_tag} (HTTP 401): check or renew token")
         aborted = True
         break
     if status == 403 and err_headers and err_headers.get("X-RateLimit-Remaining") == "0":
@@ -2423,12 +2644,16 @@ for owner, repo in configured_repos:
     if status in (403, 404):
         msg = f"GitHub API cannot access '{slug}' (HTTP {status}): verify repository name or PAT permissions"
         print(f"WARN|{msg}")
-        print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
+        for mid_e, _ in mids_by_key.get(key, []):
+            print(f"AUDITED|{mid_e}")
+        _emit_drift(key, slug, msg)
         continue
     if status != 200 or not isinstance(data, dict):
         print(f"INFO|GitHub API returned HTTP {status} for '{slug}'")
         continue
 
+    for mid_e, _ in mids_by_key.get(key, []):
+        print(f"AUDITED|{mid_e}")
     full_name = data.get("full_name") or slug
     resolved_slugs.add(full_name.lower())
     repo_id_raw = data.get("id")
@@ -2439,15 +2664,15 @@ for owner, repo in configured_repos:
     if not repo_ignored and full_name.lower() != slug.lower():
         msg = f"Renamed or transferred: configured '{slug}' now resolves to '{full_name}'"
         print(f"WARN|{msg}")
-        print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
+        _emit_drift(key, slug, msg)
     if not repo_ignored and data.get("archived") is True:
         msg = f"Archived repository: '{slug}' is archived on GitHub"
         print(f"WARN|{msg}")
-        print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
+        _emit_drift(key, slug, msg)
     if not repo_ignored and data.get("disabled") is True:
         msg = f"Disabled repository: '{slug}' is disabled on GitHub"
         print(f"WARN|{msg}")
-        print("DRIFT|" + json.dumps({"slug": slug, "msg": msg}))
+        _emit_drift(key, slug, msg)
 
     owner_obj = data.get("owner") or {}
     if owner_obj.get("type") == "Organization":
@@ -2466,7 +2691,7 @@ if not aborted and check_unmirrored == "true" and orgs:
                 print(f"INFO|GitHub API org listing skipped for '{org}': {exc}")
                 break
             if status == 401:
-                print("WARN|GitHub API authentication failed (HTTP 401): check or renew token")
+                print(f"WARN|GitHub API authentication failed{acct_tag} (HTTP 401): check or renew token")
                 aborted = True
                 break
             if status == 403 and err_headers and err_headers.get("X-RateLimit-Remaining") == "0":
@@ -2520,6 +2745,9 @@ PYEOF
                 DRIFT\|*)
                     drift_lines="${drift_lines}${line#DRIFT|}"$'\n'
                     ;;
+                AUDITED\|*)
+                    audited_mids="${audited_mids}${line#AUDITED|}"$'\n'
+                    ;;
                 INFO\|*)
                     log "INFO: ${line#INFO|}"
                     ;;
@@ -2553,11 +2781,11 @@ PYEOF
             [ -z "$prof" ] && continue
             if tok=$(_load_scope_token "admin" "" "$prof"); then
                 ran_any="true"
-                _run_drift_for_conf "$CONFIG_FILE" "$tok" "$check_unmirrored" "$prof" "$plabel"
+                _run_drift_for_conf "$CONFIG_FILE" "$tok" "$check_unmirrored" "$prof" "$plabel" "admin" ""
             fi
         done < <(_list_scope_pat_profiles "admin" "")
         if [ "$ran_any" = "false" ] && tok=$(_load_scope_token "admin" "" "default"); then
-            _run_drift_for_conf "$CONFIG_FILE" "$tok" "$check_unmirrored" "default" ""
+            _run_drift_for_conf "$CONFIG_FILE" "$tok" "$check_unmirrored" "default" "" "admin" ""
         fi
     fi
 
@@ -2577,18 +2805,18 @@ PYEOF
                     [ -z "$prof" ] && continue
                     if utok=$(_load_scope_token "user" "$uname" "$prof"); then
                         u_ran="true"
-                        _run_drift_for_conf "$uconf" "$utok" "false" "$prof" "$plabel"
+                        _run_drift_for_conf "$uconf" "$utok" "false" "$prof" "$plabel" "user" "$uname"
                     fi
                 done < <(_list_scope_pat_profiles "user" "$uname")
                 if [ "$u_ran" = "false" ] && utok=$(_load_scope_token "user" "$uname" "default"); then
-                    _run_drift_for_conf "$uconf" "$utok" "false" "default" ""
+                    _run_drift_for_conf "$uconf" "$utok" "false" "default" "" "user" "$uname"
                 fi
             done
         fi
     fi
 
-    if [ -n "$drift_lines" ] && declare -F _state_record_drift >/dev/null 2>&1; then
-        _state_record_drift "$drift_lines" || true
+    if declare -F _state_record_drift >/dev/null 2>&1; then
+        _state_record_drift "$drift_lines" "$scope_arg" "$audited_mids" "1" || true
     fi
     return 0
 }
@@ -2938,6 +3166,8 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
     fi
 
     log "$log_prefix Processing $safe_repo for user $user (Mode: $retention_mode, Schedule: $eff_schedule)..."
+    CURRENT_SYNC_PRE_STATUS=$(_state_get_status "$mirror_id")
+    CURRENT_SYNC_MIRROR_ID="$mirror_id"
     _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "SYNCING" "" "" "" "0" "0" ""
     start_ts=$(date +%s)
     error_msg=""
@@ -3073,6 +3303,8 @@ for entry in "${MIRROR_ENTRIES[@]}"; do
             _state_update_mirror "$mirror_id" "$scope" "$user" "$safe_repo" "$branch" "$dest_path" "$retention_mode" "$retention_count" "$raw_schedule" "$eff_schedule" "ERROR" "" "" "" "0" "$dur_sec" "$error_msg"
         fi
     fi
+    CURRENT_SYNC_MIRROR_ID=""
+    CURRENT_SYNC_PRE_STATUS=""
 
 done
 
@@ -3082,9 +3314,16 @@ if [ "$OPT_SCHEDULED_ONLY" = "true" ] && [ "$RAN_COUNT" -eq 0 ]; then
     exit 0
 fi
 
+_is_nonadmin_sync_mine="false"
+if [[ "$OPT_SCOPE" == user:* ]] && [ -z "$OPT_MIRROR_ID" ] && [ -n "$OPT_NOTIFY_USER" ] && [ "$OPT_NOTIFY_USER" = "${OPT_SCOPE#user:}" ] && [ "$OPT_NOTIFY_USER" != "admin" ]; then
+    if ! grep -q "^ROLE='admin'" "${HESTIA:-/usr/local/hestia}/data/users/${OPT_NOTIFY_USER}/user.conf" 2>/dev/null; then
+        _is_nonadmin_sync_mine="true"
+    fi
+fi
+
 [[ "$TOKEN_EXPIRY_WARN_DAYS" =~ ^[0-9]+$ ]] || TOKEN_EXPIRY_WARN_DAYS=14
 GITHUB_API_AUDIT_LOWER=$(printf '%s' "$GITHUB_API_AUDIT" | tr '[:upper:]' '[:lower:]')
-if [ "$GITHUB_API_AUDIT_LOWER" = "true" ] && [ -z "$OPT_MIRROR_ID" ]; then
+if [ "$GITHUB_API_AUDIT_LOWER" = "true" ] && [ -z "$OPT_MIRROR_ID" ] && [ "$_is_nonadmin_sync_mine" != "true" ]; then
     audit_github_drift "$OPT_SCOPE" || true
 fi
 
@@ -3126,8 +3365,8 @@ if [ "$OPT_SCHEDULED_ONLY" = "true" ] && [ -z "$OPT_NOTIFY_USER" ] && [ "$OPT_FO
     fi
 fi
 
-# Send email report (skip email on single-mirror manual UI triggers unless failed, or during cooldown)
-if [ "$ALERT_COOLDOWN_SUPPRESSED" != "true" ] && [ -n "$ADMIN_EMAIL" ] && { [ -z "$OPT_MIRROR_ID" ] || [ "$FINAL_STATUS" = "FAILED" ]; }; then
+# Send email report (skip email on single-mirror manual UI triggers unless failed, on non-admin Sync Mine, or during cooldown)
+if [ "$ALERT_COOLDOWN_SUPPRESSED" != "true" ] && [ -n "$ADMIN_EMAIL" ] && [ "$_is_nonadmin_sync_mine" != "true" ] && { [ -z "$OPT_MIRROR_ID" ] || [ "$FINAL_STATUS" = "FAILED" ]; }; then
     NOTIFY_ON_SUCCESS_LOWER=$(printf '%s' "$NOTIFY_ON_SUCCESS" | tr '[:upper:]' '[:lower:]')
     NOTIFY_ON_WARNINGS_LOWER=$(printf '%s' "$NOTIFY_ON_WARNINGS" | tr '[:upper:]' '[:lower:]')
 

@@ -27,6 +27,8 @@ LOG_FILE="$5"
 BACKUP_TYPE=$(printf '%s' "${6:-classic}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')
 [ "$BACKUP_TYPE" = "restic" ] || BACKUP_TYPE="classic"
 
+[ "${RESTIC_SUPPRESS_NATIVE_EMAIL:-0}" = "1" ] && [ "$BACKUP_TYPE" = "restic" ] && exit 0
+
 if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     SENDMAIL_BIN="/usr/sbin/sendmail"
 else

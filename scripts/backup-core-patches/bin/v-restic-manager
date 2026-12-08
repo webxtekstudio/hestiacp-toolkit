@@ -902,7 +902,13 @@ do_export_tar() {
     local bkp_line="BACKUP='$archive_name' TYPE='local' SIZE='$size_mib' WEB='$b_web' DNS='$b_dns' MAIL='$b_mail' DB='$b_db' CRON='$b_cron' UDIR='$udir_csv' RUNTIME='$b_runtime' TIME='$b_time' DATE='$b_date'"
     printf '%s\n' "$bkp_line" > "$bkp_stage/backup.conf"
 
-    mkdir -p "$(dirname "$output_tar")"
+    local out_dir
+    mkdir -p -- "$(dirname -- "$output_tar")"
+    out_dir="$(cd -- "$(dirname -- "$output_tar")" && pwd)" || {
+        echo "ERROR: Unable to resolve output directory for $output_tar." >&2
+        exit 1
+    }
+    output_tar="${out_dir%/}/$(basename -- "$output_tar")"
     EXPORT_OUTPUT_TEMP="$(umask 077 && mktemp "${output_tar}.part.XXXXXX")" || {
         echo "ERROR: Unable to create temporary export beside $output_tar." >&2
         exit 1

@@ -108,7 +108,7 @@ print_banner() {
     echo -e "${GRAY} Date: $(date)${NC}"
     if [ -f /etc/os-release ]; then
         source /etc/os-release
-        echo -e "${GRAY} OS: ${PRETTY_NAME}${NC}"
+        echo -e "${GRAY} OS: ${PRETTY_NAME:-${ID:-Unknown}}${NC}"
     fi
     if [ -f /usr/local/hestia/conf/hestia.conf ]; then
         local hv
@@ -198,17 +198,44 @@ json_escape() {
     s="${s//$'\n'/\\n}"
     s="${s//$'\r'/\\r}"
     s="${s//$'\t'/\\t}"
+    s="${s//$'\b'/\\b}"
+    s="${s//$'\f'/\\f}"
+    if [[ "$s" =~ [[:cntrl:]] ]]; then
+        local out="" i ch code
+        for (( i = 0; i < ${#s}; i++ )); do
+            ch="${s:i:1}"
+            printf -v code '%d' "'$ch" 2>/dev/null || code=32
+            if [ "$code" -lt 32 ]; then
+                printf -v ch '\\u%04x' "$code"
+            fi
+            out+="$ch"
+        done
+        s="$out"
+    fi
+    printf '%s' "$s"
+}
+
+sanitize_raw_field() {
+    local s="$1"
+    s="${s//$'\t'/ }"
+    s="${s//$'\r'/ }"
+    s="${s//$'\n'/ }"
+    s="${s//|/¦}"
     printf '%s' "$s"
 }
 
 json_add() {
     local id="$1" severity="$2" message="$3" points="$4"
-    local escaped_msg
+    local escaped_msg escaped_section
     escaped_msg=$(json_escape "$message")
-    local escaped_section
     escaped_section=$(json_escape "$CURRENT_SECTION")
     JSON_RESULTS+=("{\"id\":\"$id\",\"section\":\"$escaped_section\",\"severity\":\"$severity\",\"message\":\"$escaped_msg\",\"points\":$points}")
-    RAW_RESULTS+=("${id}	${CURRENT_SECTION}	${severity}	${message}	${points}")
+    local raw_id raw_sec raw_sev raw_msg
+    raw_id=$(sanitize_raw_field "$id")
+    raw_sec=$(sanitize_raw_field "$CURRENT_SECTION")
+    raw_sev=$(sanitize_raw_field "$severity")
+    raw_msg=$(sanitize_raw_field "$message")
+    RAW_RESULTS+=("${raw_id}	${raw_sec}	${raw_sev}	${raw_msg}	${points}")
 }
 
 get_grade() {
@@ -323,6 +350,10 @@ send_email_report() {
         fi
     fi
     target_email=$(printf '%s' "$target_email" | tr -d '\r\n')
+    if [ -z "$target_email" ] || [[ "$target_email" == -* ]]; then
+        echo -e " ${RED}[FAIL] Invalid recipient email address.${NC}"
+        return 1
+    fi
 
     local raw_hostname
     raw_hostname=$(hostname -f 2>/dev/null || echo "Server")
@@ -475,7 +506,7 @@ EOFPHP
         cat "$temp_html" | "$SENDMAIL" -s "$subject" "$target_email" "yes" 2>/dev/null
         mail_rc=$?
     else
-        { echo "Subject: $subject"; echo "Content-Type: text/html; charset=UTF-8"; echo ""; cat "$temp_html"; } | /usr/sbin/sendmail "$target_email" 2>/dev/null
+        { echo "Subject: $subject"; echo "Content-Type: text/html; charset=UTF-8"; echo ""; cat "$temp_html"; } | /usr/sbin/sendmail -i -- "$target_email" 2>/dev/null
         mail_rc=$?
     fi
     
@@ -491,12 +522,15 @@ EOFPHP
 
 write_json_report() {
     local outfile="$1"
+    local esc_date esc_host
+    esc_date=$(json_escape "$(date -Iseconds)")
+    esc_host=$(json_escape "$(hostname)")
     {
         echo "{"
         echo "  \"tool\": \"v-security-audit\","
         echo "  \"version\": \"${TOOL_VERSION}\","
-        echo "  \"date\": \"$(date -Iseconds)\","
-        echo "  \"hostname\": \"$(hostname)\","
+        echo "  \"date\": \"${esc_date}\","
+        echo "  \"hostname\": \"${esc_host}\","
         echo "  \"score\": $SCORE,"
         echo "  \"grade\": \"$(get_grade $SCORE)\","
         echo "  \"summary\": {"
@@ -550,6 +584,9 @@ write_html_report() {
     local grade=$(get_grade $SCORE)
     if [ "$grade" = "C" ] || [ "$grade" = "D" ]; then grade_color="#f59e0b"; fi
     if [ "$grade" = "F" ]; then grade_color="#ef4444"; fi
+    local esc_host esc_date
+    esc_host=$(html_escape "$(hostname)")
+    esc_date=$(html_escape "$(date)")
 
     {
         cat <<EOF
@@ -558,7 +595,7 @@ write_html_report() {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Security Audit - $(hostname)</title>
+    <title>Security Audit - ${esc_host}</title>
     <style>
         :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --border: #334155; }
         body { font-family: -apple-system, system-ui, sans-serif; background: var(--bg); color: var(--text); padding: 2rem; margin: 0; line-height: 1.6; }
@@ -590,7 +627,7 @@ write_html_report() {
         <header>
             <div>
                 <h1>Security Audit Report</h1>
-                <p style="color: var(--muted); margin: 0.5rem 0 0 0;">Generated on $(date) | Target: <strong>$(hostname)</strong></p>
+                <p style="color: var(--muted); margin: 0.5rem 0 0 0;">Generated on ${esc_date} | Target: <strong>${esc_host}</strong></p>
             </div>
             <div class="score-box">
                 <div class="score-value">${SCORE}/100</div>
@@ -664,7 +701,7 @@ hestia_domain_list() {
     local hestia_root="${HESTIA:-/usr/local/hestia}"
     local web_conf="${hestia_root}/data/users/${user}/web.conf"
     if [ -f "$web_conf" ]; then
-        grep "^DOMAIN=" "$web_conf" | cut -d"'" -f2
+        grep "^DOMAIN=" "$web_conf" 2>/dev/null | grep -v "SUSPENDED='yes'" | cut -d"'" -f2 || true
     fi
 }
 
@@ -699,6 +736,8 @@ parse_sshd_config() {
 
 is_more_permissive_than() {
     local current="$1" target="$2"
+    [[ "$current" =~ ^[0-7]{3,4}$ ]] || return 1
+    [[ "$target" =~ ^[0-7]{3,4}$ ]] || return 1
     local cu=$((8#$current)) tu=$((8#$target))
     [ $((cu & ~tu)) -ne 0 ]
 }

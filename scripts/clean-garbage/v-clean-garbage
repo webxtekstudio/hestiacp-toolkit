@@ -152,9 +152,9 @@ _send_fatal_email_garbage() {
     local body="Script v-clean-garbage terminated unexpectedly.\nExit code: $exit_code at line $line.\nCheck system logs for details."
     local SENDMAIL="$HESTIA/web/inc/mail-wrapper.php"
     if [ -f "$SENDMAIL" ]; then
-        echo "$body" | "$SENDMAIL" -s "$subject" "$ADMIN_EMAIL" 2>/dev/null
+        echo "$body" | "$SENDMAIL" -s "$subject" "$ADMIN_EMAIL" 9>&- 2>/dev/null
     else
-        { echo "Subject: $subject"; echo; echo "$body"; } | /usr/sbin/sendmail "$ADMIN_EMAIL" 2>/dev/null
+        { echo "Subject: $subject"; echo; echo "$body"; } | /usr/sbin/sendmail "$ADMIN_EMAIL" 9>&- 2>/dev/null
     fi
 }
 trap '_send_fatal_email_garbage "$?" "$LINENO"' INT TERM ABRT
@@ -285,31 +285,43 @@ clean_rotated_logs() {
     local before_kb=$(measure_cleanup "$log_dir")
     before_kb=${before_kb:-0}
     
-    local truncated_size_kb=0
-    while IFS= read -r -d '' logfile; do
-        if [ -f "$logfile" ]; then
-            local log_size=$(stat -c%s "$logfile" 2>/dev/null || echo 0)
-            if [ -n "$log_size" ] && [ "$log_size" -gt 104857600 ] 2>/dev/null; then
-                if ! lsof "$logfile" >/dev/null 2>&1; then
-                    local log_size_kb=$((log_size / 1024))
-                    truncated_size_kb=$((truncated_size_kb + log_size_kb))
+    local has_open_check=false
+    local use_lsof=false
+    local use_fuser=false
+    if command -v lsof >/dev/null 2>&1; then
+        has_open_check=true
+        use_lsof=true
+    elif command -v fuser >/dev/null 2>&1; then
+        has_open_check=true
+        use_fuser=true
+    fi
+
+    if [ "$has_open_check" = true ]; then
+        while IFS= read -r -d '' logfile; do
+            if [ -f "$logfile" ] && [ ! -L "$logfile" ]; then
+                local in_use=false
+                if [ "$use_lsof" = true ] && lsof "$logfile" >/dev/null 2>&1; then
+                    in_use=true
+                elif [ "$use_fuser" = true ] && fuser "$logfile" >/dev/null 2>&1; then
+                    in_use=true
+                fi
+                if [ "$in_use" = false ]; then
+                    local log_size=$(stat -c%s "$logfile" 2>/dev/null || echo 0)
+                    if [ -n "$log_size" ] && [ "$log_size" -gt 104857600 ] 2>/dev/null; then
+                        truncate -s 0 "$logfile" 2>/dev/null || true
+                    fi
                 fi
             fi
-        fi
-    done < <(find "$log_dir" -maxdepth 1 -type f -name "*.log" -size +100M -print0 2>/dev/null)
-    
+        done < <(find "$log_dir" -maxdepth 1 -type f -name "*.log" -size +100M -print0 2>/dev/null)
+    fi
+
     find "$log_dir" -maxdepth 1 -type f \( -name "*.log.[0-9]*" -o -name "*.log.*.gz" -o -name "*.[0-9].gz" \) -mtime +${days} -delete 2>/dev/null
-    find "$log_dir" -maxdepth 1 -type f -name "*.log" -size +100M ! -exec lsof {} \; -exec truncate -s 0 {} \; 2>/dev/null
-    
+
     local after_kb=$(measure_cleanup "$log_dir")
     after_kb=${after_kb:-0}
-    
+
     if [ "$before_kb" -gt "$after_kb" ] 2>/dev/null; then
         cleaned_kb=$((before_kb - after_kb))
-    fi
-    
-    if [ "$truncated_size_kb" -gt 0 ] 2>/dev/null; then
-        cleaned_kb=$((cleaned_kb + truncated_size_kb))
     fi
     
     echo "${cleaned_kb:-0}"
@@ -391,7 +403,7 @@ if [ "$CLEAN_APT_CACHE" = "TRUE" ] || [ "$CLEAN_APT_CACHE" = "true" ]; then
             [ -n "$dir_size" ] && before_kb=$((before_kb + dir_size))
         fi
     done
-    if apt-get clean >/dev/null 2>&1; then
+    if apt-get clean 9>&- >/dev/null 2>&1; then
         after_kb=0
         for dir in $apt_cache_dirs; do
             if [ -d "$dir" ]; then
@@ -419,7 +431,7 @@ if [ "$CLEAN_OLD_KERNELS" = "TRUE" ] || [ "$CLEAN_OLD_KERNELS" = "true" ]; then
     echo -n "[$(date)] : Old kernel packages... "
     before_kb=$(measure_cleanup /boot)
     kernel_pkgs=$(dpkg -l | grep -E '^ii.*linux-(image|headers)-[0-9]' | awk '{print $2}' | wc -l)
-    if DEBIAN_FRONTEND=noninteractive apt-get autoremove -y >/dev/null 2>&1; then
+    if DEBIAN_FRONTEND=noninteractive apt-get autoremove -y 9>&- >/dev/null 2>&1; then
         after_kb=$(measure_cleanup /boot)
         cleaned_kb=$((before_kb - after_kb))
         [ "$cleaned_kb" -lt 0 ] && cleaned_kb=0
@@ -958,11 +970,21 @@ MAIL_QUEUE_RETENTION_DAYS=$(convert_retention_to_days "$MAIL_QUEUE_RETENTION")
 SPAM_MAIL_RETENTION_DAYS=$(convert_retention_to_days "$SPAM_MAIL_RETENTION")
 
 if [ "$CLEAN_MAIL_QUEUE" = "TRUE" ] || [ "$CLEAN_MAIL_QUEUE" = "true" ]; then
+    [[ "$MAIL_QUEUE_RETENTION_DAYS" =~ ^[0-9]+$ ]] || MAIL_QUEUE_RETENTION_DAYS=1825
     echo -n "[$(date)] : Mail queue frozen/old (>${MAIL_QUEUE_RETENTION_DAYS}d)... "
     if command -v exim >/dev/null 2>&1; then
-        frozen_count=$(exim -bpr 2>/dev/null | grep frozen | wc -l)
-        if [ "$frozen_count" -gt 0 ]; then
-            exim -bpr 2>/dev/null | grep frozen | awk '{print $3}' | xargs -r exim -Mrm 2>/dev/null
+        frozen_ids=$(exim -bpr 2>/dev/null | awk -v max_days="$MAIL_QUEUE_RETENTION_DAYS" '
+            /\*\*\* frozen \*\*\*[[:space:]]*$/ {
+                age = $1; days = 0
+                if (age ~ /^[0-9]+d$/) days = substr(age, 1, length(age)-1) + 0
+                else if (age ~ /^[0-9]+w$/) days = (substr(age, 1, length(age)-1) + 0) * 7
+                else if (age ~ /^[0-9]+y$/) days = (substr(age, 1, length(age)-1) + 0) * 365
+                if (days > max_days && $3 ~ /^[A-Za-z0-9-]+$/) print $3
+            }')
+        frozen_count=0
+        if [ -n "$frozen_ids" ]; then
+            frozen_count=$(printf '%s\n' "$frozen_ids" | wc -l)
+            printf '%s\n' "$frozen_ids" | xargs -r exim -Mrm >/dev/null 2>&1 || true
         fi
         find /var/spool/exim4/input -type f -mtime +${MAIL_QUEUE_RETENTION_DAYS} -delete 2>/dev/null
         find /var/spool/exim4/msglog -type f -mtime +${MAIL_QUEUE_RETENTION_DAYS} -delete 2>/dev/null
@@ -1317,7 +1339,7 @@ send_html_email() {
     [ ! -f "$SENDMAIL" ] && SENDMAIL="/usr/local/hestia/web/inc/mail-wrapper.php"
     
     if [ -f "$SENDMAIL" ]; then
-        cat "$temp_html" | "$SENDMAIL" -s "$subject" "$admin_email" "yes" 2>/dev/null
+        cat "$temp_html" | "$SENDMAIL" -s "$subject" "$admin_email" "yes" 9>&- 2>/dev/null
     else
         (
             echo "Subject: $subject"
@@ -1325,7 +1347,7 @@ send_html_email() {
             echo "Content-Type: text/html; charset=UTF-8"
             echo
             cat "$temp_html"
-        ) | /usr/sbin/sendmail "$admin_email" 2>/dev/null
+        ) | /usr/sbin/sendmail "$admin_email" 9>&- 2>/dev/null
     fi
     
     rm -f "$temp_html" 2>/dev/null

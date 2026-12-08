@@ -714,19 +714,21 @@ if [ "$TAR_SCHEDULE_ACTION" != "keep" ] && \
     if [ "$cron_write_ok" = true ] && [ -f "$HESTIA/conf/restic.conf" ] && \
        grep -q "^BACKUP_INCREMENTAL='yes'" "$HESTIA_CONF" 2>/dev/null && \
        cron_has_active_restic_daily; then
-        tar_cron_match_re='^10 05 \* \* \*.*v-backup-users'
-        tar_cron_sub_re='s|^10 05 \* \* \*\(.*v-backup-users\)|30 03 1 * *\1|'
+        tar_cron_match_re='^10 05 \* \* \*[[:space:]]+.*v-backup-users([[:space:]]|$)'
+        tar_cron_sub_re='s|^10 05 \* \* \*\([[:space:]]\+.*v-backup-users\([[:space:]].*\)\?$\)|30 03 1 * *\1|'
         if [ "$TAR_SCHEDULE_ACTION" = "monthly" ]; then
-            tar_cron_match_re='v-backup-users'
-            tar_cron_sub_re='s|^[0-9*]\+ [0-9*]\+ [0-9*]\+ [0-9*]\+ [0-9*]\+\(.*v-backup-users\)|30 03 1 * *\1|'
+            tar_cron_match_re='^[[:space:]]*([0-9*/,-]+[[:space:]]+){5}.*v-backup-users([[:space:]]|$)'
+            tar_cron_sub_re='s|^[[:space:]]*[0-9*/,-]\+[[:space:]]\+[0-9*/,-]\+[[:space:]]\+[0-9*/,-]\+[[:space:]]\+[0-9*/,-]\+[[:space:]]\+[0-9*/,-]\+\([[:space:]]\+.*v-backup-users\([[:space:]].*\)\?$\)|30 03 1 * *\1|'
         fi
         if [ -f "$HESTIAWEB_CRONTAB" ] && [ ! -L "$HESTIAWEB_CRONTAB" ] && grep -qE "$tar_cron_match_re" "$HESTIAWEB_CRONTAB" 2>/dev/null; then
-            if sed -i "$tar_cron_sub_re" "$HESTIAWEB_CRONTAB"; then
+            if sed -i "$tar_cron_sub_re" "$HESTIAWEB_CRONTAB" && grep -qE '^30 03 1 \* \*[[:space:]]+.*v-backup-users([[:space:]]|$)' "$HESTIAWEB_CRONTAB" 2>/dev/null; then
                 echo "  -> [OK] Updated v-backup-users to Monthly Hybrid schedule (30 03 1 * *)"
             else
                 echo "  -> [WARN] Failed to update $HESTIAWEB_CRONTAB" >&2
                 INSTALL_ERRORS=$((INSTALL_ERRORS + 1))
             fi
+        elif [ "$TAR_SCHEDULE_ACTION" = "monthly" ]; then
+            echo "  -> [INFO] No active uncommented v-backup-users cron line matched in $HESTIAWEB_CRONTAB; kept existing schedule."
         fi
     elif [ "$TAR_SCHEDULE_ACTION" = "monthly" ]; then
         echo "  -> [INFO] Kept existing .tar backup schedule because daily Restic cron is not active."

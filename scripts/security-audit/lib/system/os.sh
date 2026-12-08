@@ -6,13 +6,16 @@ check_os() {
 
     if [ -f /etc/os-release ]; then
         source /etc/os-release
-        case "$ID-$VERSION_ID" in
+        local os_id="${ID:-unknown}"
+        local os_ver="${VERSION_ID:-}"
+        local os_pretty="${PRETTY_NAME:-${os_id} ${os_ver}}"
+        case "${os_id}-${os_ver}" in
             debian-11*|debian-12*)
-                result_pass "S01" "Supported OS: ${PRETTY_NAME}" ;;
+                result_pass "S01" "Supported OS: ${os_pretty}" ;;
             ubuntu-20*|ubuntu-22*|ubuntu-24*)
-                result_pass "S01" "Supported OS: ${PRETTY_NAME}" ;;
+                result_pass "S01" "Supported OS: ${os_pretty}" ;;
             *)
-                result_warn "S01" "Untested OS: ${PRETTY_NAME} — results may be inaccurate" ;;
+                result_warn "S01" "Untested OS: ${os_pretty} — results may be inaccurate" ;;
         esac
     else
         result_warn "S01" "Cannot determine OS version (/etc/os-release missing)"

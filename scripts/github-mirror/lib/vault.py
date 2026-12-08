@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import fcntl
 import hashlib
 import hmac
 import json
@@ -125,51 +126,7 @@ def _check_file_ownership_and_mode(path: str, allowed_modes: tuple[int, ...] = (
         raise VaultError(f"Unsafe permissions ({oct(mode)}) on vault file: {path}")
 
 
-def ensure_master_key(
-    master_key_file: str = DEFAULT_MASTER_KEY_FILE,
-    vault_dir: str = DEFAULT_VAULT_DIR,
-) -> bytes:
-    """Return the 32-byte vault master key, creating it atomically if absent."""
-    _check_safe_path_no_symlink(master_key_file)
-    key_parent = os.path.dirname(master_key_file)
-    if key_parent:
-        _ensure_secure_dir(key_parent)
-    _ensure_secure_dir(vault_dir)
-
-    if os.path.exists(master_key_file):
-        _check_file_ownership_and_mode(master_key_file, (0o400, 0o600))
-        with open(master_key_file, "rb") as fh:
-            raw = fh.read().strip()
-        try:
-            key = base64.b64decode(raw, validate=True)
-        except Exception as exc:
-            raise VaultError(f"Corrupt vault master key format: {exc}") from exc
-        if len(key) < 32:
-            raise VaultError("Vault master key length is insufficient (< 32 bytes)")
-        return key
-
-    key = secrets.token_bytes(32)
-    encoded = base64.b64encode(key) + b"\n"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(master_key_file, flags, 0o400)
-    except FileExistsError:
-        return ensure_master_key(master_key_file=master_key_file, vault_dir=vault_dir)
-    try:
-        os.write(fd, encoded)
-        if os.geteuid() == 0:
-            os.fchown(fd, 0, 0)
-        os.fchmod(fd, 0o400)
-    finally:
-        os.close(fd)
-    return key
-
-
-def _read_existing_master_key(master_key_file: str = DEFAULT_MASTER_KEY_FILE) -> bytes | None:
-    if not os.path.exists(master_key_file):
-        return None
+def _read_master_key_checked(master_key_file: str) -> bytes:
     _check_file_ownership_and_mode(master_key_file, (0o400, 0o600))
     with open(master_key_file, "rb") as fh:
         raw = fh.read().strip()
@@ -180,6 +137,81 @@ def _read_existing_master_key(master_key_file: str = DEFAULT_MASTER_KEY_FILE) ->
     if len(key) < 32:
         raise VaultError("Vault master key length is insufficient (< 32 bytes)")
     return key
+
+
+def ensure_master_key(
+    master_key_file: str = DEFAULT_MASTER_KEY_FILE,
+    vault_dir: str = DEFAULT_VAULT_DIR,
+) -> bytes:
+    """Return the 32-byte vault master key, creating it atomically under a lock if absent."""
+    _check_safe_path_no_symlink(master_key_file)
+    key_parent = os.path.dirname(master_key_file)
+    if key_parent:
+        _ensure_secure_dir(key_parent)
+    _ensure_secure_dir(vault_dir)
+
+    if os.path.exists(master_key_file):
+        return _read_master_key_checked(master_key_file)
+
+    lock_dir = key_parent or vault_dir or "."
+    lock_path = os.path.join(lock_dir, ".master_key.lock")
+    _check_safe_path_no_symlink(lock_path)
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        if os.path.exists(master_key_file):
+            return _read_master_key_checked(master_key_file)
+
+        key = secrets.token_bytes(32)
+        encoded = base64.b64encode(key) + b"\n"
+        tmp_name = f".{os.path.basename(master_key_file)}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        tmp_path = os.path.join(lock_dir, tmp_name)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            os.write(fd, encoded)
+            os.fsync(fd)
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o400)
+        except BaseException:
+            os.close(fd)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+
+        try:
+            os.link(tmp_path, master_key_file)
+        except FileExistsError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return _read_master_key_checked(master_key_file)
+        except OSError:
+            if os.path.exists(master_key_file):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                return _read_master_key_checked(master_key_file)
+            os.replace(tmp_path, master_key_file)
+        else:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return key
+
+
+def _read_existing_master_key(master_key_file: str = DEFAULT_MASTER_KEY_FILE) -> bytes | None:
+    if not os.path.exists(master_key_file):
+        return None
+    return _read_master_key_checked(master_key_file)
 
 
 def _derive_slot_keys(master_key: bytes, slot_name: str) -> tuple[str, bytes]:

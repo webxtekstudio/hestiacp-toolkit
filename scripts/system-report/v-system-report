@@ -624,7 +624,9 @@ check_clamav_status() {
         
         local scans_today=0
         if [ -f "/var/log/clamav/clamav.log" ]; then
-            scans_today=$(grep "$(date +%Y-%m-%d)" /var/log/clamav/clamav.log 2>/dev/null | grep -c "Infected files: 0" 2>/dev/null || true)
+            local clam_day_re
+            clam_day_re=$(_ctime_day_regex)
+            scans_today=$(grep -E "$clam_day_re" /var/log/clamav/clamav.log 2>/dev/null | grep -c "Infected files: 0" 2>/dev/null || true)
         fi
         scans_today=$(echo "$scans_today" | tr -d '\n\r ' | sed 's/^0*//' | grep -oE '^[0-9]+$' || echo "0")
         [ -z "$scans_today" ] && scans_today=0
@@ -1246,6 +1248,18 @@ check_users_domains() {
     fi
 }
 
+_ctime_day_regex() {
+    local dow mon dom
+    dow=$(LC_ALL=C date '+%a')
+    mon=$(LC_ALL=C date '+%b')
+    dom=$(LC_ALL=C date '+%-d')
+    if [ "$dom" -lt 10 ]; then
+        printf '%s %s (0?%s| %s) \n' "$dow" "$mon" "$dom" "$dom"
+    else
+        printf '%s %s %s \n' "$dow" "$mon" "$dom"
+    fi
+}
+
 check_php_errors() {
     log_message "${BLUE}=== PHP Errors Status ===${NC}"
     local issues=0
@@ -1254,7 +1268,10 @@ check_php_errors() {
     local crashed_processes=0
     local site_php_errors=0
     
-    local today=$(date +%Y-%m-%d)
+    local fpm_today
+    fpm_today=$(LC_ALL=C date +%d-%b-%Y)
+    local iso_today
+    iso_today=$(LC_ALL=C date +%Y-%m-%d)
     
     # Dynamically detect installed PHP versions (future-proof)
     local found_php_versions=()
@@ -1278,8 +1295,8 @@ check_php_errors() {
         local php_error_log="/var/log/php${php_version}-fpm.log"
         [ -f "$php_error_log" ] || continue
         
-        local errors=$(grep "$today" "$php_error_log" 2>/dev/null | grep -cE "error|warning|fatal" || true)
-        local fatal=$(grep "$today" "$php_error_log" 2>/dev/null | grep -c "Fatal error" || true)
+        local errors=$(grep -F "$fpm_today" "$php_error_log" 2>/dev/null | grep -ciE "error|warning|fatal" || true)
+        local fatal=$(grep -F "$fpm_today" "$php_error_log" 2>/dev/null | grep -c "Fatal error" || true)
         
         errors=$(echo "$errors" | tr -d '\n\r ' | sed 's/^0*//')
         fatal=$(echo "$fatal" | tr -d '\n\r ' | sed 's/^0*//')
@@ -1296,14 +1313,56 @@ check_php_errors() {
     done
     
     for user_home in /home/*/; do
-        [ -d "$user_home" ] || continue
+        [ -d "$user_home" ] && [ ! -L "${user_home%/}" ] || continue
         for domain_dir in "$user_home/web"/*/ "$user_home/conf/web"/*/; do
-            [ -d "$domain_dir" ] || continue
-            local error_log="$domain_dir/public_html/error_log"
-            [ -f "$error_log" ] || error_log="$domain_dir/error_log"
-            [ -f "$error_log" ] || continue
-            
-            local domain_errors=$(grep "$today" "$error_log" 2>/dev/null | grep -cE "PHP (Fatal|Parse|Warning)" || true)
+            [ -d "$domain_dir" ] && [ ! -L "${domain_dir%/}" ] || continue
+            local error_log=""
+            if [ ! -L "$domain_dir/public_html" ] && [ -d "$domain_dir/public_html" ] && \
+               [ ! -L "$domain_dir/public_html/error_log" ] && [ -f "$domain_dir/public_html/error_log" ] && [ ! -p "$domain_dir/public_html/error_log" ]; then
+                error_log="$domain_dir/public_html/error_log"
+            elif [ ! -L "$domain_dir/error_log" ] && [ -f "$domain_dir/error_log" ] && [ ! -p "$domain_dir/error_log" ]; then
+                error_log="$domain_dir/error_log"
+            fi
+            [ -n "$error_log" ] || continue
+
+            local domain_errors=0
+            if command -v python3 >/dev/null 2>&1; then
+                domain_errors=$(python3 - "$error_log" "$fpm_today" "$iso_today" << 'PYEOF' 2>/dev/null || echo "0"
+import os
+import re
+import stat
+import sys
+
+path, d_fpm, d_iso = sys.argv[1], sys.argv[2], sys.argv[3]
+pat = re.compile(r"PHP (?:Fatal|Parse|Warning)")
+count = 0
+fd = -1
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        print(0)
+        sys.exit(0)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as fh:
+        fd = -1
+        for line in fh:
+            if (d_fpm in line or d_iso in line) and pat.search(line):
+                count += 1
+except OSError:
+    pass
+finally:
+    if fd >= 0:
+        os.close(fd)
+print(count)
+PYEOF
+                )
+            elif [ ! -L "$error_log" ] && [ -f "$error_log" ] && [ ! -p "$error_log" ]; then
+                if command -v timeout >/dev/null 2>&1; then
+                    domain_errors=$(timeout 10 grep -E "($fpm_today|$iso_today)" "$error_log" 2>/dev/null | grep -cE "PHP (Fatal|Parse|Warning)" || true)
+                else
+                    domain_errors=$(grep -E "($fpm_today|$iso_today)" "$error_log" 2>/dev/null | grep -cE "PHP (Fatal|Parse|Warning)" || true)
+                fi
+            fi
             domain_errors=$(echo "$domain_errors" | tr -d '\n\r ' | sed 's/^0*//')
             [ -z "$domain_errors" ] || ! [[ "$domain_errors" =~ ^[0-9]+$ ]] && domain_errors=0
             site_php_errors=$((site_php_errors + domain_errors))
@@ -1383,11 +1442,14 @@ check_web_errors() {
     local apache_errors=0
     local critical_errors=0
     
-    local today=$(date +%Y-%m-%d)
+    local nginx_today
+    nginx_today=$(LC_ALL=C date +%Y/%m/%d)
+    local apache_today_re
+    apache_today_re=$(_ctime_day_regex)
     
     if [ -f "/var/log/nginx/error.log" ]; then
-        nginx_errors=$(grep "$today" /var/log/nginx/error.log 2>/dev/null | grep -cE "error|critical|emergency" || true)
-        critical_errors=$(grep "$today" /var/log/nginx/error.log 2>/dev/null | grep -cE "crit|emerg" || true)
+        nginx_errors=$(grep -F "$nginx_today" /var/log/nginx/error.log 2>/dev/null | grep -cE "error|critical|emergency" || true)
+        critical_errors=$(grep -F "$nginx_today" /var/log/nginx/error.log 2>/dev/null | grep -cE "crit|emerg" || true)
         
         nginx_errors=$(echo "$nginx_errors" | tr -d '\n\r ' | sed 's/^0*//')
         critical_errors=$(echo "$critical_errors" | tr -d '\n\r ' | sed 's/^0*//')
@@ -1406,7 +1468,7 @@ check_web_errors() {
     fi
     
     if [ -f "/var/log/apache2/error.log" ]; then
-        apache_errors=$(grep "$today" /var/log/apache2/error.log 2>/dev/null | grep -cE "error|critical|emergency" || true)
+        apache_errors=$(grep -E "$apache_today_re" /var/log/apache2/error.log 2>/dev/null | grep -cE "error|critical|emergency" || true)
         apache_errors=$(echo "$apache_errors" | tr -d '\n\r ' | sed 's/^0*//')
         [ -z "$apache_errors" ] || ! [[ "$apache_errors" =~ ^[0-9]+$ ]] && apache_errors=0
         
@@ -2371,7 +2433,8 @@ send_html_email() {
     
     local SENDMAIL="$HESTIA/web/inc/mail-wrapper.php"
     [ ! -f "$SENDMAIL" ] && SENDMAIL="/usr/local/hestia/web/inc/mail-wrapper.php"
-    
+    local send_rc=0
+
     if [ -f "$SENDMAIL" ] && [ -f "$LOG_FILE" ]; then
         if [ -f "$HESTIA/web/inc/vendor/phpmailer/phpmailer/src/PHPMailer.php" ]; then
             HESTIA="$HESTIA" \
@@ -2381,7 +2444,7 @@ send_html_email() {
             REPORT_SUBJECT="$subject" \
             REPORT_TEMP_HTML="$temp_html" \
             REPORT_LOG_FILE="$LOG_FILE" \
-            php << 'EOFPHP' 2>/dev/null
+            php << 'EOFPHP' 2>/dev/null || send_rc=$?
 <?php
 $hestia = getenv('HESTIA') ?: '/usr/local/hestia';
 require_once $hestia . '/web/inc/vendor/phpmailer/phpmailer/src/PHPMailer.php';
@@ -2407,19 +2470,27 @@ try {
     $mail->addAddress($adminEmail);
     $mail->Subject = $subject;
     $htmlContent = file_get_contents($tempHtml);
+    if ($htmlContent === false) {
+        fwrite(STDERR, "ERROR: Failed to read HTML report\n");
+        exit(1);
+    }
     $mail->msgHTML($htmlContent);
     $mail->AltBody = strip_tags($htmlContent);
     $mail->addAttachment($logFile, 'system_report.log');
-    $mail->send();
+    if (!$mail->send()) {
+        fwrite(STDERR, "ERROR: " . $mail->ErrorInfo . "\n");
+        exit(1);
+    }
     echo "OK";
 } catch (Exception $e) {
-    echo "ERROR: " . $mail->ErrorInfo;
+    fwrite(STDERR, "ERROR: " . $mail->ErrorInfo . "\n");
+    exit(1);
 }
 EOFPHP
         else
-            cat "$temp_html" | "$SENDMAIL" -s "$subject" "$admin_email" "yes" 2>/dev/null
+            "$SENDMAIL" -s "$subject" "$admin_email" "yes" < "$temp_html" 2>/dev/null || send_rc=$?
         fi
-    else
+    elif [ -x /usr/sbin/sendmail ]; then
         local boundary="BOUNDARY_$(date +%Y%m%d%H%M%S)_$$"
         if [ -f "$LOG_FILE" ]; then
             (
@@ -2444,7 +2515,7 @@ EOFPHP
                 base64 < "$LOG_FILE" 2>/dev/null || cat "$LOG_FILE"
                 echo
                 echo "--$boundary--"
-            ) | /usr/sbin/sendmail -f "$mail_from" -t 2>/dev/null
+            ) | /usr/sbin/sendmail -f "$mail_from" -t 2>/dev/null || send_rc=$?
         else
             (
                 echo "To: $admin_email"
@@ -2455,12 +2526,14 @@ EOFPHP
                 echo "Content-Type: text/html; charset=UTF-8"
                 echo
                 cat "$temp_html"
-            ) | /usr/sbin/sendmail -f "$mail_from" -t 2>/dev/null
+            ) | /usr/sbin/sendmail -f "$mail_from" -t 2>/dev/null || send_rc=$?
         fi
+    else
+        send_rc=1
     fi
     
     rm -rf "$tmp_dir" 2>/dev/null
-    return 0
+    return "$send_rc"
 }
 
 echo ""

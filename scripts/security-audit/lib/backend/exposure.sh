@@ -67,7 +67,7 @@ check_file_exposure() {
     fi
 
     local htaccess_creds
-    htaccess_creds=$(grep -rl "AuthUserFile" "$docroot" --include=".htaccess" 2>/dev/null | head -1)
+    htaccess_creds=$(grep -rlm 1 "AuthUserFile" "$docroot" --include=".htaccess" 2>/dev/null || true)
     if [ -n "$htaccess_creds" ]; then
         result_fail "B09" ".htaccess with AuthUserFile found [${domain}]"
     else
@@ -108,13 +108,25 @@ check_file_exposure() {
     local rand_tok
     rand_tok=$(head -c 8 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n')
     [ -z "$rand_tok" ] && rand_tok="$$"
-    local symlink_name=".symlink_test_audit_${rand_tok}"
+    local symlink_name="symlink_test_audit_${rand_tok}.txt"
     local symlink_test="${docroot}/${symlink_name}"
     if command -v runuser >/dev/null 2>&1 && id -u "$user" >/dev/null 2>&1 && [ ! -L "$docroot" ] && \
        runuser -u "$user" -- ln -s /etc/hostname "$symlink_test" 2>/dev/null; then
-        local expected_host symlink_resp
-        expected_host=$(cat /etc/hostname 2>/dev/null | tr -d '\r\n')
-        symlink_resp=$(curl -s -m 5 "http://${domain}/${symlink_name}" 2>/dev/null | head -5 | tr -d '\r\n')
+        CLEANUP_FILES+=("$symlink_test")
+        local expected_host symlink_resp probe_ip=""
+        expected_host=$(tr -d '\r\n' < /etc/hostname 2>/dev/null)
+        local web_conf="${HESTIA:-/usr/local/hestia}/data/users/${user}/web.conf"
+        if [ -f "$web_conf" ]; then
+            probe_ip=$(grep "^DOMAIN='${domain}'" "$web_conf" 2>/dev/null | sed -n "s/.*IP='\([^']*\)'.*/\1/p" | head -1)
+        fi
+        local target_ip="${probe_ip:-127.0.0.1}"
+        symlink_resp=$(curl -sLk -m 5 --resolve "${domain}:443:${target_ip}" --resolve "${domain}:80:${target_ip}" "https://${domain}/${symlink_name}" 2>/dev/null | tr -d '\r\n')
+        if [ -z "$symlink_resp" ]; then
+            symlink_resp=$(curl -sLk -m 5 --resolve "${domain}:443:${target_ip}" --resolve "${domain}:80:${target_ip}" "http://${domain}/${symlink_name}" 2>/dev/null | tr -d '\r\n')
+        fi
+        if [ -z "$symlink_resp" ] && [ "$target_ip" != "127.0.0.1" ]; then
+            symlink_resp=$(curl -sLk -m 5 --resolve "${domain}:443:127.0.0.1" --resolve "${domain}:80:127.0.0.1" "https://${domain}/${symlink_name}" 2>/dev/null | tr -d '\r\n')
+        fi
         runuser -u "$user" -- rm -f "$symlink_test" 2>/dev/null || rm -f "$symlink_test" 2>/dev/null
         if [ -n "$expected_host" ] && [ "$symlink_resp" = "$expected_host" ]; then
             result_critical "B24" "Symlink bypass allowed! Web server follows tenant symlinks outside docroot [${domain}]"

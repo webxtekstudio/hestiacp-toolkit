@@ -121,6 +121,30 @@ $gm_view_user = $gm_is_impersonating
 	: ($gm_is_effective_admin ? "all" : $gm_actor);
 $gm_is_read_only = !empty($read_only);
 
+/**
+ * Verify that request context parameters match the active HestiaCP session/impersonation state.
+ */
+function gm_expected_context_ok(array $input, bool $check_scope = false): bool {
+	global $gm_actor, $gm_is_effective_admin;
+	$exp_actor = trim((string) ($input["expected_actor"] ?? ""));
+	$exp_admin = trim((string) ($input["expected_is_admin"] ?? ""));
+	$cur_admin = $gm_is_effective_admin ? "1" : "0";
+	if ($gm_actor === "" || $exp_actor !== $gm_actor || $exp_admin !== $cur_admin) {
+		return false;
+	}
+	if ($check_scope) {
+		$exp_scope = trim((string) ($input["expected_scope"] ?? ""));
+		$req_scope = trim((string) ($input["scope"] ?? ""));
+		if (!in_array($exp_scope, ["admin", "user"], true) || $req_scope !== $exp_scope) {
+			return false;
+		}
+		if (!$gm_is_effective_admin && $exp_scope !== "user") {
+			return false;
+		}
+	}
+	return true;
+}
+
 // AJAX JSON & Log Download endpoints (GET)
 if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 	$ajax_mode = $_GET["ajax"];
@@ -134,6 +158,11 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		if ($gm_is_read_only) {
 			http_response_code(403);
 			exit("Action not allowed in read-only mode");
+		}
+		if (!gm_expected_context_ok($_GET)) {
+			$_SESSION["gm_error_msg"] = _("Session account changed. Reload the page and try again.");
+			header("Location: /list/backup/github/", true, 303);
+			exit();
 		}
 		$raw_id = is_string($_GET["id"] ?? null) ? trim($_GET["id"]) : "";
 		if (preg_match('/^[a-fA-F0-9]{6,32}$/', $raw_id) !== 1) {
@@ -239,6 +268,17 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 			}
 			exit();
 		}
+		if (!gm_expected_context_ok($_GET)) {
+			if ($is_download) {
+				$_SESSION["gm_error_msg"] = _("Session account changed. Reload the page and try again.");
+				header("Location: /list/backup/github/", true, 303);
+			} else {
+				http_response_code(409);
+				header("Content-Type: application/json; charset=UTF-8");
+				echo json_encode(["lines" => [], "error" => _("Session account changed. Reload the page and try again.")]);
+			}
+			exit();
+		}
 		$raw_id = (!empty($_GET["id"]) && is_string($_GET["id"])) ? trim($_GET["id"]) : "";
 		if ($raw_id !== "" && preg_match('/^[a-fA-F0-9]{6,32}$/', $raw_id) !== 1) {
 			http_response_code(400);
@@ -303,6 +343,11 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 			echo json_encode(["error" => "Invalid CSRF token"]);
 			exit();
 		}
+		if (!gm_expected_context_ok($_GET)) {
+			http_response_code(409);
+			echo json_encode(["error" => _("Session account changed. Reload the page and try again.")]);
+			exit();
+		}
 		$res = gm_run_ctl(["list", "--json", "--actor", $gm_actor, "--view-user", $gm_view_user]);
 		if ($res["rc"] !== 0) {
 			http_response_code(500);
@@ -322,6 +367,11 @@ if (isset($_GET["ajax"]) && is_string($_GET["ajax"])) {
 		if ($gm_is_read_only) {
 			http_response_code(403);
 			echo json_encode(["configured" => false, "repos" => [], "error" => "Action not allowed in read-only mode"]);
+			exit();
+		}
+		if (!gm_expected_context_ok($_GET)) {
+			http_response_code(409);
+			echo json_encode(["configured" => false, "repos" => [], "error" => _("Session account changed. Reload the page and try again.")]);
 			exit();
 		}
 		$args = ["repos", "--json", "--actor", $gm_actor];
@@ -379,6 +429,18 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
 	$action = is_string($_POST["action"] ?? null) ? $_POST["action"] : "";
 	$redirect_url = "/list/backup/github/";
+
+	if ($action === "") {
+		header("Location: " . $redirect_url, true, 303);
+		exit();
+	}
+
+	$requires_scope_check = in_array($action, ["token_set", "token_clear", "token_test"], true);
+	if (!gm_expected_context_ok($_POST, $requires_scope_check)) {
+		$_SESSION["gm_error_msg"] = _("Session account changed. Reload the page and try again.");
+		header("Location: " . $redirect_url, true, 303);
+		exit();
+	}
 
 	if ($action === "add" || $action === "edit") {
 		$target_user = $gm_is_effective_admin
@@ -522,8 +584,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	}
 
 	if ($action === "token_set") {
-		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
-		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
+		$scope = trim((string) ($_POST["scope"] ?? ""));
 		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
 		if ($profile === null) {
 			$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
@@ -579,8 +640,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	}
 
 	if ($action === "token_test") {
-		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
-		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
+		$scope = trim((string) ($_POST["scope"] ?? ""));
 		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
 		if ($profile === null) {
 			$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
@@ -609,8 +669,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	}
 
 	if ($action === "token_clear") {
-		$raw_scope = trim((string) ($_POST["scope"] ?? "admin"));
-		$scope = ($gm_is_effective_admin && in_array($raw_scope, ["admin", "user"], true)) ? $raw_scope : "user";
+		$scope = trim((string) ($_POST["scope"] ?? ""));
 		$profile = gm_sanitize_profile(is_string($_POST["profile"] ?? null) ? $_POST["profile"] : "default");
 		if ($profile === null) {
 			$_SESSION["gm_error_msg"] = _("Invalid GitHub connection profile ID.");
@@ -644,11 +703,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	}
 
 	if ($action === "prefs_set") {
-		$expected_actor = trim((string) ($_POST["expected_actor"] ?? ""));
 		$panel_bell = strtolower(trim((string) ($_POST["panel_bell"] ?? "all")));
-		if ($expected_actor !== $gm_actor) {
-			$_SESSION["gm_error_msg"] = _("Session account changed. Reload the page and try again.");
-		} elseif (!in_array($panel_bell, ["all", "errors", "off"], true)) {
+		if (!in_array($panel_bell, ["all", "errors", "off"], true)) {
 			$_SESSION["gm_error_msg"] = _("Invalid panel bell notification mode.");
 		} else {
 			$res = gm_run_ctl(["prefs-set", "--actor", $gm_actor, "--panel-bell", $panel_bell]);
@@ -744,11 +800,6 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		} else {
 			$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to save settings."));
 		}
-		header("Location: " . $redirect_url, true, 303);
-		exit();
-	}
-
-	if ($action === "") {
 		header("Location: " . $redirect_url, true, 303);
 		exit();
 	}

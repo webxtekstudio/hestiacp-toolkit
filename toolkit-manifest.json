@@ -13,7 +13,7 @@
       "source": "scripts/exim-limit/v-add-exim-limit",
       "destRelativeToHestia": "bin/v-add-exim-limit",
       "module": "exim-limit",
-      "sha256": "22cedc523e3289a16f4cf1488027938979ab7f534bd127b0347acd414220ed30",
+      "sha256": "c3bef1bd3cc971db96f3c0d6c3bb2cd82b914e3f1cb36b3fd91b46bf62f87e5e",
       "executable": true,
       "optional": false
     },
@@ -21,7 +21,7 @@
       "source": "scripts/backup-core-patches/hooks/v-backup-user-hook",
       "destRelativeToHestia": "bin/v-backup-user-hook",
       "module": "backup-core-patches",
-      "sha256": "7d40e8a3e4794980a86bfcf4b0180ae6de40d7981b2065321b61cd3851c7c6d9",
+      "sha256": "6f70923d613d3bd65fcb9468988994dce02e43d25c4f8382d9116206a46fdc54",
       "executable": true,
       "optional": false
     },
@@ -29,7 +29,7 @@
       "source": "scripts/backup-core-patches/hooks/v-backup-user-notify-hook",
       "destRelativeToHestia": "bin/v-backup-user-notify-hook",
       "module": "backup-core-patches",
-      "sha256": "d274a47b74e49b1af9b651a0962b1292b9abb24f9cfdbe15b7bae1e67092e52f",
+      "sha256": "e9eb1c45d821427400298378ef3952698f1a190e93813953005e70532a753e34",
       "executable": true,
       "optional": false
     },
@@ -37,7 +37,7 @@
       "source": "scripts/backup-core-patches/hooks/v-backup-users-notify-hook",
       "destRelativeToHestia": "bin/v-backup-users-notify-hook",
       "module": "backup-core-patches",
-      "sha256": "f64d75fb87068ae8479bbed74214806aecb1e86611e103ce7db89acca96e61d3",
+      "sha256": "06c6df128e4d88162c0ddffe7894202f9696e4e11eaa36939767692b866233cf",
       "executable": true,
       "optional": false
     },
@@ -53,7 +53,7 @@
       "source": "scripts/clean-garbage/v-clean-garbage",
       "destRelativeToHestia": "bin/v-clean-garbage",
       "module": "clean-garbage",
-      "sha256": "0ed809c5f24bf07a5f255de11ab9a567b12e4f89c5136ab20dfc844513d203de",
+      "sha256": "9df05f9fe4be3f46868f79b14be5fc9480deaca3a216dd8630c156785fc8bd94",
       "executable": true,
       "optional": false
     },
@@ -61,7 +61,7 @@
       "source": "scripts/fix-web-permissions/v-fix-web-permissions",
       "destRelativeToHestia": "bin/v-fix-web-permissions",
       "module": "fix-web-permissions",
-      "sha256": "9e551835d0d3a1aedc75002e193634413ea414f5fb85bd9d6daca0e040664a72",
+      "sha256": "68ed356452bff75e436ad952d060904f646b2d7fd8132a0bba7bccb07c8f96a3",
       "executable": true,
       "optional": false
     },
@@ -69,7 +69,7 @@
       "source": "scripts/github-mirror/v-github-mirror",
       "destRelativeToHestia": "bin/v-github-mirror",
       "module": "github-mirror",
-      "sha256": "ae2ae457ca8ca945d7fa723ebcca28eede131061b4d10d3fce8d37f4fc0f687c",
+      "sha256": "615a03b041739588602219606098abeebb7b74af709acaddfce40ba41f11e8d2",
       "executable": true,
       "optional": false
     },
@@ -77,7 +77,7 @@
       "source": "scripts/github-mirror/v-github-mirror-ctl",
       "destRelativeToHestia": "bin/v-github-mirror-ctl",
       "module": "github-mirror",
-      "sha256": "ac382d18314e06d24c83e1236f482be6176208f40873b2315e161454f614744a",
+      "sha256": "1150f2cbe64858168d7ac442f076fd1833e192723b969b43eb7257c7e2d69ec9",
       "executable": true,
       "optional": false
     },
@@ -85,7 +85,7 @@
       "source": "scripts/github-mirror/lib/vault.py",
       "destRelativeToHestia": "bin/v-github-mirror.d/vault.py",
       "module": "github-mirror",
-      "sha256": "cfa1df8db5abe6086eb855132b2bf861912efe04201532a09a202972d91edfae",
+      "sha256": "597d0a159e1a4fa605e525e0eb78b3fcdc9ddf09a2cea38a75d9c1b98b2212c4",
       "executable": false,
       "optional": false
     },
@@ -93,7 +93,7 @@
       "source": "scripts/server-hardening/v-harden-server",
       "destRelativeToHestia": "bin/v-harden-server",
       "module": "server-hardening",
-      "sha256": "85c7b37ca84488d98cbd5187b138f0ac3448054b47dc238966d41d4d3210d6b6",
+      "sha256": "cba252fab18a788d9e5a8dc656346f89687e079f4f6897deb90af4771089b378",
       "executable": true,
       "optional": false
     },
@@ -101,7 +101,7 @@
       "source": "scripts/mail-forward-policy/v-mail-forward-policy",
       "destRelativeToHestia": "bin/v-mail-forward-policy",
       "module": "mail-forward-policy",
-      "sha256": "89a39e97b04dbbb8882278a3f61890e1dab4f165d9c53402f9c90717c3f9d23f",
+      "sha256": "ff013403da054a4c848068d8d3118fd1c59f55dc7116d19d0478ea6f8c34b5d7",
       "executable": true,
       "optional": false
     },
@@ -109,7 +109,7 @@
       "source": "scripts/fail2ban-optimize/v-optimize-fail2ban",
       "destRelativeToHestia": "bin/v-optimize-fail2ban",
       "module": "fail2ban-optimize",
-      "sha256": "5a519d535ab567c739e04b7329484f9bd2527d90b889a6fe8daf6c286ae4a6d8",
+      "sha256": "96fdb5bdd775405285cb7b95a78146891d5a2c63bf7fa69544782b576b77d047",
       "executable": true,
       "optional": false
     },
@@ -117,7 +117,7 @@
       "source": "scripts/logrotate-optimize/v-optimize-logrotate",
       "destRelativeToHestia": "bin/v-optimize-logrotate",
       "module": "logrotate-optimize",
-      "sha256": "74dd7fd17a23fdb6b6eddd7236c25d80308d79c977e95ed25c7c1d1686726655",
+      "sha256": "9f7e71740b2c684e102fca235f4c5f3602adaa332222cb017023dfc5931738a0",
       "executable": true,
       "optional": false
     },
@@ -125,7 +125,7 @@
       "source": "scripts/nginx-txt-nocache/v-patch-nginx-txt-nocache",
       "destRelativeToHestia": "bin/v-patch-nginx-txt-nocache",
       "module": "nginx-txt-nocache",
-      "sha256": "af953fbfed05e8fde8a637f1c58389442ff8d02e6f9469fa239e396978334eab",
+      "sha256": "b3a124bdbdd8b3a47bec10ed9651d99333c27b4eb0dadd12bcb96e68bd9653ab",
       "executable": true,
       "optional": false
     },
@@ -133,7 +133,7 @@
       "source": "scripts/backup-core-patches/bin/v-prune-backups",
       "destRelativeToHestia": "bin/v-prune-backups",
       "module": "backup-core-patches",
-      "sha256": "56cccd2e41226c4ccda5761004b6a43324a69168953b754212d6090f1d590dac",
+      "sha256": "32c19ae1acc711414addca4431a42e36da2b0b7b42b5a8b12a73d5975dfde8f1",
       "executable": true,
       "optional": false
     },
@@ -141,7 +141,7 @@
       "source": "scripts/backup-core-patches/bin/v-restic-manager",
       "destRelativeToHestia": "bin/v-restic-manager",
       "module": "backup-core-patches",
-      "sha256": "9c0992815c9bdc7232dafeb3cffadec894759a3eb03f5351f664f50e97da2711",
+      "sha256": "75911440ce72e4d7f17f3460a146047d81eeabd2a9724f48389c00f5cb486fff",
       "executable": true,
       "optional": false
     },
@@ -149,7 +149,7 @@
       "source": "scripts/security-audit/v-security-audit",
       "destRelativeToHestia": "bin/v-security-audit",
       "module": "security-audit",
-      "sha256": "1e92c174939f83c8c6fd79f52a69d78acbc3ca20c2deb9aa45ea45eff5aa61a8",
+      "sha256": "55cdf07ca30041cd38a609723b7c1fadfe3ae905e0ad059f3691c3062f088d13",
       "executable": true,
       "optional": false
     },
@@ -165,7 +165,7 @@
       "source": "scripts/security-audit/lib/backend/exposure.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/backend/exposure.sh",
       "module": "security-audit",
-      "sha256": "db1f2b5c6be23300fa50d7e9b38526596763e05b4888ceea58b44fc9809c10a4",
+      "sha256": "157110d21fb433c31ad1b644e20783a454319d94c3aa857cb0f696331e86b5ec",
       "executable": false,
       "optional": false
     },
@@ -173,7 +173,7 @@
       "source": "scripts/security-audit/lib/backend/main.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/backend/main.sh",
       "module": "security-audit",
-      "sha256": "9bd93806caa627582f3f23bfd7260eed16a15bd135b302234c86085defb66292",
+      "sha256": "96187b1ac17daca384b6e3665f3a1ef07b896a79b663d2f2a70caf9a91102d6c",
       "executable": false,
       "optional": false
     },
@@ -181,7 +181,7 @@
       "source": "scripts/security-audit/lib/backend/malware.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/backend/malware.sh",
       "module": "security-audit",
-      "sha256": "056cc8293e2bea6ed70be7a283fc77091c5283afdef1c8926db8bc9f2a1cc3d5",
+      "sha256": "3b512086882fc845938c6b72b4a7c2c8d6607b9b799a156932a89238232f08ff",
       "executable": false,
       "optional": false
     },
@@ -189,7 +189,7 @@
       "source": "scripts/security-audit/lib/backend/misc.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/backend/misc.sh",
       "module": "security-audit",
-      "sha256": "262325967185d5bd877b69d23deec0c8cad8e53efc4da1c5bd5275b4bf66344a",
+      "sha256": "a85a48d3645a2e3ec8585b33fdc954ce20e646d264043690962c4d74139db371",
       "executable": false,
       "optional": false
     },
@@ -197,7 +197,7 @@
       "source": "scripts/security-audit/lib/backend/permissions.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/backend/permissions.sh",
       "module": "security-audit",
-      "sha256": "e0e2ee3b9e5838b1ddd5edb90f181c17009c4a24b268031cbf38eabfb0d490ac",
+      "sha256": "11e3c3335a546f2367ba99539ac43539fa14dba72e4e8f3f727716e7f2ec2ef1",
       "executable": false,
       "optional": false
     },
@@ -205,7 +205,7 @@
       "source": "scripts/security-audit/lib/core.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/core.sh",
       "module": "security-audit",
-      "sha256": "403c93b3751a4edd21148ae6c33ba9328aab67d9258b7d918e9b43d890978a1d",
+      "sha256": "c115517caf1739efd4736e8d77099321c435fd3f0f3bc45655b70e5700e61225",
       "executable": false,
       "optional": false
     },
@@ -213,7 +213,7 @@
       "source": "scripts/security-audit/lib/frontend/advanced.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/frontend/advanced.sh",
       "module": "security-audit",
-      "sha256": "8bde2dc26f526d51a191ba53e38bcc451f28c613594d17fdd53cae2ead0beb4e",
+      "sha256": "b304e542cbb7e24a608dada0b9baea40ce3ab1cd9ed4f91fe04efd97dccb9683",
       "executable": false,
       "optional": false
     },
@@ -221,7 +221,7 @@
       "source": "scripts/security-audit/lib/frontend/cookies.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/frontend/cookies.sh",
       "module": "security-audit",
-      "sha256": "4728b700b5936ef313abf79b019f11e29c04e16cef203ea911574c9b012c7d0f",
+      "sha256": "f5a4ec265b7c091772ceb211f304195ad5e9aab8eef6d7d2203284562f638d37",
       "executable": false,
       "optional": false
     },
@@ -237,7 +237,7 @@
       "source": "scripts/security-audit/lib/frontend/info.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/frontend/info.sh",
       "module": "security-audit",
-      "sha256": "428de56fe4f016dd650e12520efdb88b831b290a0b2f541f531d895b674de8bd",
+      "sha256": "7de4c8060a374b6151037299c53c26f2928c566b1a5076bf624e24ee772b7a41",
       "executable": false,
       "optional": false
     },
@@ -253,7 +253,7 @@
       "source": "scripts/security-audit/lib/frontend/redirects.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/frontend/redirects.sh",
       "module": "security-audit",
-      "sha256": "f37388648a69d8b5e0fec072c81fca325453df7c03898c4b80ed964176375519",
+      "sha256": "916d32ed228e32be93e1f97dce51dc1e970601771a4ceddec0b03a28fd0f4fac",
       "executable": false,
       "optional": false
     },
@@ -261,7 +261,7 @@
       "source": "scripts/security-audit/lib/frontend/ssl.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/frontend/ssl.sh",
       "module": "security-audit",
-      "sha256": "7c80c81bfa0eaf6b6ad18018a693cef7cb6cb503a8df80d4abd641d4a1d5d189",
+      "sha256": "c8f04114f8541de656b07d52bd31e68dae30b1324d6ef33186191ec446dd1a52",
       "executable": false,
       "optional": false
     },
@@ -269,7 +269,7 @@
       "source": "scripts/security-audit/lib/pentest/auth.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/pentest/auth.sh",
       "module": "security-audit",
-      "sha256": "8cf41895a36cf93dd59026825813f3beb4cdf5be06732f7fabbea34752b1f715",
+      "sha256": "dab0959bfab95529aa8852b49dff84538862909ed6155c3bd8dc46a9c004fe7f",
       "executable": false,
       "optional": false
     },
@@ -277,7 +277,7 @@
       "source": "scripts/security-audit/lib/pentest/cms-php.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/pentest/cms-php.sh",
       "module": "security-audit",
-      "sha256": "061d0fab956f11ccd58740d581579300b7697a075b2532982de7d9e06bbc9c55",
+      "sha256": "94c3e91f8865d09e7a33aeae568a6dd75ae0b8a5321de4d82287b6a861fc053f",
       "executable": false,
       "optional": false
     },
@@ -293,7 +293,7 @@
       "source": "scripts/security-audit/lib/pentest/hestiacp.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/pentest/hestiacp.sh",
       "module": "security-audit",
-      "sha256": "5aa261375784c29284aa19f85839abaa4e3ca3bb5d3d6ba596356d7d6727190f",
+      "sha256": "2de2985e39d35b64dc90df782cd816a7c3e9ec1545fb317933d38e156c797e05",
       "executable": false,
       "optional": false
     },
@@ -301,7 +301,7 @@
       "source": "scripts/security-audit/lib/pentest/injection.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/pentest/injection.sh",
       "module": "security-audit",
-      "sha256": "bdbec9feb79f6d3b3bf2b7246f1eed40606b738ea17241efaf578f196ff69617",
+      "sha256": "d61806f5918ee633d9ee733d2a0e3c450bcfd009c973553f8abb49e8d7b5d4f9",
       "executable": false,
       "optional": false
     },
@@ -309,7 +309,7 @@
       "source": "scripts/security-audit/lib/pentest/main.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/pentest/main.sh",
       "module": "security-audit",
-      "sha256": "fee80e5f58c92ddd30275fc07d34378aad77f61bdcb8ad51bd25b2834112da39",
+      "sha256": "4c0832a03fe4ad46bca9399f5602fc365384d0b613666da0d1ff4747d43f02fb",
       "executable": false,
       "optional": false
     },
@@ -317,7 +317,7 @@
       "source": "scripts/security-audit/lib/pentest/network.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/pentest/network.sh",
       "module": "security-audit",
-      "sha256": "fb9872a6dd2c6882467596993b598c3970773d920d3555b42731d4ada8b721bc",
+      "sha256": "14b064072a9586d9834d23df6de5c682d27ff0e673cc854a7286e0109b1b04e2",
       "executable": false,
       "optional": false
     },
@@ -325,7 +325,7 @@
       "source": "scripts/security-audit/lib/pentest/recon.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/pentest/recon.sh",
       "module": "security-audit",
-      "sha256": "91a49597f9836462764692d2a8889797c8f3e010260f6d1ec1db900b7fb39e13",
+      "sha256": "6c05024a708661fcfa540888e941cdb9e6521bc55423455566ba8d9518901b3c",
       "executable": false,
       "optional": false
     },
@@ -341,7 +341,7 @@
       "source": "scripts/security-audit/lib/system/firewall.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/system/firewall.sh",
       "module": "security-audit",
-      "sha256": "ac881e5d222d6ebee22949e913c0dd07ac61e64970e4587e4f039a0e2590c1ee",
+      "sha256": "563e7f2b6a3ad201bc233e1e234b846b82b482221303d8fce8858229df423c6c",
       "executable": false,
       "optional": false
     },
@@ -357,7 +357,7 @@
       "source": "scripts/security-audit/lib/system/hestia.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/system/hestia.sh",
       "module": "security-audit",
-      "sha256": "c5ad37b6b7780fd241f31b70cec2ca04886c45683471c648f81b7209fcc9e21f",
+      "sha256": "375f8c8d82640c465c9cdd6ad83b795d3b5c8925e0f0b3cba38d9b3f4c8f8252",
       "executable": false,
       "optional": false
     },
@@ -365,7 +365,7 @@
       "source": "scripts/security-audit/lib/system/kernel.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/system/kernel.sh",
       "module": "security-audit",
-      "sha256": "a8a32ecd73501dc9932c3d4792c566ee8afb3eed44085c20844ca4778ccb933b",
+      "sha256": "9a496d4f57c17064aebf6dd25a87604190f9031ef6e6bbccc4cc701e22a4c7e0",
       "executable": false,
       "optional": false
     },
@@ -373,7 +373,7 @@
       "source": "scripts/security-audit/lib/system/mail.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/system/mail.sh",
       "module": "security-audit",
-      "sha256": "1ef20efde0ecf333a7d09eca491b222edd23dd69da1c968bb8ab1399df0b19f0",
+      "sha256": "2be035055186b30bd2ab622fe5ab42880f322e44d8096233f083f7ebd6cb89a3",
       "executable": false,
       "optional": false
     },
@@ -389,7 +389,7 @@
       "source": "scripts/security-audit/lib/system/os.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/system/os.sh",
       "module": "security-audit",
-      "sha256": "1f0d6627336aa91101eb7dba6c205bf9ecd7369c4c6d2ffae9f1852a91880c87",
+      "sha256": "9ccc7be505042a30088f339199b45032b0b4ce9ca159df403c632c476f36fe40",
       "executable": false,
       "optional": false
     },
@@ -413,7 +413,7 @@
       "source": "scripts/security-audit/lib/system/users.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/system/users.sh",
       "module": "security-audit",
-      "sha256": "35359d5a75e6ed562d3bafe5492fc29d8b9bc08180a4d29f6589137bf309e91b",
+      "sha256": "1a0a3ba9144b1944ec2ca3ae79ba64e009b5566aa6d005bf70e95d2a53157e19",
       "executable": false,
       "optional": false
     },
@@ -421,7 +421,7 @@
       "source": "scripts/system-report/v-system-report",
       "destRelativeToHestia": "bin/v-system-report",
       "module": "system-report",
-      "sha256": "398e96be9144a0602e50685aca3150f46ad4e37240605951f296a8f6b168df2f",
+      "sha256": "b1c1abd4519e8a690af8da00e28c11b53c5ecfd114a551e2549bd0a2d0f09d07",
       "executable": true,
       "optional": false
     },
@@ -429,7 +429,7 @@
       "source": "scripts/backup-core-patches/bin/v-verify-backups",
       "destRelativeToHestia": "bin/v-verify-backups",
       "module": "backup-core-patches",
-      "sha256": "a21abd97193f9a231e3c3c7b1755d615f76c23f1d80ea120ec4082f895a37a0c",
+      "sha256": "134f8bdb6460acd2c07dd4377583063091277121c523e22c82001f2b65c6dbaa",
       "executable": true,
       "optional": false
     },
@@ -469,7 +469,7 @@
       "source": "scripts/github-mirror/web/list_backup_github/index.php",
       "destRelativeToHestia": "web/list/backup/github/index.php",
       "module": "github-mirror",
-      "sha256": "168e116a386cffca19ce3617587ca41a645673b1424f2dd794a825a80b6eb778",
+      "sha256": "8570c44a7904eca9b057301507d41edca92a8c66e8086bc9ce55380b5db02bdf",
       "executable": false,
       "optional": true
     },
@@ -477,7 +477,7 @@
       "source": "scripts/github-mirror/web/templates/list_backup_github.php",
       "destRelativeToHestia": "web/templates/pages/list_backup_github.php",
       "module": "github-mirror",
-      "sha256": "503a6009560080564de87ee6f039d5644fd5e380e8b0c0760fc880980f58e415",
+      "sha256": "8f58dc13a875ef39c4e5d7fed9463bdaa363289d7cf0cfb0962d7d292859ef39",
       "executable": false,
       "optional": true
     },

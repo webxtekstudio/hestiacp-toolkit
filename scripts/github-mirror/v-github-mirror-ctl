@@ -1175,6 +1175,22 @@ def calc_days_left(exp_raw: str) -> int | None:
     return math.floor((exp_dt - now_utc).total_seconds() / 86400)
 
 
+def _github_api_error_msg(prof_label: str, status: int, hdrs: dict) -> str:
+    if status == 401:
+        return f"GitHub authentication failed for connection '{prof_label}' (HTTP 401): check or renew your PAT"
+    if status == 403:
+        if (hdrs.get("x-ratelimit-remaining") or "").strip() == "0":
+            return f"GitHub API rate limit exceeded for connection '{prof_label}' (HTTP 403)"
+        return f"GitHub API returned HTTP 403 for connection '{prof_label}' (check fine-grained PAT scope or rate limit)"
+    if status == 429:
+        return f"GitHub API rate limit exceeded for connection '{prof_label}' (HTTP 429)"
+    if status >= 500:
+        return f"GitHub API server error for connection '{prof_label}' (HTTP {status})"
+    if status == 200:
+        return f"Unexpected GitHub API response format for connection '{prof_label}'"
+    return f"GitHub API returned HTTP {status} for connection '{prof_label}'"
+
+
 def _fetch_or_load_profile_catalog(
     scope: str,
     slot_user: str | None,
@@ -1226,14 +1242,20 @@ def _fetch_or_load_profile_catalog(
         seen: dict[str, dict] = {}
         orgs_seen: set[str] = set()
         exp_header = ""
+        api_err = ""
 
         for page in range(1, 6):
-            status, data, hdrs = github_api_get(f"/user/repos?per_page=100&affiliation=owner,collaborator,organization_member&sort=updated&page={page}", pat)
+            try:
+                status, data, hdrs = github_api_get(f"/user/repos?per_page=100&affiliation=owner,collaborator,organization_member&sort=updated&page={page}", pat)
+            except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+                api_err = f"Failed to contact GitHub API for connection '{prof_label}': {exc}"
+                break
             if hdrs.get("github-authentication-token-expiration") and not exp_header:
                 exp_header = hdrs["github-authentication-token-expiration"]
             if status == 401:
-                return [], "", f"GitHub authentication failed for connection '{prof_label}' (HTTP 401): check or renew your PAT"
+                return [], "", _github_api_error_msg(prof_label, status, hdrs)
             if status != 200 or not isinstance(data, list):
+                api_err = _github_api_error_msg(prof_label, status, hdrs)
                 break
             for item in data:
                 if not isinstance(item, dict):
@@ -1261,53 +1283,26 @@ def _fetch_or_load_profile_catalog(
             if len(data) < 100:
                 break
 
-        for org in sorted(orgs_seen):
-            for page in range(1, 4):
-                status, data, hdrs = github_api_get(f"/orgs/{urllib.parse.quote(org, safe='')}/repos?per_page=100&type=all&page={page}", pat)
-                if hdrs.get("github-authentication-token-expiration") and not exp_header:
-                    exp_header = hdrs["github-authentication-token-expiration"]
-                if status != 200 or not isinstance(data, list):
-                    break
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    fn = item.get("full_name") or ""
-                    if not fn or fn.lower() in seen:
-                        continue
-                    owner_obj = item.get("owner") or {}
-                    seen[fn.lower()] = {
-                        "repo_id": int(item["id"]) if isinstance(item.get("id"), int) else 0,
-                        "full_name": fn,
-                        "name": item.get("name") or fn.split("/")[-1],
-                        "owner": owner_obj.get("login") or org,
-                        "clone_url": item.get("clone_url") or f"https://github.com/{fn}.git",
-                        "default_branch": item.get("default_branch") or "main",
-                        "private": bool(item.get("private")),
-                        "archived": bool(item.get("archived")),
-                        "fork": bool(item.get("fork")),
-                        "disabled": bool(item.get("disabled")),
-                        "pushed_at": item.get("pushed_at") or "",
-                        "description": (item.get("description") or "")[:160],
-                    }
-                if len(data) < 100:
-                    break
-
-        if not seen and not orgs_seen:
-            conf_items = parse_conf_file(CONFIG_FILE, "admin") if is_admin else parse_conf_file(os.path.join(USER_CONF_DIR, f"{actor}.conf"), "user", actor)
-            for ci in conf_items:
-                if (ci.get("github_profile") or "default") != prof:
-                    continue
-                slug = extract_github_slug(ci["repo_url"])
-                if "/" in slug:
-                    orgs_seen.add(slug.split("/")[0])
+        if not api_err:
             for org in sorted(orgs_seen):
-                status, data, hdrs = github_api_get(f"/orgs/{urllib.parse.quote(org, safe='')}/repos?per_page=100&type=all", pat)
-                if status == 200 and isinstance(data, list):
+                for page in range(1, 4):
+                    try:
+                        status, data, hdrs = github_api_get(f"/orgs/{urllib.parse.quote(org, safe='')}/repos?per_page=100&type=all&page={page}", pat)
+                    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+                        api_err = f"Failed to contact GitHub API for connection '{prof_label}': {exc}"
+                        break
+                    if hdrs.get("github-authentication-token-expiration") and not exp_header:
+                        exp_header = hdrs["github-authentication-token-expiration"]
+                    if status == 401:
+                        return [], "", _github_api_error_msg(prof_label, status, hdrs)
+                    if status != 200 or not isinstance(data, list):
+                        api_err = _github_api_error_msg(prof_label, status, hdrs)
+                        break
                     for item in data:
                         if not isinstance(item, dict):
                             continue
                         fn = item.get("full_name") or ""
-                        if not fn:
+                        if not fn or fn.lower() in seen:
                             continue
                         owner_obj = item.get("owner") or {}
                         seen[fn.lower()] = {
@@ -1324,22 +1319,72 @@ def _fetch_or_load_profile_catalog(
                             "pushed_at": item.get("pushed_at") or "",
                             "description": (item.get("description") or "")[:160],
                         }
+                    if len(data) < 100:
+                        break
+                if api_err:
+                    break
+
+        if not api_err and not seen and not orgs_seen:
+            conf_items = parse_conf_file(CONFIG_FILE, "admin") if is_admin else parse_conf_file(os.path.join(USER_CONF_DIR, f"{actor}.conf"), "user", actor)
+            for ci in conf_items:
+                if (ci.get("github_profile") or "default") != prof:
+                    continue
+                slug = extract_github_slug(ci["repo_url"])
+                if "/" in slug:
+                    orgs_seen.add(slug.split("/")[0])
+            for org in sorted(orgs_seen):
+                try:
+                    status, data, hdrs = github_api_get(f"/orgs/{urllib.parse.quote(org, safe='')}/repos?per_page=100&type=all", pat)
+                except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+                    api_err = f"Failed to contact GitHub API for connection '{prof_label}': {exc}"
+                    break
+                if status == 401:
+                    return [], "", _github_api_error_msg(prof_label, status, hdrs)
+                if status == 404:
+                    continue
+                if status != 200 or not isinstance(data, list):
+                    api_err = _github_api_error_msg(prof_label, status, hdrs)
+                    break
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    fn = item.get("full_name") or ""
+                    if not fn:
+                        continue
+                    owner_obj = item.get("owner") or {}
+                    seen[fn.lower()] = {
+                        "repo_id": int(item["id"]) if isinstance(item.get("id"), int) else 0,
+                        "full_name": fn,
+                        "name": item.get("name") or fn.split("/")[-1],
+                        "owner": owner_obj.get("login") or org,
+                        "clone_url": item.get("clone_url") or f"https://github.com/{fn}.git",
+                        "default_branch": item.get("default_branch") or "main",
+                        "private": bool(item.get("private")),
+                        "archived": bool(item.get("archived")),
+                        "fork": bool(item.get("fork")),
+                        "disabled": bool(item.get("disabled")),
+                        "pushed_at": item.get("pushed_at") or "",
+                        "description": (item.get("description") or "")[:160],
+                    }
 
         repos_list = sorted(seen.values(), key=lambda r: r["full_name"].lower())
-        cached_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        tmp_c = os.path.join(CACHE_DIR, f".cache.tmp.{os.getpid()}.{secrets.token_hex(4)}")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(tmp_c, flags, 0o600)
-        try:
-            os.write(fd, json.dumps({"fetched_at": cached_at, "repos": repos_list}).encode("utf-8"))
-            if os.geteuid() == 0:
-                os.fchown(fd, 0, 0)
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        os.replace(tmp_c, cache_path)
+        if not api_err:
+            cached_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tmp_c = os.path.join(CACHE_DIR, f".cache.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp_c, flags, 0o600)
+            try:
+                os.write(fd, json.dumps({"fetched_at": cached_at, "repos": repos_list}).encode("utf-8"))
+                if os.geteuid() == 0:
+                    os.fchown(fd, 0, 0)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            os.replace(tmp_c, cache_path)
+    else:
+        api_err = ""
 
     tagged: list[dict] = []
     for r in repos_list:
@@ -1348,7 +1393,7 @@ def _fetch_or_load_profile_catalog(
         rc["profile_label"] = prof_label
         rc["github_login"] = prof_login
         tagged.append(rc)
-    return tagged, cached_at, ""
+    return tagged, cached_at, api_err
 
 
 def cmd_repos(args: list[str]) -> None:
@@ -1649,9 +1694,10 @@ def cmd_add(args: list[str]) -> None:
                 "warnings": [],
             }
         mutate_state(_upd)
-        added_slug = extract_github_slug(repo_url)
-        if added_slug or repo_id_opt:
-            remove_slug_from_ignore(added_slug, repo_id_opt)
+        if is_admin:
+            added_slug = extract_github_slug(repo_url)
+            if added_slug or repo_id_opt:
+                remove_slug_from_ignore(added_slug, repo_id_opt)
         return new_item
 
     created = with_conf_lock(_do)
@@ -1805,9 +1851,10 @@ def cmd_edit(args: list[str]) -> None:
             })
             st["mirrors"][new_id] = prev
         mutate_state(_upd)
-        edited_slug = extract_github_slug(new_repo)
-        if edited_slug:
-            remove_slug_from_ignore(edited_slug)
+        if is_admin and target_scope == "admin":
+            edited_slug = extract_github_slug(new_repo)
+            if edited_slug:
+                remove_slug_from_ignore(edited_slug)
         return updated
 
     updated = with_conf_lock(_do)
@@ -2325,14 +2372,24 @@ def cmd_token_test(args: list[str]) -> None:
         print(json.dumps({**st_meta, "valid": False, "login": "", "days_left": None, "error": "No PAT configured"}))
         return
 
-    status, data, hdrs = github_api_get("/user", pat)
+    try:
+        status, data, hdrs = github_api_get("/user", pat)
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        print(json.dumps({**st_meta, "valid": False, "login": "", "days_left": None, "error": f"GitHub API request failed: {exc}"}))
+        return
     exp_raw = hdrs.get("github-authentication-token-expiration") or ""
     days_left = calc_days_left(exp_raw)
     login = data.get("login", "") if isinstance(data, dict) else ""
 
     if status == 200:
-        if st_meta.get("encrypted"):
-            vault.update_slot_metadata(scope, slot_user, profile=profile, expires_at=exp_raw, github_login=login, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+        def _do_meta_update():
+            cur_slot = vault.read_slot(scope, slot_user, profile=profile, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+            if (cur_slot.get("pat") or "") != pat:
+                return
+            cur_meta = vault.slot_status(scope, slot_user, profile=profile, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+            if cur_meta.get("encrypted"):
+                vault.update_slot_metadata(scope, slot_user, profile=profile, expires_at=exp_raw, github_login=login, vault_dir=VAULT_DIR, master_key_file=VAULT_KEY_FILE, legacy_token_file=legacy_tf)
+        with_conf_lock(_do_meta_update)
         print(json.dumps({**st_meta, "valid": True, "login": login, "expires_at": exp_raw, "days_left": days_left, "error": ""}))
         return
 

@@ -29,20 +29,18 @@ check_wordpress() {
     fi
 
     if [ -f "$wpconfig" ]; then
-        local file_edit
-        file_edit=$(grep -c "DISALLOW_FILE_EDIT" "$wpconfig" 2>/dev/null || true)
-        if [ "${file_edit:-0}" -gt 0 ] 2>/dev/null; then
+        if grep -qiE "^[[:space:]]*define\s*\(\s*['\"]DISALLOW_FILE_EDIT['\"]\s*,\s*true\s*\)" "$wpconfig" 2>/dev/null; then
             result_pass "B62" "File editing is disabled (DISALLOW_FILE_EDIT) [${domain}]"
         else
             result_warn "B62" "File editing not disabled in wp-config.php [${domain}]"
         fi
 
         local table_prefix
-        table_prefix=$(grep "table_prefix" "$wpconfig" 2>/dev/null | head -1 | sed "s/.*'\([^']*\)'.*/\1/")
+        table_prefix=$(grep -E '^[[:space:]]*\$table_prefix[[:space:]]*=' "$wpconfig" 2>/dev/null | head -1 | sed -E "s/.*['\"]([^'\"]+)['\"].*/\1/")
         if [ "$table_prefix" = "wp_" ]; then
             result_warn "B63" "Default table prefix 'wp_' (recommend changing) [${domain}]"
         else
-            result_pass "B63" "Non-default table prefix (${table_prefix}) [${domain}]"
+            result_pass "B63" "Non-default table prefix (${table_prefix:-unknown}) [${domain}]"
         fi
     fi
 
@@ -55,10 +53,16 @@ check_wordpress() {
                 nginx_deny=true
             fi
         fi
-        if [ -f "$uploads_htaccess" ] && grep -qi "php" "$uploads_htaccess" 2>/dev/null; then
-            result_pass "B64" "PHP execution blocked in uploads via .htaccess [${domain}]"
-        elif $nginx_deny; then
+        local uses_apache=false
+        if [ -f "${user_nginx_conf}/apache2.conf" ] || [ -f "${user_nginx_conf}/apache2.ssl.conf" ]; then
+            uses_apache=true
+        elif [ -f /usr/local/hestia/conf/hestia.conf ] && grep -q "^WEB_SYSTEM='apache2'" /usr/local/hestia/conf/hestia.conf 2>/dev/null; then
+            uses_apache=true
+        fi
+        if $nginx_deny; then
             result_pass "B64" "PHP execution blocked in uploads via Nginx [${domain}]"
+        elif $uses_apache && [ -f "$uploads_htaccess" ] && grep -qi "php" "$uploads_htaccess" 2>/dev/null; then
+            result_pass "B64" "PHP execution blocked in uploads via .htaccess [${domain}]"
         else
             result_fail "B64" "PHP execution NOT blocked in wp-content/uploads [${domain}]"
         fi
@@ -92,7 +96,7 @@ check_laravel() {
     local env_file="${project_root}/.env"
     if [ -f "$env_file" ]; then
         local app_debug
-        app_debug=$(grep "^APP_DEBUG=" "$env_file" 2>/dev/null | cut -d= -f2 | tr -d ' "' | tr '[:upper:]' '[:lower:]')
+        app_debug=$(grep "^APP_DEBUG=" "$env_file" 2>/dev/null | head -1 | cut -d= -f2- | sed 's/[[:space:]]*#.*//' | tr -d " '\"\r" | tr '[:upper:]' '[:lower:]')
         if [ "$app_debug" = "true" ]; then
             result_critical "B30" "APP_DEBUG=true in production [${domain}]"
         else

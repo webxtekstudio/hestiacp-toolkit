@@ -15,6 +15,8 @@ $gm_read_only = array_key_exists("readOnly", $gm_data)
 	? !empty($gm_data["readOnly"])
 	: !empty($read_only);
 $gm_actor = (string) ($gm_payload["actor"] ?? $user_plain ?? "");
+$gm_expected_is_admin = $gm_is_admin ? "1" : "0";
+$gm_expected_scope = $gm_is_admin ? "admin" : "user";
 $gm_settings = $gm_payload["settings"] ?? [];
 $gm_vault = $gm_payload["vault"] ?? [];
 $gm_vault_active = $gm_vault["active"] ?? [];
@@ -888,6 +890,8 @@ dialog.modal.gm-modal.gm-theme-light {
 				<?php if ($gm_can_add) { ?>
 					<form x-data x-bind="BulkEdit" id="gm-bulk-form" action="/list/backup/github/" method="post">
 						<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+						<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+						<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 						<select class="form-select" id="gm-bulk-action" name="action">
 							<option value=""><?= tohtml(_("Apply to selected")) ?></option>
 							<option value="bulk_sync"><?= tohtml(_("Sync")) ?></option>
@@ -960,6 +964,8 @@ dialog.modal.gm-modal.gm-theme-light {
 			<form class="gm-banner-actions" method="post" action="/list/backup/github/">
 				<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 				<input type="hidden" name="action" value="vault_migrate">
+				<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+				<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 				<button type="submit" class="button button-secondary"><i class="fas fa-lock icon-blue"></i><?= tohtml(_("Encrypt Token Now")) ?></button>
 			</form>
 		</div>
@@ -1026,6 +1032,7 @@ dialog.modal.gm-modal.gm-theme-light {
 					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 					<input type="hidden" name="action" value="prefs_set">
 					<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+					<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 					<span class="gm-account-filter-label" aria-hidden="true"><i class="fas fa-bell"></i></span>
 					<select class="form-select gm-bell-pref-select" id="gm-pref-panel-bell" name="panel_bell" aria-label="<?= tohtml(_("Panel bell notifications")) ?>" title="<?= tohtml(_("Panel bell notifications for manual syncs only (emails and scheduled alerts unaffected)")) ?>" onchange="this.form.submit()">
 						<option value="all" <?= $gm_cur_bell === "all" ? "selected" : "" ?>><?= tohtml(_("Bell: All")) ?></option>
@@ -1150,6 +1157,8 @@ dialog.modal.gm-modal.gm-theme-light {
 								<form method="post" action="/list/backup/github/" style="display:inline;">
 									<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 									<input type="hidden" name="action" value="sync">
+									<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+									<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 									<input type="hidden" name="mirror_id" value="<?= tohtml((string) $m["id"]) ?>">
 									<button type="submit" class="units-table-row-action-link gm-row-btn" title="<?= tohtml(_("Sync Now")) ?>">
 										<i class="fas fa-arrows-rotate icon-blue"></i>
@@ -1160,7 +1169,7 @@ dialog.modal.gm-modal.gm-theme-light {
 						<?php } ?>
 						<?php if (!$gm_read_only) { ?>
 							<li class="units-table-row-action">
-								<a class="units-table-row-action-link" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "download", "id" => (string) $m["id"], "token" => $gm_csrf])) ?>" title="<?= tohtml(_("Download .zip")) ?>">
+								<a class="units-table-row-action-link" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "download", "id" => (string) $m["id"], "token" => $gm_csrf, "expected_actor" => $gm_actor, "expected_is_admin" => $gm_expected_is_admin])) ?>" title="<?= tohtml(_("Download .zip")) ?>">
 									<i class="fas fa-file-arrow-down icon-lightblue"></i>
 									<span class="u-hide-desktop"><?= tohtml(_("Download")) ?></span>
 								</a>
@@ -1246,6 +1255,8 @@ dialog.modal.gm-modal.gm-theme-light {
 	<form class="gm-modal-frame" method="post" action="/list/backup/github/" id="gm-form-mirror">
 		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 		<input type="hidden" name="action" id="gm-form-action" value="add">
+		<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+		<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 		<input type="hidden" name="mirror_id" id="gm-form-mirror-id" value="">
 		<input type="hidden" name="repo_id" id="gm-input-repo-id" value="">
 
@@ -1440,6 +1451,8 @@ dialog.modal.gm-modal.gm-theme-light {
 	<form class="gm-modal-frame" method="post" action="/list/backup/github/">
 		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 		<input type="hidden" name="action" id="gm-del-action" value="delete">
+		<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+		<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 		<input type="hidden" name="mirror_id" id="gm-del-id" value="">
 		<div id="gm-del-bulk-ids"></div>
 
@@ -1526,7 +1539,10 @@ dialog.modal.gm-modal.gm-theme-light {
 									<form method="post" action="/list/backup/github/">
 										<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 										<input type="hidden" name="action" value="token_test">
-										<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+										<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+										<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
+										<input type="hidden" name="scope" value="<?= tohtml($gm_expected_scope) ?>">
+										<input type="hidden" name="expected_scope" value="<?= tohtml($gm_expected_scope) ?>">
 										<input type="hidden" name="profile" value="<?= tohtml($vp_id) ?>">
 										<button type="submit" class="button button-secondary"><i class="fas fa-plug icon-blue"></i><?= tohtml(_("Test")) ?></button>
 									</form>
@@ -1537,7 +1553,10 @@ dialog.modal.gm-modal.gm-theme-light {
 								<form method="post" action="/list/backup/github/">
 									<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 									<input type="hidden" name="action" value="token_clear">
-									<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+									<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+									<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
+									<input type="hidden" name="scope" value="<?= tohtml($gm_expected_scope) ?>">
+									<input type="hidden" name="expected_scope" value="<?= tohtml($gm_expected_scope) ?>">
 									<input type="hidden" name="profile" value="<?= tohtml($vp_id) ?>">
 									<input type="hidden" name="field" value="all">
 									<button type="submit" class="button button-secondary button-danger" <?= $vp_mirrors > 0 ? 'disabled title="' . tohtml(_("Reassign or remove active mirrors using this connection first.")) . '"' : "" ?>><i class="fas fa-eraser icon-red"></i><?= tohtml(_("Remove")) ?></button>
@@ -1549,6 +1568,8 @@ dialog.modal.gm-modal.gm-theme-light {
 								<form method="post" action="/list/backup/github/">
 									<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 									<input type="hidden" name="action" value="vault_migrate">
+									<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+									<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 									<button type="submit" class="button"><i class="fas fa-lock"></i><?= tohtml(_("Encrypt Legacy Token Now")) ?></button>
 								</form>
 							</div>
@@ -1574,7 +1595,10 @@ dialog.modal.gm-modal.gm-theme-light {
 				<form method="post" action="/list/backup/github/" id="gm-pat-form">
 					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 					<input type="hidden" name="action" value="token_set">
-					<input type="hidden" name="scope" value="<?= tohtml($gm_is_admin ? "admin" : "user") ?>">
+					<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+					<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
+					<input type="hidden" name="scope" value="<?= tohtml($gm_expected_scope) ?>">
+					<input type="hidden" name="expected_scope" value="<?= tohtml($gm_expected_scope) ?>">
 					<input type="hidden" name="create_only" id="gm-pat-create-only" value="<?= empty($gm_vault_profiles) ? "1" : "0" ?>">
 					<div class="gm-grid-2">
 						<div class="gm-field">
@@ -1608,6 +1632,8 @@ dialog.modal.gm-modal.gm-theme-light {
 						<form method="post" action="/list/backup/github/">
 							<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 							<input type="hidden" name="action" value="ssh_key_set">
+							<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+							<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 							<div class="gm-field">
 								<label class="form-label" for="gm-ssh-profile"><?= tohtml(_("Target GitHub Connection")) ?></label>
 								<select class="form-select" id="gm-ssh-profile" name="profile">
@@ -1649,6 +1675,8 @@ dialog.modal.gm-modal.gm-theme-light {
 	<form class="gm-modal-frame" method="post" action="/list/backup/github/">
 		<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
 		<input type="hidden" name="action" value="settings_set">
+		<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+		<input type="hidden" name="expected_is_admin" value="<?= tohtml($gm_expected_is_admin) ?>">
 
 		<div class="gm-modal-head">
 			<h2 class="modal-title"><?= tohtml(_("GitHub Mirrors Settings")) ?></h2>
@@ -1844,7 +1872,7 @@ dialog.modal.gm-modal.gm-theme-light {
 				<button type="button" class="button button-secondary" id="gm-logs-refresh">
 					<i class="fas fa-arrows-rotate icon-blue"></i><?= tohtml(_("Refresh")) ?>
 				</button>
-				<a class="button button-secondary" id="gm-logs-download" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "logs", "download" => "1", "token" => $gm_csrf])) ?>">
+				<a class="button button-secondary" id="gm-logs-download" href="/list/backup/github/?<?= tohtml(http_build_query(["ajax" => "logs", "download" => "1", "token" => $gm_csrf, "expected_actor" => $gm_actor, "expected_is_admin" => $gm_expected_is_admin])) ?>">
 					<i class="fas fa-file-arrow-down icon-lightblue"></i><?= tohtml(_("Download")) ?>
 				</a>
 			</div>
@@ -1861,7 +1889,9 @@ dialog.modal.gm-modal.gm-theme-light {
 <script>
 document.addEventListener('DOMContentLoaded', function () {
 	var csrfToken = <?= json_encode($gm_csrf, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?: '""' ?>;
+	var gmActor = <?= json_encode($gm_actor, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?: '""' ?>;
 	var gmIsAdmin = <?= $gm_is_admin ? "true" : "false" ?>;
+	var gmExpectedCtxQs = '&expected_actor=' + encodeURIComponent(gmActor) + '&expected_is_admin=' + (gmIsAdmin ? '1' : '0');
 	var cachedRepos = null;
 	var pickerLoaded = false;
 
@@ -2327,7 +2357,7 @@ document.addEventListener('DOMContentLoaded', function () {
 		if (listEl) listEl.innerHTML = '<div class="u-text-center gm-picker-state hint">Syncing repository list from GitHub...</div>';
 		var ignListEl = document.getElementById('gm-ignore-picker-list');
 		if (ignListEl) ignListEl.innerHTML = '<div class="u-text-center gm-picker-state hint">Syncing repository list from GitHub...</div>';
-		var url = '/list/backup/github/?ajax=repos&token=' + encodeURIComponent(csrfToken) + (refresh ? '&refresh=1' : '');
+		var url = '/list/backup/github/?ajax=repos&token=' + encodeURIComponent(csrfToken) + gmExpectedCtxQs + (refresh ? '&refresh=1' : '');
 		fetch(url, { credentials: 'same-origin' })
 			.then(function (r) { return r.json(); })
 			.then(function (data) {
@@ -2908,14 +2938,14 @@ document.addEventListener('DOMContentLoaded', function () {
 	function updateLogDownloadHref(id) {
 		var dl = document.getElementById('gm-logs-download');
 		if (!dl) return;
-		dl.href = '/list/backup/github/?ajax=logs&download=1&token=' + encodeURIComponent(csrfToken) + (id ? '&id=' + encodeURIComponent(id) : '');
+		dl.href = '/list/backup/github/?ajax=logs&download=1&token=' + encodeURIComponent(csrfToken) + gmExpectedCtxQs + (id ? '&id=' + encodeURIComponent(id) : '');
 	}
 
 	function fetchLogs(id) {
 		updateLogDownloadHref(id);
 		var pre = document.getElementById('gm-logs-content');
 		if (pre) pre.textContent = 'Loading logs...';
-		var url = '/list/backup/github/?ajax=logs&token=' + encodeURIComponent(csrfToken) + (id ? '&id=' + encodeURIComponent(id) : '');
+		var url = '/list/backup/github/?ajax=logs&token=' + encodeURIComponent(csrfToken) + gmExpectedCtxQs + (id ? '&id=' + encodeURIComponent(id) : '');
 		fetch(url, { credentials: 'same-origin' })
 			.then(function (r) {
 				return r.text().then(function (body) {
@@ -2976,8 +3006,14 @@ document.addEventListener('DOMContentLoaded', function () {
 	// Poll every 3s while any mirror is SYNCING
 	if (document.querySelectorAll('.gm-is-syncing').length > 0) {
 		var timer = setInterval(function () {
-			fetch('/list/backup/github/?ajax=status&token=' + encodeURIComponent(csrfToken), { credentials: 'same-origin' })
-				.then(function (r) { return r.json(); })
+			fetch('/list/backup/github/?ajax=status&token=' + encodeURIComponent(csrfToken) + gmExpectedCtxQs, { credentials: 'same-origin' })
+				.then(function (r) {
+					if (r.status === 409) {
+						clearInterval(timer);
+						return null;
+					}
+					return r.json();
+				})
 				.then(function (data) {
 					if (data && data.summary && Number(data.summary.syncing || 0) === 0) {
 						clearInterval(timer);

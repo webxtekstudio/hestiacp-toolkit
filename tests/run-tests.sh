@@ -94,6 +94,22 @@ if supports_posix_chmod; then
     HAS_POSIX_CHMOD=true
 fi
 
+supports_posix_symlinks() {
+    local tdir
+    tdir=$(mktemp -d "${SAND_DIR}/symlink-probe.XXXXXX" 2>/dev/null) || return 1
+    printf 'ok\n' > "$tdir/target"
+    ln -s "$tdir/target" "$tdir/link" 2>/dev/null || { rm -rf "$tdir"; return 1; }
+    [ -L "$tdir/link" ]
+    local rc=$?
+    rm -rf "$tdir"
+    return $rc
+}
+
+HAS_POSIX_SYMLINKS=false
+if supports_posix_symlinks; then
+    HAS_POSIX_SYMLINKS=true
+fi
+
 mkdir -p "$SAND_DIR/bin"
 cat > "$SAND_DIR/bin/systemctl" << 'EOF'
 #!/bin/bash
@@ -355,6 +371,7 @@ mkdir -p "$GM_TEST_DIR/hestia/web/inc"
 GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
 {
     sed -n '/^html_escape()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_cleanup_mirror_stage()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_send_fatal_email_mirror()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^log()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^send_html_email()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
@@ -381,7 +398,12 @@ GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
     sed -n '/^_prepare_admin_vault_ssh_key()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^strip_https_userinfo()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^log_git_output()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_state_revert_sync()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_state_revert_sync_nonce()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_on_exit_mirror()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_state_update_mirror()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_state_record_drift()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_is_ssh_only_repo_url()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_parse_ls_remote_output()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^resolve_remote_ref()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_ensure_user_top_dir()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
@@ -2258,6 +2280,17 @@ if grep -q "^bob|Restic snapshot exported|.*&lt;script&gt;test\.tar" "$RM_DIR/no
 else
     fail "v-restic-manager --export-tar did not HTML-escape archive name in panel notice"
 fi
+
+rm -f "$RM_DIR/backup/rel-export.tar"
+rm_rel_out=$( (cd "$RM_DIR/backup" && PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_EXPORT_LOCK_DIR="$RM_DIR/export-locks" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --export-tar bob latest ./rel-export.tar) 2>&1 )
+rm_rel_rc=$?
+if [ "$rm_rel_rc" -eq 0 ] && \
+   [ -f "$RM_DIR/backup/rel-export.tar" ] && \
+   tar -tf "$RM_DIR/backup/rel-export.tar" | grep -q "^\./web/example\.com/domain_data\.tar\.gz$"; then
+    pass "v-restic-manager --export-tar resolves relative ./out.tar paths before staging cd"
+else
+    fail "v-restic-manager --export-tar relative ./out.tar failed (rc=$rm_rel_rc): $rm_rel_out"
+fi
 fi
 
 # -----------------------------------------------------------------------------
@@ -2751,6 +2784,282 @@ mv -f "$NOTIFY_TEST_DIR/v-add-user-notification.saved" "$NOTIFY_TEST_DIR/hestia/
 chmod +x "$NOTIFY_TEST_DIR/hestia/bin/v-add-user-notification"
 rm -f "$NOTIFY_TEST_DIR/backup/newuser.log" "$NOTIFY_TEST_DIR/panel_deleted.log"
 
+# Wave 1 Backup Core Patches (#91) Regressions:
+BCP_DIR="$SAND_DIR/bcp_wave1"
+mkdir -p "$BCP_DIR/hestia/bin" "$BCP_DIR/hestia/conf" "$BCP_DIR/hestia/func" "$BCP_DIR/hestia/data/users/alice" "$BCP_DIR/backup" "$BCP_DIR/bin"
+sed -e "s|/run/patch-|${BCP_DIR}/patch-|g" "$REPO_ROOT/scripts/backup-core-patches/lib/hestia.sh" > "$BCP_DIR/hestia_lib_sb.sh"
+
+# #83-1: b2_backup() regex without {n} intervals (mawk 1.3.4 compatible) + patch_b2_functions
+cat > "$BCP_DIR/hestia/func/backup.sh" << 'EOF'
+#!/bin/bash
+b2_backup() {
+    echo "stub"
+}
+b2_download() {
+    echo "stub"
+}
+b2_delete() {
+    echo "stub"
+}
+EOF
+cat > "$BCP_DIR/hestia/conf/b2.backup.conf" << 'EOF'
+BUCKET='mock-bkt'
+B2_KEYID='mock-id'
+B2_KEY='mock-key'
+EOF
+cat > "$BCP_DIR/bin/b2" << EOF
+#!/bin/bash
+if [ "\$1" = "file" ] || [ "\$1" = "upload-file" ]; then
+    exit 0
+elif [ "\$1" = "ls" ]; then
+    echo "4_z1_old uploaded 2026-12-07 12:00:00 100 2026/12_DECEMBER/alice/alice.2026-12-07_12-00-00.tar"
+    echo "4_z1_new uploaded 2026-12-08 12:00:00 100 2026/12_DECEMBER/alice/alice.2026-12-08_12-00-00.tar"
+    echo "4_z1_other uploaded 2026-12-01 12:00:00 100 2026/12_DECEMBER/alice/not-matching.tar"
+    exit 0
+elif [ "\$1" = "delete-file-version" ]; then
+    printf '%s|%s\n' "\$2" "\$3" >> "$BCP_DIR/b2_deleted.log"
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "$BCP_DIR/bin/b2"
+: > "$BCP_DIR/b2_deleted.log"
+b2_awk_has_braces=0
+sed -n '/^b2_backup()/,/^}/p' "$REPO_ROOT/scripts/backup-core-patches/lib/hestia.sh" | grep -E '\$NF ~' | grep -qE '\{[0-9]+,?\}' && b2_awk_has_braces=1 || true
+if [ "$b2_awk_has_braces" -eq 0 ] && \
+   bash -c "set -e; HESTIA='$BCP_DIR/hestia'; _log() { :; }; source '$BCP_DIR/hestia_lib_sb.sh'; patch_b2_functions" && \
+   PATH="$BCP_DIR/bin:$PATH" bash -c "
+       set -e
+       HESTIA='$BCP_DIR/hestia'
+       BACKUP='$BCP_DIR/backup'
+       user='alice'
+       backup_new_date='2026-12-08_12-00-00'
+       localbackup='yes'
+       BACKUPS='1'
+       source_conf() { [ -f \"\$1\" ] && source \"\$1\" || true; }
+       check_result() { exit \"\$1\"; }
+       source '$BCP_DIR/hestia/func/backup.sh'
+       b2_backup
+   " && \
+   grep -Fxq "2026/12_DECEMBER/alice/alice.2026-12-07_12-00-00.tar|4_z1_old" "$BCP_DIR/b2_deleted.log" && \
+   ! grep -q "2026-12-08_12-00-00" "$BCP_DIR/b2_deleted.log" && \
+   ! grep -q "not-matching.tar" "$BCP_DIR/b2_deleted.log"; then
+    pass "lib/hestia.sh b2_backup() matches user/user.YYYY-MM-DD_HH-MM-SS.tar without {n} regex intervals"
+else
+    fail "lib/hestia.sh b2_backup() mawk-compatible regex test failed (braces=$b2_awk_has_braces log='$(cat "$BCP_DIR/b2_deleted.log" 2>/dev/null)')"
+fi
+
+# #83-2 & #83-5: v-prune-backups grep -c 0-match (U_BACKUPS='0') & list_rclone empty BPATH
+PRUNE_DIR="$BCP_DIR/prune"
+mkdir -p "$PRUNE_DIR/hestia/conf" "$PRUNE_DIR/hestia/data/users/alice" "$PRUNE_DIR/backup" "$PRUNE_DIR/bin"
+cat > "$PRUNE_DIR/prune.conf" << 'EOF'
+RETENTION_ENABLED="TRUE"
+RETENTION_DRY_RUN="FALSE"
+RETENTION_BACKENDS="local"
+KEEP_DAILY_FOR_DAYS=14
+KEEP_WEEKLY_FOR_WEEKS=0
+KEEP_MONTHLY_FOR_MONTHS=0
+KEEP_YEARLY_FOR_YEARS=0
+RETENTION_DELETE_RELATED_LOGS="TRUE"
+EOF
+cat > "$PRUNE_DIR/hestia/data/users/alice/backup.conf" << 'EOF'
+BACKUP='alice.2020-01-01_00-00-00.tar' TYPE='local' SIZE='1' DATE='2020-01-01' TIME='00:00:00'
+EOF
+cat > "$PRUNE_DIR/hestia/data/users/alice/user.conf" << 'EOF'
+U_BACKUPS='1'
+EOF
+printf 'old' > "$PRUNE_DIR/backup/alice.2020-01-01_00-00-00.tar"
+printf 'new' > "$PRUNE_DIR/backup/alice.2026-12-08_00-00-00.tar"
+HESTIA="$PRUNE_DIR/hestia" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-prune-backups" --apply --backend=local --local-root="$PRUNE_DIR/backup" --config="$PRUNE_DIR/prune.conf" >/dev/null 2>&1
+cat > "$PRUNE_DIR/hestia/conf/rclone.backup.conf" << 'EOF'
+HOST='myremote'
+BPATH=''
+EOF
+cat > "$PRUNE_DIR/bin/rclone" << EOF
+#!/bin/bash
+if [ "\$1" = "lsf" ]; then
+    echo "alice/alice.2020-01-01_00-00-00.tar"
+    echo "alice/alice.2026-12-08_00-00-00.tar"
+    exit 0
+elif [ "\$1" = "deletefile" ]; then
+    printf '%s\n' "\$2" >> "$PRUNE_DIR/rclone_deleted.log"
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "$PRUNE_DIR/bin/rclone"
+: > "$PRUNE_DIR/rclone_deleted.log"
+PATH="$PRUNE_DIR/bin:$PATH" HESTIA="$PRUNE_DIR/hestia" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-prune-backups" --apply --backend=rclone --config="$PRUNE_DIR/prune.conf" >/dev/null 2>&1
+if [ ! -e "$PRUNE_DIR/backup/alice.2020-01-01_00-00-00.tar" ] && \
+   [ -f "$PRUNE_DIR/backup/alice.2026-12-08_00-00-00.tar" ] && \
+   [ "$(grep -c "^U_BACKUPS='0'$" "$PRUNE_DIR/hestia/data/users/alice/user.conf")" -eq 1 ] && \
+   [ "$(wc -l < "$PRUNE_DIR/hestia/data/users/alice/user.conf" | tr -d '[:space:]')" -eq 1 ] && \
+   grep -Fxq "myremote:alice/alice.2020-01-01_00-00-00.tar" "$PRUNE_DIR/rclone_deleted.log" && \
+   ! grep -q "myremote:/" "$PRUNE_DIR/rclone_deleted.log"; then
+    pass "v-prune-backups handles grep -c 0-match (U_BACKUPS='0') and list_rclone empty BPATH without leading '/'"
+else
+    fail "v-prune-backups 0-match or empty BPATH test failed (uconf='$(cat "$PRUNE_DIR/hestia/data/users/alice/user.conf")' rclone='$(cat "$PRUNE_DIR/rclone_deleted.log")')"
+fi
+
+# #83-2 & #83-3: v-verify-backups newest BACKUP= selection over appended older Restic export & grep -c 0-match reconciliation
+VB_ORD_DIR="$BCP_DIR/vb_order"
+mkdir -p "$VB_ORD_DIR/hestia/conf" "$VB_ORD_DIR/hestia/data/users/alice" "$VB_ORD_DIR/backup"
+cat > "$VB_ORD_DIR/hestia/conf/hestia.conf" << EOF
+BACKUP='$VB_ORD_DIR/backup'
+BACKUP_SYSTEM='local'
+BACKUP_INCREMENTAL='no'
+EOF
+echo "SUSPENDED='no'" > "$VB_ORD_DIR/hestia/data/users/alice/user.conf"
+echo "DATE='2026-01-01'" >> "$VB_ORD_DIR/hestia/data/users/alice/user.conf"
+echo "U_BACKUPS='2'" >> "$VB_ORD_DIR/hestia/data/users/alice/user.conf"
+dd if=/dev/zero of="$VB_ORD_DIR/payload.bin" bs=1024 count=16 >/dev/null 2>&1
+tar -cf "$VB_ORD_DIR/backup/alice.today.tar" -C "$VB_ORD_DIR" payload.bin
+tar -cf "$VB_ORD_DIR/backup/alice.old_export.tar" -C "$VB_ORD_DIR" payload.bin
+vb_today=$(date +"%Y-%m-%d")
+cat > "$VB_ORD_DIR/hestia/data/users/alice/backup.conf" << EOF
+BACKUP='alice.today.tar' TYPE='local' SIZE='1' TIME='12:00:00' DATE='$vb_today'
+BACKUP='alice.old_export.tar' TYPE='local' SIZE='1' TIME='01:00:00' DATE='2020-01-01'
+EOF
+vb_ord_out=$(HESTIA="$VB_ORD_DIR/hestia" HESTIA_CRONTAB_FILE="$VB_ORD_DIR/missing.crontab" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-verify-backups" --status-file="$VB_ORD_DIR/status.txt" 2>&1)
+vb_ord_rc=$?
+cat > "$VB_ORD_DIR/hestia/data/users/alice/backup.conf" << 'EOF'
+BACKUP='alice.missing1.tar' TYPE='local' SIZE='1' TIME='01:00:00' DATE='2026-01-01'
+BACKUP='alice.missing2.tar' TYPE='local' SIZE='1' TIME='02:00:00' DATE='2026-01-02'
+EOF
+vb_zero_rc=0
+vb_zero_out=$(HESTIA="$VB_ORD_DIR/hestia" HESTIA_CRONTAB_FILE="$VB_ORD_DIR/missing.crontab" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-verify-backups" --status-file="$VB_ORD_DIR/status_zero.txt" 2>&1) || vb_zero_rc=$?
+if [ "$vb_ord_rc" -eq 0 ] && \
+   printf '%s\n' "$vb_ord_out" | grep -q '^verified_users=1$' && \
+   ! printf '%s\n' "$vb_ord_out" | grep -q 'STALE_TAR' && \
+   [ "$vb_zero_rc" -ne 0 ] && \
+   ! printf '%s\n' "$vb_zero_out" | grep -q 'integer expression expected'; then
+    pass "v-verify-backups selects newest BACKUP= row over appended older export and avoids 0-match grep -c error"
+else
+    fail "v-verify-backups newest BACKUP= or 0-match grep -c failed (ord_rc=$vb_ord_rc zero_rc=$vb_zero_rc)"
+fi
+
+# #83-8: v-backup-user-notify-hook RESTIC_SUPPRESS_NATIVE_EMAIL=1 suppresses restic emails while preserving classic emails
+rm -f "$NOTIFY_TEST_DIR/last_mail.eml"
+sup_restic_rc=0
+RESTIC_SUPPRESS_NATIVE_EMAIL=1 SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "alice backup completed" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/restic.log" "restic" || sup_restic_rc=$?
+restic_suppressed=false
+[ ! -e "$NOTIFY_TEST_DIR/last_mail.eml" ] && restic_suppressed=true
+sup_classic_rc=0
+RESTIC_SUPPRESS_NATIVE_EMAIL=1 SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "alice classic completed" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/classic.log" "classic" || sup_classic_rc=$?
+if [ "$sup_restic_rc" -eq 0 ] && [ "$restic_suppressed" = true ] && \
+   [ "$sup_classic_rc" -eq 0 ] && [ -s "$NOTIFY_TEST_DIR/last_mail.eml" ]; then
+    pass "v-backup-user-notify-hook honors RESTIC_SUPPRESS_NATIVE_EMAIL=1 for restic only"
+else
+    fail "v-backup-user-notify-hook RESTIC_SUPPRESS_NATIVE_EMAIL=1 failed (restic_rc=$sup_restic_rc suppressed=$restic_suppressed classic_rc=$sup_classic_rc)"
+fi
+
+# #83-9, #83-6: v-backup-users-notify-hook valid VERIFY_BADGE HTML, /backup/<archive>.log scan, and v-backup-user-hook cloud fail scan
+rm -f "$NOTIFY_TEST_DIR/backup/alice.log" "$NOTIFY_TEST_DIR/backup/newuser.log"
+cat > "$NOTIFY_TEST_DIR/backup/alice.${TODAY_STR}_03-30-00.log" << 'EOF'
+2026-12-08 03:30:10 Fatal: archive upload aborted
+EOF
+cat > "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups" << 'EOF'
+#!/bin/bash
+echo "status=BACKUP_VERIFY_FAILED"
+exit 1
+EOF
+chmod +x "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups"
+: > "$NOTIFY_TEST_DIR/last_mail.eml"
+HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" BACKUP_NOTIFY_CONF="$NOTIFY_TEST_DIR/missing-bn.conf" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
+badge_ok=false
+arch_log_ok=false
+grep -Fq '<span style="color:#F44336; font-size:11px;">(+verify)</span>' "$NOTIFY_TEST_DIR/last_mail.eml" && badge_ok=true
+grep -q "CONTAINS ERRORS" "$NOTIFY_TEST_DIR/last_mail.eml" && grep -q "alice" "$NOTIFY_TEST_DIR/last_mail.eml" && arch_log_ok=true
+rm -f "$NOTIFY_TEST_DIR/backup/alice.${TODAY_STR}_03-30-00.log" "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups"
+
+symlink_escape_ok=true
+if [ "$HAS_POSIX_SYMLINKS" = true ]; then
+    printf '2026-12-08 03:30:10 Fatal: outside backup root\n' > "$BCP_DIR/outside_fatal.log"
+    ln -s "$BCP_DIR/outside_fatal.log" "$NOTIFY_TEST_DIR/backup/alice.${TODAY_STR}_03-30-00.log"
+    HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" BACKUP_NOTIFY_CONF="$NOTIFY_TEST_DIR/missing-bn.conf" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
+    grep -q "ALL SUCCESSFUL" "$NOTIFY_TEST_DIR/last_mail.eml" || symlink_escape_ok=false
+    rm -f "$NOTIFY_TEST_DIR/backup/alice.${TODAY_STR}_03-30-00.log"
+fi
+
+sed "s|^BACKUP_DIR=\"/backup\"|BACKUP_DIR=\"$BCP_DIR/cloud_bkp\"|" "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-hook" > "$BCP_DIR/v-backup-user-hook-sb"
+mkdir -p "$BCP_DIR/cloud_bkp"
+printf '2026-12-08 03:30:10 Fatal: B2 upload failed\n' > "$BCP_DIR/cloud_bkp/alice.log"
+printf '2026-12-08 03:30:10 B2 upload aborted\n' > "$BCP_DIR/cloud_bkp/alice.${TODAY_STR}_03-30-00.log"
+CLOUD_FAIL_FILE="$BCP_DIR/cloud_failed.list"
+rm -f "$CLOUD_FAIL_FILE"
+BACKUP_RUN_FAIL_FILE="$CLOUD_FAIL_FILE" bash "$BCP_DIR/v-backup-user-hook-sb" "alice" "alice.${TODAY_STR}_03-30-00.tar"
+if [ "$badge_ok" = true ] && [ "$arch_log_ok" = true ] && [ "$symlink_escape_ok" = true ] && \
+   [ -f "$CLOUD_FAIL_FILE" ] && grep -Fxq "alice" "$CLOUD_FAIL_FILE" && \
+   [ ! -e "$BCP_DIR/cloud_bkp/alice.log" ] && [ ! -e "$BCP_DIR/cloud_bkp/alice.${TODAY_STR}_03-30-00.log" ]; then
+    pass "v-backup-users-notify-hook renders valid VERIFY_BADGE HTML, scans <archive>.log, and v-backup-user-hook records cloud-only failures"
+else
+    fail "v-backup-users-notify-hook / v-backup-user-hook regression failed (badge=$badge_ok arch=$arch_log_ok sym=$symlink_escape_ok)"
+fi
+
+# #83-7 & #83-10: lib/hestia.sh ls -- separator, PHP folder leading '/' guard, and .log symlink cleanup (v3)
+cat > "$BCP_DIR/hestia/bin/v-list-user-files-restic" << 'EOF'
+#!/bin/bash
+# hestia-restic-nolock-v1: read-only file listing without remote B2 lock
+restic --no-lock --repo "${REPO%/}/$user" --password-file "$USER_DATA/restic.conf" --json ls "$snapshot" "$folder"
+EOF
+cat > "$BCP_DIR/hestia/bin/v-delete-user-backup" << 'EOF'
+#!/bin/bash
+backup_folder="$BACKUP"
+rm -f "$backup_folder/$2"
+EOF
+chmod +x "$BCP_DIR/hestia/bin/v-list-user-files-restic" "$BCP_DIR/hestia/bin/v-delete-user-backup"
+
+ls_patch_ok=false
+if bash -c "set -e; HESTIA='$BCP_DIR/hestia'; _log() { :; }; source '$BCP_DIR/hestia_lib_sb.sh'; patch_restic_read_and_delete; patch_restic_read_and_delete; patch_delete_command; patch_delete_command" && \
+   bash -n "$BCP_DIR/hestia/bin/v-list-user-files-restic" && \
+   bash -n "$BCP_DIR/hestia/bin/v-delete-user-backup" && \
+   grep -q -- '--no-lock --repo .* --json ls -- "\$snapshot"' "$BCP_DIR/hestia/bin/v-list-user-files-restic" && \
+   grep -q 'hestia-backup-symlink-handler-v3' "$BCP_DIR/hestia/bin/v-delete-user-backup" && \
+   grep -q 'rm -f -- "\$backup_folder/\${2%.tar}\.log"' "$BCP_DIR/hestia/bin/v-delete-user-backup" && \
+   grep -q 'substr(\$_GET\["folder"\], 0, 1) !== "/"' "$REPO_ROOT/scripts/backup-core-patches/lib/hestia.sh"; then
+    ls_patch_ok=true
+fi
+
+php_folder_ok=true
+if command -v php >/dev/null 2>&1; then
+    php_folder_ok=false
+    if php -r '
+        $src = file_get_contents($argv[1]);
+        assert(preg_match("/if \(!is_string\(\$_GET\[\"folder\"\]\).*?exit\(\);\s*\}/s", $src, $m) === 1);
+        $check = function($val) use ($m) {
+            $_GET["folder"] = $val;
+            $code = str_replace(["header(\"Location: /list/backup/incremental/\");", "exit();"], ["return \"BLOCKED\";", ""], $m[0]);
+            $fn = eval("return function() { " . $code . " return \"OK\"; };");
+            return $fn();
+        };
+        assert($check("relative/path") === "BLOCKED");
+        assert($check("/home/alice\0/evil") === "BLOCKED");
+        assert($check("/home/alice") === "OK");
+    ' "$REPO_ROOT/scripts/backup-core-patches/lib/hestia.sh"; then
+        php_folder_ok=true
+    fi
+fi
+
+del_sym_ok=true
+if [ "$HAS_POSIX_SYMLINKS" = true ]; then
+    mkdir -p "$BCP_DIR/del_bkp/2026/12_DECEMBER/alice"
+    printf 'tar' > "$BCP_DIR/del_bkp/2026/12_DECEMBER/alice/alice.2026-12-08.tar"
+    printf 'log' > "$BCP_DIR/del_bkp/2026/12_DECEMBER/alice/alice.2026-12-08.log"
+    ln -s "$BCP_DIR/del_bkp/2026/12_DECEMBER/alice/alice.2026-12-08.tar" "$BCP_DIR/del_bkp/alice.2026-12-08.tar"
+    ln -s "$BCP_DIR/del_bkp/2026/12_DECEMBER/alice/alice.2026-12-08.log" "$BCP_DIR/del_bkp/alice.2026-12-08.log"
+    BACKUP="$BCP_DIR/del_bkp" bash "$BCP_DIR/hestia/bin/v-delete-user-backup" "alice" "alice.2026-12-08.tar"
+    if [ -e "$BCP_DIR/del_bkp/alice.2026-12-08.tar" ] || [ -e "$BCP_DIR/del_bkp/alice.2026-12-08.log" ] || \
+       [ -e "$BCP_DIR/del_bkp/2026/12_DECEMBER/alice/alice.2026-12-08.log" ]; then
+        del_sym_ok=false
+    fi
+fi
+
+if [ "$ls_patch_ok" = true ] && [ "$php_folder_ok" = true ] && [ "$del_sym_ok" = true ]; then
+    pass "lib/hestia.sh adds --json ls -- separator, validates PHP folder leading '/', and cleans .log symlinks (v3)"
+else
+    fail "lib/hestia.sh ls -- / PHP folder / .log symlink test failed (ls=$ls_patch_ok php=$php_folder_ok sym=$del_sym_ok)"
+fi
+
 # Verify v-github-mirror redaction (#20) and scheduled vs manual fatal/panel bell gating (#6) (pure Bash)
 : > "$NOTIFY_TEST_DIR/panel_bells.log"
 : > "$NOTIFY_TEST_DIR/gm_redact.log"
@@ -2822,6 +3131,62 @@ if bash -c "
     pass "v-github-mirror redacts token/ssh/PAT secrets (#20), honors OPT_SCHEDULED_ONLY (#6), and preserves unread cards on add failure"
 else
     fail "v-github-mirror Bash redaction (#20), OPT_SCHEDULED_ONLY (#6), or safe add-before-delete test failed"
+fi
+
+# Wave 1 GitHub Mirror (#94 #81-2): SSH routing for ssh://, git@gitlab.com:..., and git@github.com:... with vault SSH key (pure Bash)
+GM_SSH_DIR="$SAND_DIR/gm_ssh_test"
+mkdir -p "$GM_SSH_DIR/bin" "$GM_SSH_DIR/stage" "$GM_SSH_DIR/home"
+cat > "$GM_SSH_DIR/bin/git" << EOF
+#!/bin/bash
+if [ "\$1" = "init" ]; then
+    shift
+    /usr/bin/git init "\$@" 2>/dev/null || git.exe init "\$@" 2>/dev/null || true
+    exit 0
+fi
+printf 'SSH=%s|HDR=%s|ARGS=%s\n' "\${GIT_SSH_COMMAND:-}" "\${GIT_CONFIG_VALUE_0:-}" "\$*" >> "$GM_SSH_DIR/git_calls.log"
+if printf '%s\n' "\$*" | grep -q 'ls-remote'; then
+    printf '0123456789abcdef0123456789abcdef01234567\trefs/heads/main\n'
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$GM_SSH_DIR/bin/git"
+: > "$GM_SSH_DIR/git_calls.log"
+if PATH="$GM_SSH_DIR/bin:$PATH" bash -c "
+    set -e
+    STAGE_BASE='$GM_SSH_DIR/stage'
+    MIN_STAGE_FREE_MB=0
+    GIT_NET_SSH='ssh -o BatchMode=yes'
+    source '$GM_FN_SCRIPT'
+    _is_ssh_only_repo_url 'ssh://git@github.com/org/priv.git'
+    _is_ssh_only_repo_url 'git@gitlab.com:org/priv.git'
+    ! _is_ssh_only_repo_url 'git@github.com:org/priv.git'
+    ! _is_ssh_only_repo_url 'https://github.com/org/priv.git'
+
+    _load_scope_token() { printf 'ghp_admin_pat_123'; return 0; }
+    _prepare_admin_vault_ssh_key() { return 1; }
+    resolve_remote_ref 'ssh://git@github.com/org/priv.git' 'main' 'admin' '' 'default'
+    resolve_remote_ref 'git@gitlab.com:org/priv.git' 'main' 'admin' '' 'default'
+    REMOTE_REF='refs/heads/main'
+    sync_zip_archive 'alice' 'alice' '$GM_SSH_DIR/home' 'git@gitlab.com:org/priv.git' 'main' 'git/priv.zip' 'org/priv' 'admin' 'false' 'default' || true
+
+    # When vault SSH key IS configured, git@github.com:... must use SSH instead of PAT HTTPS
+    _prepare_admin_vault_ssh_key() { : > \"\$1\"; return 0; }
+    resolve_remote_ref 'git@github.com:org/priv.git' 'main' 'admin' '' 'default'
+
+    # When vault SSH key is absent and PAT exists, git@github.com:... falls back to HTTPS PAT
+    _prepare_admin_vault_ssh_key() { return 1; }
+    resolve_remote_ref 'git@github.com:org/priv.git' 'main' 'admin' '' 'default'
+" && \
+   [ "$(grep -c 'protocol.ssh.allow=always.*ls-remote -- ssh://git@github.com/org/priv.git' "$GM_SSH_DIR/git_calls.log")" -eq 1 ] && \
+   [ "$(grep -c 'protocol.ssh.allow=always.*ls-remote -- git@gitlab.com:org/priv.git' "$GM_SSH_DIR/git_calls.log")" -ge 1 ] && \
+   [ "$(grep -c 'protocol.ssh.allow=always.*fetch .*-- git@gitlab.com:org/priv.git' "$GM_SSH_DIR/git_calls.log")" -eq 1 ] && \
+   grep -q 'SSH=ssh -i .*/ssh\..*\.key .*ls-remote -- git@github.com:org/priv.git' "$GM_SSH_DIR/git_calls.log" && \
+   grep -q 'HDR=Authorization: Basic .*https://github.com/org/priv.git' "$GM_SSH_DIR/git_calls.log" && \
+   ! grep -q 'HDR=Authorization:.*ssh://\|HDR=Authorization:.*git@gitlab\.com' "$GM_SSH_DIR/git_calls.log"; then
+    pass "v-github-mirror routes ssh://, non-GitHub SSH, and vault-key git@github.com via SSH without falling into PAT HTTPS"
+else
+    fail "v-github-mirror SSH routing test failed: $(cat "$GM_SSH_DIR/git_calls.log" 2>/dev/null)"
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -3068,6 +3433,26 @@ EOF
         pass "v-github-mirror --inherited-lock-fd validates bounds, accepts non-9 FDs (11, 13), and reverts nonce on closed FD"
     else
         fail "v-github-mirror --inherited-lock-fd direct check failed (inv1=$inv_fd1_rc inv2=$inv_fd2_rc fd11=$e2e_fd11_rc fd13=$e2e_fd13_rc fd12=$e2e_fd12_closed_rc)"
+    fi
+
+    # #81-7: --audit skips sync lock acquisition even while MIRROR_LOCK_FILE is exclusively locked
+    : > "$GM_E2E_DIR/audit_lock.log"
+    printf 'ghp_dummy1234567890\n' > "$GM_E2E_DIR/audit.tok"
+    chmod 600 "$GM_E2E_DIR/audit.tok"
+    audit_lock_rc=0
+    (
+        flock -x 9
+        HESTIA="$GM_E2E_DIR/hestia" CONFIG_FILE="$GM_E2E_DIR/empty.conf" SETTINGS_FILE="$GM_E2E_DIR/e2e.settings" \
+        PREFS_FILE="$GM_E2E_DIR/missing-prefs.json" STATE_FILE="$GM_E2E_DIR/audit_lock_state.json" LOG_FILE="$GM_E2E_DIR/audit_lock.log" \
+        VAULT_DIR="$GM_E2E_DIR/vault" VAULT_KEY_FILE="$GM_E2E_DIR/.vkey" VAULT_LIB="$REPO_ROOT/scripts/github-mirror/lib/vault.py" \
+        TOKEN_FILE="$GM_E2E_DIR/audit.tok" GITHUB_API_AUDIT="false" GITHUB_API_BASE="disabled://127.0.0.1" \
+        MIRROR_LOCK_FILE="$GM_E2E_DIR/audit.lock" \
+        bash "$GM_E2E_DIR/v-github-mirror-sandbox" --audit >/dev/null 2>&1
+    ) 9>"$GM_E2E_DIR/audit.lock" || audit_lock_rc=$?
+    if [ "$audit_lock_rc" -eq 0 ] && ! grep -q "Another instance is already running" "$GM_E2E_DIR/audit_lock.log"; then
+        pass "v-github-mirror --audit skips sync lock acquisition while another sync holds MIRROR_LOCK_FILE"
+    else
+        fail "v-github-mirror --audit unexpectedly blocked on MIRROR_LOCK_FILE (rc=$audit_lock_rc)"
     fi
 
     # P1 #1 Part B: v-github-mirror-ctl sync --async spawns real child inheriting non-9 FD > 9 without preexec_fn FD 9 dup
@@ -3383,7 +3768,132 @@ else
     fail "v-github-mirror-ctl Wave 1 regression test failed"
 fi
 
-# Regressions #7, #8, #9, #18: Web UI index.php & list_backup_github.php structural checks
+# Wave 1 GitHub Mirror (#94) Python-backed regressions: scoped drift clearing, non-nonce SYNCING revert,
+# non-admin AUDIT_IGNORE_REPOS isolation, URLError/403 skipping 60s cache, and vault.py atomic ensure_master_key
+GM_W1_DIR="$SAND_DIR/gm_wave1_py"
+mkdir -p "$GM_W1_DIR/state" "$GM_W1_DIR/vault" "$GM_W1_DIR/cache" "$GM_W1_DIR/uconfs" "$GM_W1_DIR/home/admin" "$GM_W1_DIR/home/alice" "$GM_W1_DIR/hestia/conf" "$GM_W1_DIR/hestia/data/users/admin" "$GM_W1_DIR/hestia/data/users/alice"
+cat > "$GM_W1_DIR/hestia/conf/hestia.conf" << 'EOF'
+ROOT_USER='admin'
+EOF
+cat > "$GM_W1_DIR/hestia/data/users/admin/user.conf" << 'EOF'
+ROLE='admin'
+SUSPENDED='no'
+EOF
+cat > "$GM_W1_DIR/hestia/data/users/alice/user.conf" << 'EOF'
+ROLE='user'
+SUSPENDED='no'
+EOF
+if bash -c "
+    set -e
+    STATE_FILE='$GM_W1_DIR/state/drift-state.json'
+    STAGE_BASE='$GM_W1_DIR/stage'
+    OPT_SCOPE='admin'
+    source '$GM_FN_SCRIPT'
+    cat > \"\$STATE_FILE\" << 'JSONEOF'
+{
+  \"mirrors\": {
+    \"m_admin_resolved\": {\"managed_by\": \"admin\", \"user\": \"alice\", \"repo_url\": \"https://github.com/org/resolved.git\", \"status\": \"WARNING\", \"warnings\": [\"stale warn\"]},
+    \"m_admin_still\": {\"managed_by\": \"admin\", \"user\": \"bob\", \"repo_url\": \"https://github.com/org/still.git\", \"status\": \"WARNING\", \"warnings\": [\"old\"]},
+    \"m_user_other\": {\"managed_by\": \"user\", \"user\": \"charlie\", \"repo_url\": \"https://github.com/org/charlie.git\", \"status\": \"WARNING\", \"warnings\": [\"charlie warn\"]},
+    \"m_non_nonce\": {\"managed_by\": \"admin\", \"user\": \"alice\", \"repo_url\": \"https://github.com/org/nonnonce.git\", \"status\": \"SYNCING\", \"pre_sync_status\": \"OK\"},
+    \"m_other_nonce\": {\"managed_by\": \"admin\", \"user\": \"bob\", \"repo_url\": \"https://github.com/org/other.git\", \"status\": \"SYNCING\", \"pre_sync_status\": \"WARNING\", \"sync_nonce\": \"keepme\"}
+  }
+}
+JSONEOF
+    drift_lines='{\"mirror_id\":\"m_admin_still\",\"scope\":\"admin\",\"user\":\"bob\",\"slug\":\"org/still\",\"msg\":\"Archived repository\"}'
+    audited_mids=\$'m_admin_resolved\nm_admin_still'
+    _state_record_drift \"\$drift_lines\" 'admin' \"\$audited_mids\" '1'
+    _state_update_mirror 'm_admin_still' 'admin' 'bob' 'https://github.com/org/still.git' 'main' 'git/still' 'overwrite' '1' 'daily' 'daily' 'OK' '' '' '' '0' '1' ''
+    CURRENT_SYNC_MIRROR_ID='m_non_nonce'
+    CURRENT_SYNC_PRE_STATUS='OK'
+    OPT_SYNC_NONCE=''
+    ADMIN_EMAIL=''
+    FATAL_HANDLED='false'
+    _on_exit_mirror 1 123
+" && python3 - "$GM_W1_DIR/state/drift-state.json" "$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" "$REPO_ROOT/scripts/github-mirror/lib/vault.py" "$GM_W1_DIR" << 'PYEOF'
+import http.server, importlib.util, json, os, stat, subprocess, sys, threading
+
+state_path, ctl, vpath, wdir = sys.argv[1:5]
+st = json.load(open(state_path, "r", encoding="utf-8"))["mirrors"]
+assert st["m_admin_resolved"]["status"] == "OK" and st["m_admin_resolved"]["warnings"] == [], st["m_admin_resolved"]
+assert st["m_admin_still"]["status"] == "OK" and st["m_admin_still"]["warnings"] == [], st["m_admin_still"]
+assert st["m_user_other"]["status"] == "WARNING" and st["m_user_other"]["warnings"] == ["charlie warn"], st["m_user_other"]
+assert st["m_non_nonce"]["status"] == "OK", st["m_non_nonce"]
+assert st["m_other_nonce"]["status"] == "SYNCING" and st["m_other_nonce"]["sync_nonce"] == "keepme", st["m_other_nonce"]
+
+# vault.py ensure_master_key atomic creation & no leftover .tmp files
+spec = importlib.util.spec_from_file_location("gm_vault_w1", vpath)
+vmod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vmod)
+kfile = os.path.join(wdir, "vault", ".atomic.key")
+vdir = os.path.join(wdir, "vault", "slots")
+k1 = vmod.ensure_master_key(master_key_file=kfile, vault_dir=vdir)
+k2 = vmod.ensure_master_key(master_key_file=kfile, vault_dir=vdir)
+assert len(k1) == 32 and k1 == k2
+assert (stat.S_IMODE(os.stat(kfile).st_mode) & 0o777) == 0o400
+assert not [fn for fn in os.listdir(os.path.dirname(kfile)) if ".atomic.key.tmp." in fn]
+
+# Non-admin add/edit does NOT remove global AUDIT_IGNORE_REPOS & HTTP 403/URLError skips 60s catalog cache
+class ErrHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(403)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"message":"Forbidden"}')
+    def log_message(self, *args):
+        return
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), ErrHandler)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+try:
+    env = dict(os.environ)
+    env["HESTIA"] = os.path.join(wdir, "hestia")
+    env["HOME_ROOT"] = os.path.join(wdir, "home")
+    env["CONFIG_FILE"] = os.path.join(wdir, "gm.conf")
+    env["SETTINGS_FILE"] = os.path.join(wdir, "gm.settings")
+    env["QUOTAS_FILE"] = os.path.join(wdir, "quotas.json")
+    env["PREFS_FILE"] = os.path.join(wdir, "prefs.json")
+    env["USER_CONF_DIR"] = os.path.join(wdir, "uconfs")
+    env["VAULT_DIR"] = vdir
+    env["VAULT_KEY_FILE"] = kfile
+    env["STATE_FILE"] = os.path.join(wdir, "ctl-state.json")
+    env["CACHE_DIR"] = os.path.join(wdir, "cache")
+    env["LOG_FILE"] = os.path.join(wdir, "gm.log")
+    env["HESTIA_MIRROR_CTL_TEST_MODE"] = "1"
+    open(env["CONFIG_FILE"], "w").close()
+
+    subprocess.check_call([ctl, "settings-set", "--actor", "admin", "--audit-ignore-repos", "org/keep-ignored"], env=env, stdout=subprocess.DEVNULL)
+    subprocess.check_call([ctl, "add", "--actor", "alice", "--user", "alice", "--repo", "https://github.com/org/keep-ignored.git", "--branch", "main", "--dest", "git/keep-ignored"], env=env, stdout=subprocess.DEVNULL)
+    after_u = json.loads(subprocess.check_output([ctl, "settings-get", "--actor", "admin"], env=env, text=True))
+    assert after_u["settings"]["audit_ignore_repos"] == "org/keep-ignored", after_u
+
+    env["GITHUB_API_BASE"] = f"http://127.0.0.1:{port}"
+    subprocess.run([ctl, "token-set", "--actor", "admin", "--scope", "admin"], input="ghp_test_403\n", text=True, env=env, check=True, stdout=subprocess.DEVNULL)
+    repos_403 = json.loads(subprocess.check_output([ctl, "repos", "--refresh", "--actor", "admin"], env=env, text=True))
+    assert "403" in (repos_403.get("error") or ""), repos_403
+    assert not [fn for fn in os.listdir(env["CACHE_DIR"]) if fn.endswith(".json")], os.listdir(env["CACHE_DIR"])
+
+    # URLError in cmd_token_test returns valid:false JSON cleanly without caching or crashing
+    srv.shutdown()
+    tok_urlerr = json.loads(subprocess.check_output([ctl, "token-test", "--actor", "admin", "--scope", "admin"], env=env, text=True))
+    assert tok_urlerr["valid"] is False and "failed" in tok_urlerr["error"].lower(), tok_urlerr
+    repos_urlerr = json.loads(subprocess.check_output([ctl, "repos", "--refresh", "--actor", "admin"], env=env, text=True))
+    assert "failed to contact" in (repos_urlerr.get("error") or "").lower(), repos_urlerr
+    assert not [fn for fn in os.listdir(env["CACHE_DIR"]) if fn.endswith(".json")], os.listdir(env["CACHE_DIR"])
+finally:
+    try:
+        srv.shutdown()
+    except Exception:
+        pass
+PYEOF
+then
+    pass "Wave 1 GitHub Mirror Python regressions (scoped drift clear, non-nonce revert, non-admin ignore isolation, 403/URLError cache skip, atomic master key) passed"
+else
+    fail "Wave 1 GitHub Mirror Python regressions failed"
+fi
+
+# Regressions #7, #8, #9, #18, Wave1 #81-1: Web UI index.php & list_backup_github.php structural checks
 if python3 - "$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" "$REPO_ROOT/scripts/github-mirror/web/templates/list_backup_github.php" << 'PYEOF'
 import sys
 idx_src = open(sys.argv[1], "r", encoding="utf-8").read()
@@ -3403,21 +3913,25 @@ assert 'if (!is_array($decoded_logs) || !is_array($decoded_logs["lines"] ?? null
 assert 'if ($list_res["rc"] === 0 && is_array($list_data))' in idx_src
 assert '!res.ok || !data || typeof data !== \'object\'' in tpl_src and 'pre.textContent' in tpl_src
 
-# #18: Bell toolbar dropdown gated on !$gm_read_only && ($gm_is_admin || $gm_allow_user), manual-only label & expected_actor hidden input
+# #18 & #81-1: Bell toolbar dropdown gated, expected_actor / expected_is_admin / expected_scope, and 409 polling stop
 assert '!$gm_read_only && ($gm_is_admin || $gm_allow_user)' in tpl_src
 assert 'Bell: Off (Manual)' in tpl_src
 assert 'name="expected_actor"' in tpl_src
+assert 'name="expected_is_admin"' in tpl_src
+assert 'name="expected_scope"' in tpl_src
+assert 'function gm_expected_context_ok(' in idx_src
+assert 'http_response_code(409);' in idx_src and 'r.status === 409' in tpl_src
 PYEOF
 then
-    pass "GitHub Mirror Web UI structural checks (#7, #8, #9, #18) passed"
+    pass "GitHub Mirror Web UI structural checks (#7, #8, #9, #18, #81-1) passed"
 else
-    fail "GitHub Mirror Web UI structural checks (#7, #8, #9, #18) failed"
+    fail "GitHub Mirror Web UI structural checks (#7, #8, #9, #18, #81-1) failed"
 fi
 fi
 
-# Runtime PHP CLI checks for index.php (#7, #8, #9) when php is installed
+# Runtime PHP CLI checks for index.php (#7, #8, #9, #81-1) when php is installed
 if ! command -v php >/dev/null 2>&1; then
-    skip "GitHub Mirror Web UI PHP runtime checks (#7, #8, #9) skipped (php not installed)"
+    skip "GitHub Mirror Web UI PHP runtime checks (#7, #8, #9, #81-1) skipped (php not installed)"
 else
     PHP_UI_DIR="$SAND_DIR/php_ui_test"
     mkdir -p "$PHP_UI_DIR/inc"
@@ -3460,10 +3974,11 @@ EOF
     chmod +x "$PHP_UI_DIR/mock-sudo"
     sed "s|/usr/bin/sudo|$PHP_UI_DIR/mock-sudo|g" "$REPO_ROOT/scripts/github-mirror/web/list_backup_github/index.php" > "$PHP_UI_DIR/index.php"
 
-    if php -r '
+    if php -d zend.assertions=1 -d assert.exception=1 -r '
         $dir = $argv[1];
         $log = $dir . "/sudo.log";
         $run = function(array $env, string $setup) use ($dir, $log) {
+            @unlink($log);
             $code = "<?php\n"
                 . "\$_SERVER[\"DOCUMENT_ROOT\"] = " . var_export($dir, true) . ";\n"
                 . "\$_SERVER[\"REQUEST_URI\"] = \"/list/backup/github/\";\n"
@@ -3488,9 +4003,9 @@ EOF
         };
 
         // #7: settings_set omits --user-allowed-schedules when not submitted, passes when submitted
-        $r7a = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"settings_set\",\"default_schedule\"=>\"daily\"];");
-        assert(strpos($r7a["args"], "--user-allowed-schedules") === false, "unexpected --user-allowed-schedules: " . $r7a["args"]);
-        $r7b = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"settings_set\",\"default_schedule\"=>\"daily\",\"user_allowed_schedules\"=>[\"daily\",\"manual\"]];");
+        $r7a = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"settings_set\",\"expected_actor\"=>\"customadmin\",\"expected_is_admin\"=>\"1\",\"default_schedule\"=>\"daily\"];");
+        assert(strpos($r7a["args"], "settings-set --actor customadmin") !== false && strpos($r7a["args"], "--user-allowed-schedules") === false, "unexpected settings_set args: " . $r7a["args"]);
+        $r7b = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"settings_set\",\"expected_actor\"=>\"customadmin\",\"expected_is_admin\"=>\"1\",\"default_schedule\"=>\"daily\",\"user_allowed_schedules\"=>[\"daily\",\"manual\"]];");
         assert(strpos($r7b["args"], "--user-allowed-schedules daily,manual") !== false, "missing --user-allowed-schedules: " . $r7b["args"]);
 
         // #8: impersonated session prepends --impersonated
@@ -3500,24 +4015,56 @@ EOF
         // #9: fail-closed JSON decode on initial list, audit, and ajax=logs
         $r9a = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\";");
         assert(!empty($r9a["state"]["err"]) && $r9a["state"]["payload_err"] === 0, "list bad json did not fail closed");
-        $r9b = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"audit\"];");
-        assert(!empty($r9b["state"]["err"]), "audit bad json did not set gm_error_msg");
-        $r9c = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\"; \$_GET=[\"ajax\"=>\"logs\",\"token\"=>\"tok\"];");
+        $r9b = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"audit\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\"];");
+        assert(!empty($r9b["state"]["err"]) && strpos($r9b["args"], "audit --json --actor alice") !== false, "audit bad json did not invoke audit or set gm_error_msg: " . $r9b["args"]);
+        $r9c = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\"; \$_GET=[\"ajax\"=>\"logs\",\"token\"=>\"tok\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\"];");
         $j9c = json_decode($r9c["out"], true);
         assert($r9c["state"]["code"] === 500 && is_array($j9c) && !empty($j9c["error"]), "ajax=logs bad json did not return 500");
-        $r9d = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\"; \$_GET=[\"ajax\"=>\"logs\",\"download\"=>\"1\",\"token\"=>\"tok\"];");
+        $r9d = $run(["MOCK_CTL_MODE" => "bad_json"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\"; \$_GET=[\"ajax\"=>\"logs\",\"download\"=>\"1\",\"token\"=>\"tok\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\"];");
         assert($r9d["state"]["code"] === 500 && strpos($r9d["out"], "Failed to parse logs") !== false, "ajax=logs download bad json did not return 500");
 
-        // P2 #5: stale impersonation tab expected_actor mismatch fails closed without calling prefs-set
-        $r_stale = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"admin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"prefs_set\",\"expected_actor\"=>\"alice\",\"panel_bell\"=>\"off\"];");
+        // P2 #5 & #81-1: expected_actor / expected_is_admin / expected_scope checks across POST & AJAX
+        $r_stale = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"admin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"prefs_set\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\",\"panel_bell\"=>\"off\"];");
         assert(!empty($r_stale["state"]["err"]) && strpos($r_stale["args"], "prefs-set") === false, "stale expected_actor unexpectedly called prefs-set: " . $r_stale["args"]);
 
-        $r_prefs_ok = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"prefs_set\",\"expected_actor\"=>\"alice\",\"panel_bell\"=>\"off\"];");
-        assert(empty($r_prefs_ok["state"]["err"]) && strpos($r_prefs_ok["args"], "prefs-set --actor alice --panel-bell off") !== false, "matching expected_actor failed to invoke prefs-set: " . $r_prefs_ok["args"]);
+        $r_prefs_ok = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"prefs_set\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\",\"panel_bell\"=>\"off\"];");
+        assert(empty($r_prefs_ok["state"]["err"]) && strpos($r_prefs_ok["args"], "prefs-set --actor alice --panel-bell off") !== false, "matching expected_actor/expected_is_admin failed to invoke prefs-set: " . $r_prefs_ok["args"]);
+
+        // #81-1: token_set stale-tab / scope=admin PAT leak blocked when impersonating or non-admin
+        $r_tok_stale_imp = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"look\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"token_set\",\"expected_actor\"=>\"customadmin\",\"expected_is_admin\"=>\"1\",\"scope\"=>\"admin\",\"expected_scope\"=>\"admin\",\"pat\"=>\"ghp_leak_guard\"];");
+        assert(!empty($r_tok_stale_imp["state"]["err"]) && strpos($r_tok_stale_imp["args"], "token-set") === false, "stale impersonated token_set leaked PAT: " . $r_tok_stale_imp["args"]);
+
+        $r_tok_scope_mismatch = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"token_set\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\",\"scope\"=>\"admin\",\"expected_scope\"=>\"user\",\"pat\"=>\"ghp_leak_guard\"];");
+        assert(!empty($r_tok_scope_mismatch["state"]["err"]) && strpos($r_tok_scope_mismatch["args"], "token-set") === false, "scope/expected_scope mismatch unexpectedly called token-set: " . $r_tok_scope_mismatch["args"]);
+
+        $r_tok_nonadmin_adm = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"token_set\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\",\"scope\"=>\"admin\",\"expected_scope\"=>\"admin\",\"pat\"=>\"ghp_leak_guard\"];");
+        assert(!empty($r_tok_nonadmin_adm["state"]["err"]) && strpos($r_tok_nonadmin_adm["args"], "token-set") === false, "non-admin scope=admin unexpectedly called token-set: " . $r_tok_nonadmin_adm["args"]);
+
+        $r_tok_user_ok = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"token_set\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\",\"scope\"=>\"user\",\"expected_scope\"=>\"user\",\"pat\"=>\"ghp_user_ok\"];");
+        assert(empty($r_tok_user_ok["state"]["err"]) && strpos($r_tok_user_ok["args"], "token-set --actor alice --scope user") !== false, "valid user token_set failed: " . $r_tok_user_ok["args"]);
+
+        // #81-1: stale add & sync_all blocked; matching sync_all allowed
+        $r_add_stale = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"look\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"add\",\"expected_actor\"=>\"customadmin\",\"expected_is_admin\"=>\"1\",\"repo_url\"=>\"https://github.com/org/demo.git\",\"dest_slug\"=>\"demo\"];");
+        assert(!empty($r_add_stale["state"]["err"]) && $r_add_stale["args"] === "", "stale add unexpectedly invoked ctl: " . $r_add_stale["args"]);
+
+        $r_syncall_stale = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"sync_all\",\"expected_actor\"=>\"alice\",\"expected_is_admin\"=>\"0\"];");
+        assert(!empty($r_syncall_stale["state"]["err"]) && $r_syncall_stale["args"] === "", "stale sync_all unexpectedly invoked ctl: " . $r_syncall_stale["args"]);
+
+        $r_syncall_ok = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"POST\"; \$_POST=[\"token\"=>\"tok\",\"action\"=>\"sync_all\",\"expected_actor\"=>\"customadmin\",\"expected_is_admin\"=>\"1\"];");
+        assert(empty($r_syncall_ok["state"]["err"]) && strpos($r_syncall_ok["args"], "sync --actor customadmin --all --async") !== false, "valid sync_all failed: " . $r_syncall_ok["args"]);
+
+        // #81-1: AJAX endpoints return HTTP 409 JSON on stale context (and 303 + error on download)
+        foreach (["status", "repos", "logs"] as $ajax_ep) {
+            $r_409 = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"admin\",\"user\"=>\"customadmin\",\"look\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\"; \$_GET=[\"ajax\"=>\"$ajax_ep\",\"token\"=>\"tok\",\"expected_actor\"=>\"customadmin\",\"expected_is_admin\"=>\"1\"];");
+            $j_409 = json_decode($r_409["out"], true);
+            assert($r_409["state"]["code"] === 409 && is_array($j_409) && !empty($j_409["error"]) && $r_409["args"] === "", "ajax=$ajax_ep stale context did not return 409: code=" . $r_409["state"]["code"] . " out=" . $r_409["out"]);
+        }
+        $r_dl_stale = $run(["MOCK_CTL_MODE" => "ok_list"], "\$_SESSION=[\"userContext\"=>\"user\",\"user\"=>\"alice\",\"token\"=>\"tok\"]; \$_SERVER[\"REQUEST_METHOD\"]=\"GET\"; \$_GET=[\"ajax\"=>\"download\",\"id\"=>\"abcdef12\",\"token\"=>\"tok\",\"expected_actor\"=>\"customadmin\",\"expected_is_admin\"=>\"1\"];");
+        assert(!empty($r_dl_stale["state"]["err"]) && $r_dl_stale["args"] === "", "ajax=download stale context did not block");
     ' "$PHP_UI_DIR"; then
-        pass "GitHub Mirror Web UI PHP CLI runtime checks (#7, #8, #9, P2 #5 expected_actor) passed"
+        pass "GitHub Mirror Web UI PHP CLI runtime checks (#7, #8, #9, P2 #5, #81-1 stale-tab context) passed"
     else
-        fail "GitHub Mirror Web UI PHP CLI runtime checks (#7, #8, #9, P2 #5 expected_actor) failed"
+        fail "GitHub Mirror Web UI PHP CLI runtime checks (#7, #8, #9, P2 #5, #81-1) failed"
     fi
 fi
 
@@ -3525,6 +4072,292 @@ if bash "$REPO_ROOT/tests/mcp-integration.test.sh"; then
     pass "MCP integration suite passed (manifest check, v-system-report --no-email, install.sh lock-busy)"
 else
     fail "MCP integration regression suite failed"
+fi
+
+# Wave 1 Ops Scripts (#92) Regressions:
+OPS_DIR="$SAND_DIR/ops_wave1"
+mkdir -p "$OPS_DIR/bin" "$OPS_DIR/lr/logrotate.d" "$OPS_DIR/lr/bak"
+
+# #80-1 & #80-2: v-optimize-logrotate logrotate -d false "error" rollback & nginx postrotate without /run/nginx.pid
+sed \
+    -e 's|^if \[ "\$(id -u)" -ne 0 \]; then$|if false; then|' \
+    -e "s|/etc/logrotate\.d|$OPS_DIR/lr/logrotate.d|g" \
+    -e "s|/var/backups/hestiacp-useful-tools/logrotate-optimize|$OPS_DIR/lr/bak|g" \
+    -e "s|/var/log/apache2/domains|$OPS_DIR/lr/apache_domains|g" \
+    -e "s|/var/log|$OPS_DIR/lr/varlog|g" \
+    -e "s|/run/nginx.pid|$OPS_DIR/lr/missing_nginx.pid|g" \
+    "$REPO_ROOT/scripts/logrotate-optimize/v-optimize-logrotate" > "$OPS_DIR/v-optimize-logrotate-sb"
+chmod +x "$OPS_DIR/v-optimize-logrotate-sb"
+mkdir -p "$OPS_DIR/lr/varlog" "$OPS_DIR/lr/apache_domains"
+printf 'orig-nginx\n' > "$OPS_DIR/lr/logrotate.d/nginx"
+cat > "$OPS_DIR/bin/install" << 'EOF'
+#!/bin/bash
+if [ "$1" = "-d" ]; then
+    mkdir -p "${@: -1}"
+else
+    cp -f "${@: -2:1}" "${@: -1}"
+fi
+EOF
+cat > "$OPS_DIR/bin/nginx" << 'EOF'
+#!/bin/bash
+exit 0
+EOF
+cat > "$OPS_DIR/bin/logrotate" << 'EOF'
+#!/bin/bash
+if [ "${MOCK_LR_MODE:-ok_with_error_path}" = "real_error" ]; then
+    echo "error: nginx:1 unknown option 'badopt'" >&2
+    exit 1
+fi
+echo "reading config file $2"
+echo "considering log /var/log/nginx/error.log" >&2
+exit 0
+EOF
+chmod +x "$OPS_DIR/bin/install" "$OPS_DIR/bin/nginx" "$OPS_DIR/bin/logrotate"
+lr_ok_out=$(LC_ALL=C PATH="$OPS_DIR/bin:$PATH" MOCK_LR_MODE=ok_with_error_path bash "$OPS_DIR/v-optimize-logrotate-sb" 2>&1)
+lr_ok_rc=$?
+postrot_rc=0
+sh -c '[ ! -f "'"$OPS_DIR"'/lr/missing_nginx.pid" ] || kill -USR1 $(cat "'"$OPS_DIR"'/lr/missing_nginx.pid")' >/dev/null 2>&1 || postrot_rc=$?
+rm -rf "$OPS_DIR/lr/bak"/*
+printf 'orig-nginx\n' > "$OPS_DIR/lr/logrotate.d/nginx"
+lr_bad_rc=0
+lr_bad_out=$(LC_ALL=C PATH="$OPS_DIR/bin:$PATH" MOCK_LR_MODE=real_error bash "$OPS_DIR/v-optimize-logrotate-sb" 2>&1) || lr_bad_rc=$?
+if [ "$lr_ok_rc" -eq 0 ] && \
+   printf '%s\n' "$lr_ok_out" | grep -q 'is valid' && \
+   ! printf '%s\n' "$lr_ok_out" | grep -q 'Restoring backups' && \
+   [ "$postrot_rc" -eq 0 ] && \
+   grep -q '\[ ! -f /run/nginx.pid \] || kill -USR1' "$REPO_ROOT/scripts/logrotate-optimize/v-optimize-logrotate" && \
+   [ "$lr_bad_rc" -ne 0 ] && \
+   printf '%s\n' "$lr_bad_out" | grep -q '\[RESTORED\]' && \
+   grep -Fxq 'orig-nginx' "$OPS_DIR/lr/logrotate.d/nginx"; then
+    pass "v-optimize-logrotate accepts /var/log/nginx/error.log in logrotate -d, keeps postrotate rc=0 without PID, and rolls back on real error:"
+else
+    fail "v-optimize-logrotate regression failed (ok_rc=$lr_ok_rc postrot=$postrot_rc bad_rc=$lr_bad_rc)"
+fi
+
+# #80-3 & #80-4: v-harden-server Nginx ..\|%2e%2e alternation regex & Fail2Ban actionban grep -Fq
+harden_regex_ok=false
+ng_uri_line=$(grep -F 'if ($request_uri ~* ' "$REPO_ROOT/scripts/server-hardening/v-harden-server" | head -n 1)
+if command -v node >/dev/null 2>&1; then
+    if node -e '
+        const line = process.argv[1];
+        const m = line.match(/~\*\s+"(.*)"\)/);
+        if (!m) process.exit(1);
+        const unescaped = m[1].replace(/\\\\/g, "\\").replace(/\\"/g, "\"");
+        const re = new RegExp(unescaped, "i");
+        if (!re.test("/wp-config.php")) process.exit(2);
+        if (!re.test("/../etc/passwd")) process.exit(3);
+        if (!re.test("/..\\etc/passwd")) process.exit(4);
+        if (!re.test("/%2e%2e/etc/passwd")) process.exit(5);
+        if (re.test("/normal/index.html")) process.exit(6);
+    ' "$ng_uri_line"; then
+        harden_regex_ok=true
+    fi
+elif command -v python3 >/dev/null 2>&1; then
+    if python3 - "$ng_uri_line" << 'PYEOF'
+import re, sys
+m = re.search(r'~\*\s+"(.*)"\)', sys.argv[1])
+assert m
+unesc = m.group(1).replace("\\\\", "\\").replace('\\"', '"')
+rx = re.compile(unesc, re.IGNORECASE)
+assert rx.search("/wp-config.php") and rx.search("/../etc/passwd") and rx.search("/..\\etc/passwd") and rx.search("/%2e%2e/etc/passwd")
+assert not rx.search("/normal/index.html")
+PYEOF
+    then
+        harden_regex_ok=true
+    fi
+else
+    grep -Fq '\.\.\\\\|%2e%2e' "$REPO_ROOT/scripts/server-hardening/v-harden-server" && harden_regex_ok=true
+fi
+
+HBAN_DIR="$OPS_DIR/hban"
+mkdir -p "$HBAN_DIR/hestia/bin" "$HBAN_DIR/hestia/data/firewall" "$HBAN_DIR/bin"
+printf "IP='192.0.2.44' CHAIN='SSH' TIME='00:00:00' DATE='2026-01-01'\n" > "$HBAN_DIR/hestia/data/firewall/banlist.conf"
+cat > "$HBAN_DIR/hestia/bin/v-add-firewall-ban" << 'EOF'
+#!/bin/bash
+exit 0
+EOF
+cat > "$HBAN_DIR/bin/iptables" << EOF
+#!/bin/bash
+if [ "\$1" = "-C" ]; then
+    exit 1
+elif [ "\$1" = "-I" ]; then
+    printf '%s\n' "\$*" >> "$HBAN_DIR/ipt_insert.log"
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "$HBAN_DIR/hestia/bin/v-add-firewall-ban" "$HBAN_DIR/bin/iptables"
+: > "$HBAN_DIR/ipt_insert.log"
+actionban_line=$(grep -F 'actionban = ' "$REPO_ROOT/scripts/server-hardening/v-harden-server" | head -n 1)
+actionban_cmd=${actionban_line#*actionban = /usr/bin/flock -w 30 /run/hestia-firewall.lock /bin/sh -c }
+actionban_cmd=${actionban_cmd//\/usr\/local\/hestia/$HBAN_DIR/hestia}
+actionban_cmd=${actionban_cmd/PATH=\"/PATH=\"$HBAN_DIR/bin:}
+actionban_cmd=${actionban_cmd//<ip>/192.0.2.44}
+actionban_cmd=${actionban_cmd//<name>/SSH}
+PATH="$HBAN_DIR/bin:$PATH" eval "/bin/sh -c $actionban_cmd"
+if [ "$harden_regex_ok" = true ] && \
+   grep -Fq "grep -Fq \"IP='\\''<ip>'\\'' CHAIN='\\''<name>'\\''\"" "$REPO_ROOT/scripts/server-hardening/v-harden-server" && \
+   grep -Fxq -- "-I fail2ban-SSH 1 -s 192.0.2.44 -j DROP" "$HBAN_DIR/ipt_insert.log"; then
+    pass "v-harden-server fixes Nginx ..\\|%2e%2e alternation regex and Fail2Ban actionban grep -Fq matching"
+else
+    fail "v-harden-server regex/actionban test failed (regex=$harden_regex_ok ipt='$(cat "$HBAN_DIR/ipt_insert.log" 2>/dev/null)')"
+fi
+
+# #80-5, #80-6, #80-7: v-system-report symlink/FIFO error_log safety, native log dates, & send_html_email rc
+SR_DIR="$OPS_DIR/sysrep"
+mkdir -p "$SR_DIR/home/alice/web/ok.com/public_html" "$SR_DIR/home/alice/web/fifo.com/public_html" \
+         "$SR_DIR/home/alice/web/sym.com/public_html" "$SR_DIR/var/log" \
+         "$SR_DIR/hestia/web/inc" "$SR_DIR/empty_pybin"
+sr_fpm_today=$(LC_ALL=C date +%d-%b-%Y)
+sr_iso_today=$(LC_ALL=C date +%Y-%m-%d)
+sr_ng_today=$(LC_ALL=C date +%Y/%m/%d)
+sr_ctime_today=$(LC_ALL=C date '+%a %b %e')
+printf '[%s 10:00:00] ERROR: PHP Fatal error: fpm boom\n' "$sr_fpm_today" > "$SR_DIR/var/log/php8.2-fpm.log"
+printf '[%s 10:00:00 UTC] PHP Fatal error: one\n%s PHP Warning: two\n' "$sr_fpm_today" "$sr_iso_today" > "$SR_DIR/home/alice/web/ok.com/public_html/error_log"
+if command -v mkfifo >/dev/null 2>&1; then
+    mkfifo "$SR_DIR/home/alice/web/fifo.com/public_html/error_log" 2>/dev/null || true
+fi
+if [ "$HAS_POSIX_SYMLINKS" = true ]; then
+    printf '[%s 10:00:00 UTC] PHP Fatal error: symlink-leak\n' "$sr_fpm_today" > "$SR_DIR/sym_target.log"
+    ln -s "$SR_DIR/sym_target.log" "$SR_DIR/home/alice/web/sym.com/public_html/error_log"
+fi
+
+SR_FN="$SR_DIR/sr_fns.sh"
+cat > "$SR_FN" << 'EOF'
+BLUE='' GREEN='' YELLOW='' RED='' NC=''
+LOG_FILE="/dev/null"
+declare -A module_health_level
+declare -A detailed_report
+log_message() { printf '%s\n' "$*"; }
+EOF
+sed -n '/^_ctime_day_regex()/,/^}/p' "$REPO_ROOT/scripts/system-report/v-system-report" >> "$SR_FN"
+sed -n '/^check_php_errors()/,/^}/p' "$REPO_ROOT/scripts/system-report/v-system-report" | \
+    sed -e "s|/etc/php/\*/fpm/php-fpm.conf|$SR_DIR/etc/php/*/fpm/php-fpm.conf|g" \
+        -e "s|/var/log/php\${php_version}-fpm.log|$SR_DIR/var/log/php\${php_version}-fpm.log|g" \
+        -e "s|/var/log/php\*-fpm.log|$SR_DIR/var/log/php*-fpm.log|g" \
+        -e "s|/home/\*/|$SR_DIR/home/*/|g" >> "$SR_FN"
+
+sr_php_bash_out=$(PATH="$SR_DIR/empty_pybin:/usr/bin:/bin" bash -c "
+    source '$SR_FN'
+    command() { [ \"\$1\" = '-v' ] && [ \"\${2:-}\" = 'python3' ] && return 1; builtin command \"\$@\"; }
+    check_php_errors || true
+")
+sr_php_py_ok=true
+if command -v python3 >/dev/null 2>&1; then
+    sr_php_py_out=$(bash -c "source '$SR_FN'; check_php_errors || true")
+    printf '%s\n' "$sr_php_py_out" | grep -q 'PHP errors in websites today: 2' || sr_php_py_ok=false
+fi
+
+sr_ctime_re=$(bash -c "source '$SR_FN'; _ctime_day_regex")
+sr_dates_ok=false
+if printf '%s [error] test\n' "$sr_ng_today" | grep -Fq "$sr_ng_today" && \
+   printf '[%s 01:02:03 2026] [error] apache\n' "$sr_ctime_today" | grep -qE "$sr_ctime_re" && \
+   printf '%s 01:02:03 2026 -> Infected files: 0\n' "$sr_ctime_today" | grep -qE "$sr_ctime_re"; then
+    sr_dates_ok=true
+fi
+
+cat > "$SR_DIR/hestia/web/inc/mail-wrapper.php" << 'EOF'
+#!/bin/bash
+cat >/dev/null
+exit 1
+EOF
+chmod +x "$SR_DIR/hestia/web/inc/mail-wrapper.php"
+cat > "$SR_DIR/rep.log" << 'EOF'
+sample log
+EOF
+SR_MAIL_FN="$SR_DIR/sr_mail_fn.sh"
+cat > "$SR_MAIL_FN" << 'EOF'
+get_mail_from_address() { printf 'root@example.com'; }
+EOF
+sed -n '/^_sysreport_html_escape()/,/^}/p' "$REPO_ROOT/scripts/system-report/v-system-report" >> "$SR_MAIL_FN"
+awk '
+    /^send_html_email\(\) \{/ { cap=1 }
+    cap {
+        print
+        if ($0 ~ /EOFPHP/) in_php = !in_php
+        if (!in_php && $0 ~ /^\}$/) exit
+    }
+' "$REPO_ROOT/scripts/system-report/v-system-report" >> "$SR_MAIL_FN"
+sr_mail_fail_rc=0
+SEND_EMAIL_REPORT=TRUE HESTIA="$SR_DIR/hestia" LOG_FILE="$SR_DIR/rep.log" SERVER_HOSTNAME="host.example.com" bash -c "
+    high_issues=0
+    medium_issues=0
+    low_issues=0
+    declare -A detailed_report module_health_level module_health_score
+    source '$SR_MAIL_FN'
+    send_html_email 'admin@example.com' 'EXCELLENT' '100'
+" >/dev/null 2>&1 || sr_mail_fail_rc=$?
+
+if printf '%s\n' "$sr_php_bash_out" | grep -q 'PHP 8.2: 1 fatal error(s) today' && \
+   printf '%s\n' "$sr_php_bash_out" | grep -q 'PHP errors in websites today: 2' && \
+   [ "$sr_php_py_ok" = true ] && \
+   [ "$sr_dates_ok" = true ] && \
+   [ "$sr_mail_fail_rc" -ne 0 ]; then
+    pass "v-system-report safely handles FIFO/symlink error_log, matches native log timestamps, and returns non-zero on email failure"
+else
+    fail "v-system-report regression failed (py_ok=$sr_php_py_ok dates=$sr_dates_ok mail_rc=$sr_mail_fail_rc out='$sr_php_bash_out')"
+fi
+
+# #80-9: v-clean-garbage missing lsof/fuser guard
+CG_DIR="$OPS_DIR/cg"
+mkdir -p "$CG_DIR/logs" "$CG_DIR/nobin"
+for tool_cmd in find stat tr sed awk wc du grep cat cut; do
+    tpath=$(command -v "$tool_cmd" 2>/dev/null || true)
+    [ -n "$tpath" ] && ln -sf "$tpath" "$CG_DIR/nobin/$tool_cmd" 2>/dev/null || cp -f "$tpath" "$CG_DIR/nobin/$tool_cmd" 2>/dev/null || true
+done
+truncate -s 101M "$CG_DIR/logs/huge.log" 2>/dev/null || dd if=/dev/zero of="$CG_DIR/logs/huge.log" bs=1048576 count=101 >/dev/null 2>&1
+CG_FN="$CG_DIR/cg_fn.sh"
+sed -n '/^measure_cleanup()/,/^}/p' "$REPO_ROOT/scripts/clean-garbage/v-clean-garbage" > "$CG_FN"
+sed -n '/^clean_rotated_logs()/,/^}/p' "$REPO_ROOT/scripts/clean-garbage/v-clean-garbage" >> "$CG_FN"
+CG_BASH_BIN=$(command -v bash)
+PATH="$CG_DIR/nobin" "$CG_BASH_BIN" -c "source '$CG_FN'; clean_rotated_logs '$CG_DIR/logs' 999 >/dev/null"
+if ! grep -q 'find .*! -exec lsof' "$REPO_ROOT/scripts/clean-garbage/v-clean-garbage" && \
+   [ -s "$CG_DIR/logs/huge.log" ]; then
+    pass "v-clean-garbage skips >100MB log truncation when neither lsof nor fuser is installed"
+else
+    fail "v-clean-garbage missing lsof/fuser guard failed"
+fi
+
+# #80-11: v-mail-forward-policy native 1.11.0+ guard refuses --disable and skips --apply
+MFP_NAT_DIR="$OPS_DIR/mfp_native"
+mkdir -p "$MFP_NAT_DIR/web/inc"
+printf '<?php\nfunction hst_validate_mail_forward_policy() { return null; }\n' > "$MFP_NAT_DIR/web/inc/mail_forward_policy.php"
+mfp_dis_rc=0
+HESTIA="$MFP_NAT_DIR" bash "$REPO_ROOT/scripts/mail-forward-policy/v-mail-forward-policy" --disable >/dev/null 2>&1 || mfp_dis_rc=$?
+mfp_app_rc=0
+HESTIA="$MFP_NAT_DIR" bash "$REPO_ROOT/scripts/mail-forward-policy/v-mail-forward-policy" --apply >/dev/null 2>&1 || mfp_app_rc=$?
+if [ "$mfp_dis_rc" -ne 0 ] && [ "$mfp_app_rc" -eq 0 ] && \
+   grep -q 'hst_validate_mail_forward_policy' "$MFP_NAT_DIR/web/inc/mail_forward_policy.php"; then
+    pass "v-mail-forward-policy native 1.11.0+ guard skips --apply and refuses --disable without altering core helper"
+else
+    fail "v-mail-forward-policy native guard failed (dis_rc=$mfp_dis_rc app_rc=$mfp_app_rc)"
+fi
+
+# #80-13a: v-optimize-fail2ban --status handles bt='N/A' without zero-division or arithmetic error
+F2B_NA_DIR="$OPS_DIR/f2b_na"
+mkdir -p "$F2B_NA_DIR/bin"
+sed 's|^if \[ "\$EUID" -ne 0 \]; then$|if false; then|' "$REPO_ROOT/scripts/fail2ban-optimize/v-optimize-fail2ban" > "$F2B_NA_DIR/v-optimize-fail2ban-sb"
+cat > "$F2B_NA_DIR/bin/fail2ban-client" << 'EOF'
+#!/bin/bash
+if [ "$1" = "status" ]; then
+    echo "Status for jail $2"
+    exit 0
+fi
+if [ "$1" = "get" ]; then
+    echo "N/A"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$F2B_NA_DIR/bin/fail2ban-client"
+f2b_na_rc=0
+f2b_na_out=$(PATH="$F2B_NA_DIR/bin:$PATH" bash "$F2B_NA_DIR/v-optimize-fail2ban-sb" --status 2>&1) || f2b_na_rc=$?
+if [ "$f2b_na_rc" -eq 0 ] && \
+   printf '%s\n' "$f2b_na_out" | grep -q 'bantime: .*N/A' && \
+   ! printf '%s\n' "$f2b_na_out" | grep -qiE 'division by 0|syntax error'; then
+    pass "v-optimize-fail2ban --status handles bt='N/A' and empty banned count without arithmetic failure"
+else
+    fail "v-optimize-fail2ban bt='N/A' check failed (rc=$f2b_na_rc out='$f2b_na_out')"
 fi
 
 # 5. v-security-audit Accuracy (S15c .local filter & S38/S59 ACCOUNTS='0')
@@ -3590,6 +4423,346 @@ if printf '%s' "$s18_shared" | grep -q 'PASS=S18:' && \
     pass "S18 check_f2b_iptables_sync accepts shared-chain rules (ipt >= f2b) and flags 0-rule desync"
 else
     fail "S18 check_f2b_iptables_sync regression (shared='$s18_shared', zero='$s18_zero')"
+fi
+
+# Wave 1 Security Audit (#93) Regressions:
+SEC_DIR="$SAND_DIR/sec_wave1"
+mkdir -p "$SEC_DIR/bin" "$SEC_DIR/docroot" "$SEC_DIR/cron/cron.d" "$SEC_DIR/cron/cron.hourly" "$SEC_DIR/cron/crontabs"
+
+# Helper stub header for sourcing security-audit check functions cleanly
+cat > "$SEC_DIR/stub.sh" << 'EOF'
+CURRENT_SECTION=""
+SCORE=100
+TOTAL_CRITICAL=0
+TOTAL_FAIL=0
+TOTAL_WARN=0
+TOTAL_PASS=0
+TOTAL_INFO=0
+TOTAL_SKIP=0
+MODE_QUIET=true
+MODE_VERBOSE=true
+MODE_NO_COLOR=true
+LOG_FILE="/dev/null"
+JSON_RESULTS=()
+RAW_RESULTS=()
+CLEANUP_FILES=()
+SKIP_MALWARE=false
+RED='' GREEN='' YELLOW='' BLUE='' CYAN='' MAGENTA='' WHITE='' GRAY='' BOLD='' NC=''
+command_exists() { command -v "$1" >/dev/null 2>&1; }
+is_service_active() { return 1; }
+hestia_user_list() { :; }
+EOF
+sed -n '/^url_encode()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^html_escape()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^section()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^result_pass()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^result_info()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^result_warn()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^result_fail()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^result_critical()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^result_skip()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^json_escape()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^sanitize_raw_field()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^json_add()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+sed -n '/^is_more_permissive_than()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/core.sh" >> "$SEC_DIR/stub.sh"
+
+# #82-1 & #82-2: P12 failed /wp-login.php NOT CRITICAL & P28 SSRF baseline diff ignoring static/computer
+cat > "$SEC_DIR/bin/curl" << 'EOF'
+#!/bin/bash
+dump_hdrs=false
+write_fmt=""
+url=""
+method="GET"
+for arg in "$@"; do
+    case "$arg" in
+        -D) ;;
+        POST) method="POST" ;;
+        http://*|https://*) url="$arg" ;;
+    esac
+done
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        -w) write_fmt="$arg" ;;
+    esac
+    prev="$arg"
+done
+if printf '%s' "$*" | grep -q -- '-D -'; then
+    dump_hdrs=true
+fi
+if [[ "$url" == *"/wp-login.php"* ]]; then
+    if [ "$method" = "POST" ]; then
+        if [ "${MOCK_WP_LOGIN_SUCCESS:-0}" = "1" ]; then
+            printf 'HTTP/1.1 302 Found\r\nLocation: https://example.com/wp-admin/\r\nSet-Cookie: wordpress_logged_in_abc=1; path=/\r\n\r\n'
+        else
+            printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n'
+        fi
+        exit 0
+    fi
+    if [ "$write_fmt" = "%{url_effective}" ]; then
+        printf '%s' "$url"
+        exit 0
+    fi
+    if [ "$write_fmt" = "%{http_code}" ]; then
+        printf '200'
+        exit 0
+    fi
+    printf '<form name="loginform" id="wp-login">wp-admin</form>'
+    exit 0
+fi
+if [ "$write_fmt" = "%{http_code}" ]; then
+    printf '404'
+    exit 0
+fi
+if [ "${MOCK_SSRF_HIT:-0}" = "1" ] && [[ "$url" == *"?url="* ]]; then
+    printf 'root:x:0:0:root:/root:/bin/bash\n'
+    exit 0
+fi
+if [ "${MOCK_SSRF_BASE_AMI:-0}" = "1" ]; then
+    printf '<html><body>ami-12345678</body></html>'
+    exit 0
+fi
+printf '<html><body>static computer nginx hestia</body></html>'
+EOF
+chmod +x "$SEC_DIR/bin/curl"
+
+p12_p28_res=$(PATH="$SEC_DIR/bin:$PATH" bash -c "
+    source '$SEC_DIR/stub.sh'
+    source '$REPO_ROOT/scripts/security-audit/lib/pentest/auth.sh'
+    source '$REPO_ROOT/scripts/security-audit/lib/pentest/network.sh'
+    MOCK_WP_LOGIN_SUCCESS=0 pentest_auth_discovery 'http://example.com' 'example.com' >/dev/null
+    p12_fail_crit=\$TOTAL_CRITICAL
+    MOCK_WP_LOGIN_SUCCESS=1 pentest_auth_discovery 'http://example.com' 'example.com' >/dev/null
+    p12_ok_crit=\$TOTAL_CRITICAL
+    TOTAL_CRITICAL=0
+    MOCK_SSRF_HIT=0 pentest_ssrf 'http://example.com' 'example.com' >/dev/null
+    p28_base_crit=\$TOTAL_CRITICAL
+    MOCK_SSRF_BASE_AMI=1 MOCK_SSRF_HIT=0 pentest_ssrf 'http://example.com' 'example.com' >/dev/null
+    p28_ami_crit=\$TOTAL_CRITICAL
+    MOCK_SSRF_HIT=1 pentest_ssrf 'http://example.com' 'example.com' >/dev/null
+    p28_hit_crit=\$TOTAL_CRITICAL
+    printf 'p12=%s->%s p28=%s/%s->%s' \"\$p12_fail_crit\" \"\$p12_ok_crit\" \"\$p28_base_crit\" \"\$p28_ami_crit\" \"\$p28_hit_crit\"
+")
+if [ "$p12_p28_res" = "p12=0->1 p28=0/0->1" ]; then
+    pass "P12 avoids false CRITICAL on failed /wp-login.php and P28 baseline diff ignores static/computer/baseline"
+else
+    fail "P12 / P28 regression failed ($p12_p28_res)"
+fi
+
+# #82-3: B24 non-dot symlink probe & --resolve usage
+cat > "$SEC_DIR/bin/runuser" << 'EOF'
+#!/bin/bash
+if [ "$4" = "ln" ]; then
+    printf '%s\n' "$7" >> "${B24_LOG}"
+    exit 0
+fi
+exit 0
+EOF
+cat > "$SEC_DIR/bin/id" << 'EOF'
+#!/bin/bash
+echo 1001
+EOF
+cat > "$SEC_DIR/bin/curl_b24" << 'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "${B24_LOG}"
+exit 0
+EOF
+chmod +x "$SEC_DIR/bin/runuser" "$SEC_DIR/bin/id" "$SEC_DIR/bin/curl_b24"
+mkdir -p "$SEC_DIR/b24_bin"
+cp "$SEC_DIR/bin/runuser" "$SEC_DIR/b24_bin/runuser"
+cp "$SEC_DIR/bin/id" "$SEC_DIR/b24_bin/id"
+cp "$SEC_DIR/bin/curl_b24" "$SEC_DIR/b24_bin/curl"
+chmod +x "$SEC_DIR/b24_bin/runuser" "$SEC_DIR/b24_bin/id" "$SEC_DIR/b24_bin/curl"
+: > "$SEC_DIR/b24.log"
+B24_LOG="$SEC_DIR/b24.log" PATH="$SEC_DIR/b24_bin:$PATH" bash -c "
+    source '$SEC_DIR/stub.sh'
+    source '$REPO_ROOT/scripts/security-audit/lib/backend/exposure.sh'
+    check_file_exposure '$SEC_DIR/docroot' 'alice' 'example.com' >/dev/null 2>&1
+"
+if grep -q "symlink_test_audit_.*\.txt" "$SEC_DIR/b24.log" && \
+   ! grep -q "\.symlink_test_audit_" "$SEC_DIR/b24.log" && \
+   grep -q -- "--resolve example.com:443:" "$SEC_DIR/b24.log"; then
+    pass "B24 uses non-dot symlink_test_audit_<tok>.txt probe and --resolve host pinning"
+else
+    fail "B24 non-dot probe regression failed: $(cat "$SEC_DIR/b24.log" 2>/dev/null)"
+fi
+
+# #82-4 & #82-6: S61 kernel CVE profiling & S52 empty perms guard
+mkdir -p "$SEC_DIR/kbin"
+cat > "$SEC_DIR/kbin/uname" << 'EOF'
+#!/bin/bash
+if [ "${1:-}" = "-v" ]; then
+    printf '%s\n' "${MOCK_UNAME_V:-}"
+else
+    printf '%s\n' "${MOCK_UNAME_R:-}"
+fi
+EOF
+cat > "$SEC_DIR/kbin/sysctl" << 'EOF'
+#!/bin/bash
+echo "1"
+EOF
+cat > "$SEC_DIR/kbin/mount" << 'EOF'
+#!/bin/bash
+exit 1
+EOF
+cat > "$SEC_DIR/kbin/stat" << 'EOF'
+#!/bin/bash
+echo ""
+EOF
+cat > "$SEC_DIR/kbin/dpkg-query" << 'EOF'
+#!/bin/bash
+printf '%s\n' "${MOCK_DPKG_VER:-}"
+EOF
+chmod +x "$SEC_DIR/kbin/uname" "$SEC_DIR/kbin/sysctl" "$SEC_DIR/kbin/mount" "$SEC_DIR/kbin/stat" "$SEC_DIR/kbin/dpkg-query"
+
+S61_FN="$SEC_DIR/s61_fn.sh"
+cat "$SEC_DIR/stub.sh" > "$S61_FN"
+sed -n '/^check_kernel_hardening()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/system/kernel.sh" >> "$S61_FN"
+sed -n '/^check_filesystem_security()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/system/kernel.sh" | \
+    sed -e "s|/etc/crontab|$SEC_DIR/missing_crontab|g" -e "s|/etc/passwd|$SEC_DIR/missing_passwd|g" -e "s|/etc/shadow|$SEC_DIR/missing_shadow|g" -e "s|/usr/local/hestia/bin/|$SEC_DIR/empty_hbin/|g" >> "$S61_FN"
+mkdir -p "$SEC_DIR/empty_hbin"
+
+s61_512=$(PATH="$SEC_DIR/kbin:$PATH" MOCK_UNAME_R="5.12.0" MOCK_UNAME_V="#1 SMP" bash -c "source '$S61_FN'; check_kernel_hardening; printf '%s' \"\${RAW_RESULTS[*]}\"")
+s61_deb=$(PATH="$SEC_DIR/kbin:$PATH" MOCK_UNAME_R="5.10.0-28-amd64" MOCK_UNAME_V="#1 SMP Debian 5.10.209-2" bash -c "source '$S61_FN'; check_kernel_hardening; printf '%s' \"\${RAW_RESULTS[*]}\"")
+s61_ubu_ok=$(PATH="$SEC_DIR/kbin:$PATH" MOCK_UNAME_R="5.15.0-125-generic" MOCK_UNAME_V="#135-Ubuntu SMP" bash -c "source '$S61_FN'; check_kernel_hardening; printf '%s' \"\${RAW_RESULTS[*]}\"")
+s61_ubu_vuln=$(PATH="$SEC_DIR/kbin:$PATH" MOCK_UNAME_R="5.15.0-10-generic" MOCK_UNAME_V="#10-Ubuntu SMP" bash -c "source '$S61_FN'; check_kernel_hardening; printf '%s' \"\${RAW_RESULTS[*]}\"")
+s52_err=$(PATH="$SEC_DIR/kbin:$PATH" bash -c "
+    source '$S61_FN'
+    ! is_more_permissive_than '' '600'
+    ! is_more_permissive_than 'bad' '600'
+    touch '$SEC_DIR/missing_crontab'
+    check_filesystem_security
+" 2>&1)
+
+if printf '%s' "$s61_512" | grep -q 'S61	' && \
+   ! printf '%s' "$s61_deb" | grep -q 'S61	' && \
+   ! printf '%s' "$s61_ubu_ok" | grep -q 'S61	' && \
+   printf '%s' "$s61_ubu_vuln" | grep -q 'S61	' && \
+   ! printf '%s' "$s52_err" | grep -qiE '8#|arithmetic|syntax error|S52'; then
+    pass "S61 flags 5.12.0 & 5.15.0-10-generic without false-flagging Debian 5.10.0-28/Ubuntu 5.15.0-125; S52 guards empty perms"
+else
+    fail "S61/S52 regression failed (512='$s61_512' deb='$s61_deb' ubu_ok='$s61_ubu_ok' s52='$s52_err')"
+fi
+rm -f "$SEC_DIR/missing_crontab"
+
+# #82-7: B17/B49 single-quoted obfuscation
+mkdir -p "$SEC_DIR/mal_docroot"
+printf '<?php $GLOBALS['\''\\x61'\''] = 1; ?>\n' > "$SEC_DIR/mal_docroot/g.php"
+printf '<?php @include '\''\\x61.php'\''; ?>\n' > "$SEC_DIR/mal_docroot/i.php"
+mal_res=$(bash -c "
+    source '$SEC_DIR/stub.sh'
+    source '$REPO_ROOT/scripts/security-audit/lib/backend/malware.sh'
+    source '$REPO_ROOT/scripts/security-audit/lib/backend/permissions.sh'
+    check_malware '$SEC_DIR/mal_docroot' 'alice' 'example.com'
+    check_permissions '$SEC_DIR/mal_docroot' 'alice' 'example.com'
+    printf 'FAIL=%s CRIT=%s\n%s\n' \"\$TOTAL_FAIL\" \"\$TOTAL_CRITICAL\" \"\${RAW_RESULTS[*]}\"
+")
+if printf '%s' "$mal_res" | grep -q 'B17	.*FAIL' && \
+   printf '%s' "$mal_res" | grep -q 'B49	.*CRITICAL'; then
+    pass "B17 and B49 detect single-quoted PHP obfuscation patterns"
+else
+    fail "B17 / B49 single-quote obfuscation test failed: $mal_res"
+fi
+
+# #82-15: S35 10.0.0.0/8 clean & comment-ignored
+S35_FN="$SEC_DIR/s35_fn.sh"
+cat "$SEC_DIR/stub.sh" > "$S35_FN"
+cat >> "$S35_FN" << 'EOF'
+is_service_active() { [ "$1" = "exim4" ]; }
+file_age_days() { echo 1; }
+EOF
+sed -n '/^check_mail()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/system/mail.sh" | \
+    sed -e "s|/etc/exim4/exim4.conf.template|$SEC_DIR/exim4.conf.template|g" \
+        -e "s|/etc/dovecot/|$SEC_DIR/missing_dovecot/|g" \
+        -e "s|/usr/local/hestia/data/users|$SEC_DIR/empty_users|g" >> "$S35_FN"
+mkdir -p "$SEC_DIR/empty_users"
+printf 'hostlist relay_from_hosts = 10.0.0.0/8 : 127.0.0.1 # 0.0.0.0 comment\n' > "$SEC_DIR/exim4.conf.template"
+s35_clean=$(bash -c "source '$S35_FN'; check_mail; printf '%s' \"\${RAW_RESULTS[*]}\"")
+printf 'hostlist relay_from_hosts = 127.0.0.1 : 0.0.0.0/0\n' > "$SEC_DIR/exim4.conf.template"
+s35_open=$(bash -c "source '$S35_FN'; check_mail; printf '%s' \"\${RAW_RESULTS[*]}\"")
+if printf '%s' "$s35_clean" | grep -q 'S35	.*PASS' && \
+   ! printf '%s' "$s35_clean" | grep -q 'S35	.*CRITICAL' && \
+   printf '%s' "$s35_open" | grep -q 'S35	.*CRITICAL'; then
+    pass "S35 accepts 10.0.0.0/8 and comments while flagging real 0.0.0.0/0 open relay"
+else
+    fail "S35 regression failed (clean='$s35_clean' open='$s35_open')"
+fi
+
+# #82-16: S64 docroot non-exec argument & 4755 root script clean, while root-invoked user-writable script triggers CRITICAL
+S64_FN="$SEC_DIR/s64_fn.sh"
+cat "$SEC_DIR/stub.sh" > "$S64_FN"
+cat >> "$S64_FN" << 'EOF'
+UID_MIN=1000
+EOF
+SEC_DIR_RE="${SEC_DIR//\//\\\\/}"
+sed -n '/^check_user_accounts()/,/^}/p' "$REPO_ROOT/scripts/security-audit/lib/system/users.sh" | \
+    sed -e "s|/etc/passwd|$SEC_DIR/empty_passwd|g" \
+        -e "s|/etc/shadow|$SEC_DIR/empty_shadow|g" \
+        -e "s|/etc/sudoers.d/|$SEC_DIR/empty_sudoers/|g" \
+        -e "s|/etc/sudoers|$SEC_DIR/empty_sudoers_file|g" \
+        -e "s|/etc/crontab|$SEC_DIR/cron/crontab|g" \
+        -e "s|/etc/cron\.d/\*|$SEC_DIR/cron/cron.d/*|g" \
+        -e "s|/etc/cron\.hourly/\*|$SEC_DIR/cron/cron.hourly/*|g" \
+        -e "s|/etc/cron\.daily/\*|$SEC_DIR/cron/cron.daily/*|g" \
+        -e "s|/etc/cron\.weekly/\*|$SEC_DIR/cron/cron.weekly/*|g" \
+        -e "s|/etc/cron\.monthly/\*|$SEC_DIR/cron/cron.monthly/*|g" \
+        -e "s|/var/spool/cron/crontabs/root|$SEC_DIR/cron/crontabs/root|g" \
+        -e "s|\\\/home\\\/|${SEC_DIR_RE}\\\/mock_home\\\/|g" >> "$S64_FN"
+: > "$SEC_DIR/empty_passwd"; : > "$SEC_DIR/empty_shadow"; : > "$SEC_DIR/empty_sudoers_file"
+mkdir -p "$SEC_DIR/empty_sudoers" "$SEC_DIR/mock_home/bob/web/example.com/public_html" "$SEC_DIR/s64_bin"
+printf 'data\n' > "$SEC_DIR/mock_home/bob/web/example.com/public_html/archive.tar"
+printf '#!/bin/sh\necho ok\n' > "$SEC_DIR/mock_home/bob/web/example.com/public_html/suid_ok.sh"
+printf '#!/bin/sh\necho pwn\n' > "$SEC_DIR/mock_home/bob/web/example.com/public_html/evil.sh"
+chmod +x "$SEC_DIR/mock_home/bob/web/example.com/public_html/suid_ok.sh"
+cat > "$SEC_DIR/s64_bin/stat" << 'EOF'
+#!/bin/bash
+fmt="$2"; target="$3"
+if [[ "$target" == *"evil.sh" ]]; then
+    [ "$fmt" = "%U" ] && echo "bob" || echo "0755"
+else
+    [ "$fmt" = "%U" ] && echo "root" || echo "4755"
+fi
+EOF
+chmod +x "$SEC_DIR/s64_bin/stat"
+cat > "$SEC_DIR/cron/crontab" << EOF
+0 3 * * * www-data /usr/bin/php $SEC_DIR/mock_home/bob/web/example.com/public_html/evil.sh
+0 4 * * * root /bin/tar -cf $SEC_DIR/mock_home/bob/web/example.com/public_html/archive.tar /tmp/src
+0 5 * * * root $SEC_DIR/mock_home/bob/web/example.com/public_html/suid_ok.sh
+EOF
+s64_clean=$(PATH="$SEC_DIR/s64_bin:$PATH" bash -c "source '$S64_FN'; check_user_accounts; printf '%s' \"\${RAW_RESULTS[*]}\"")
+printf '0 6 * * * root /bin/bash %s/mock_home/bob/web/example.com/public_html/evil.sh\n' "$SEC_DIR" >> "$SEC_DIR/cron/crontab"
+s64_vuln=$(PATH="$SEC_DIR/s64_bin:$PATH" bash -c "source '$S64_FN'; check_user_accounts; printf '%s' \"\${RAW_RESULTS[*]}\"")
+if printf '%s' "$s64_clean" | grep -q 'S64	.*PASS' && \
+   ! printf '%s' "$s64_clean" | grep -q 'S64	.*CRITICAL' && \
+   printf '%s' "$s64_vuln" | grep -q 'S64	.*CRITICAL'; then
+    pass "S64 ignores non-root/non-exec docroot args and root 4755 scripts while catching root-executed user-writable scripts"
+else
+    fail "S64 regression failed (clean='$s64_clean' vuln='$s64_vuln')"
+fi
+
+# #82-17 & #82-18: RAW_RESULTS sanitization, json_escape control chars, & zero duplicate finding IDs across lib/*.sh
+sec_json_raw_ok=false
+if bash -c '
+    source "'"$SEC_DIR"'/stub.sh"
+    esc=$(json_escape $'\''a\x01\b\f\n\r\t"\\z'\'')
+    [ "$esc" = '\''a\u0001\b\f\n\r\t\"\\z'\'' ]
+    CURRENT_SECTION="SEC"
+    json_add "T01" "WARN" $'\''col1\tcol2|pipe\r\nline2'\'' 2
+    [ "${#RAW_RESULTS[@]}" -eq 1 ]
+    [[ "${RAW_RESULTS[0]}" == *"col1 col2¦pipe  line2"* ]]
+    nf=$(printf "%s\n" "${RAW_RESULTS[0]}" | awk -F"\t" "{print NF}")
+    [ "$nf" -eq 5 ]
+'; then
+    sec_json_raw_ok=true
+fi
+dup_ids=$(grep -rnE 'result_(pass|info|warn|fail|critical|skip) "' "$REPO_ROOT/scripts/security-audit/lib/" | \
+    sed -E 's/^([^:]+):[0-9]+:.*result_[a-z]+ "([A-Z0-9]+)".*/\2\t\1/' | \
+    sort -u | \
+    awk -F'\t' '{cnt[$1]++} END {for (id in cnt) if (cnt[id] > 1) print id}')
+if [ "$sec_json_raw_ok" = true ] && [ -z "$dup_ids" ]; then
+    pass "Security audit json_escape escapes control chars, RAW_RESULTS sanitizes delimiters, and finding IDs are unique across lib/*.sh"
+else
+    fail "Security audit json_escape/RAW_RESULTS/duplicate-ID check failed (ok=$sec_json_raw_ok dups='$dup_ids')"
 fi
 
 # -----------------------------------------------------------------------------
@@ -3893,6 +5066,33 @@ if [ "$inst_wiz_ok_rc" -eq 0 ] && \
     pass "install.sh interactive wizard applies monthly .tar (default Enter) once daily Restic cron is active"
 else
     fail "install.sh interactive wizard failed to apply monthly .tar with active Restic (rc=$inst_wiz_ok_rc crontab='$(cat "$INST_DIR/crontab.hestiaweb")')"
+fi
+
+# #80-13b: Commented-out v-backup-users cron must NOT be mutated or print false '[OK] Updated v-backup-users to Monthly Hybrid'
+printf '# 10 05 * * * sudo /usr/local/hestia/bin/v-backup-users\n' > "$INST_DIR/crontab.commented"
+rm -f "$INST_DIR/cron.d/hestiacp-wiz-commented"
+inst_wiz_cmt_out=""
+inst_wiz_cmt_rc=0
+inst_wiz_cmt_out=$(printf '1\nY\n\nN\n' | env -u SSH_CONNECTION -u SUDO_USER -u HESTIA_APT_HOOK -u DPKG_FRONTEND_LOCKED -u APT_HOOK_INFO_FD \
+    MOCK_MOD_RC=0 MOCK_MOD_TRACE="$INST_DIR/mod_trace.log" \
+    HESTIA="$INST_DIR/hestia_restic" HESTIA_INSTALL_ALLOW_NONROOT=1 \
+    HESTIA_TOOLS_CONF="$INST_DIR/nonexistent.conf" HESTIA_TOOLS_STATE_DIR="$INST_DIR/log" \
+    HESTIA_TOOLS_LOCK_DIR="$INST_DIR/run" HESTIA_TOOLS_MODULES_DIR="$INST_DIR/modules" \
+    HESTIA_TOOLS_CRON_FILE="$INST_DIR/cron.d/hestiacp-wiz-commented" \
+    HESTIA_TOOLS_LEGACY_CRON_DIR="$INST_DIR/legacy-cron" \
+    HESTIA_TOOLS_SECURITY_AUDIT_LOG_DIR="$INST_DIR/log/sec" \
+    HESTIA_TOOLS_SYSTEM_REPORT_LOG_DIR="$INST_DIR/log/rep" \
+    HESTIA_TOOLS_BACKUP_DIR="$INST_DIR/backups" \
+    HESTIA_CRONTAB_FILE="$INST_DIR/crontab.commented" \
+    HESTIA_INSTALL_FORCE_WIZARD=1 \
+    bash "$REPO_ROOT/install.sh" 2>&1) || inst_wiz_cmt_rc=$?
+if [ "$inst_wiz_cmt_rc" -eq 0 ] && \
+   ! printf '%s\n' "$inst_wiz_cmt_out" | grep -q '\[OK\] Updated v-backup-users to Monthly Hybrid' && \
+   grep -q 'No active uncommented v-backup-users cron line matched' <<< "$inst_wiz_cmt_out" && \
+   grep -Fxq '# 10 05 * * * sudo /usr/local/hestia/bin/v-backup-users' "$INST_DIR/crontab.commented"; then
+    pass "install.sh does not match commented v-backup-users cron or emit false Monthly Hybrid [OK]"
+else
+    fail "install.sh commented cron test failed (rc=$inst_wiz_cmt_rc crontab='$(cat "$INST_DIR/crontab.commented")')"
 fi
 
 # 6g. Documented APT hook preservation (--apt-hook and DPkg::Post-Invoke 0-arg non-TTY; plain non-TTY fails)

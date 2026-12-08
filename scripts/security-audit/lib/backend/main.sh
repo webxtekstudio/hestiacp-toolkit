@@ -46,7 +46,7 @@ scan_domain() {
     elif [ -f "${docroot}/config/settings.inc.php" ] || [ -f "${docroot}/app/config/parameters.php" ]; then cms="prestashop"
     elif [ -f "${docroot}/config.php" ] && grep -q "opencart" "${docroot}/config.php" 2>/dev/null; then cms="opencart"
     elif [ -f "${docroot}/config.php" ] && [ -f "${docroot}/version.php" ] && grep -q "MOODLE" "${docroot}/version.php" 2>/dev/null; then cms="moodle"
-    elif find "$docroot" -maxdepth 1 -name "*.php" 2>/dev/null | grep -q .; then cms="generic-php"
+    elif [ -n "$(find "$docroot" -maxdepth 1 -name "*.php" -print -quit 2>/dev/null)" ]; then cms="generic-php"
     fi
 
     section "BACKEND" "${user} → ${domain} (${cms})"

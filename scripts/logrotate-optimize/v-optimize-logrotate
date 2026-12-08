@@ -64,7 +64,7 @@ fi
 # --- Functions ---------------------------------------------------------------
 
 get_log_size() {
-    du -sm /var/log 2>/dev/null | awk '{print $1}'
+    du -sm /var/log 2>/dev/null | awk '{print $1}' || true
 }
 
 show_current_state() {
@@ -73,8 +73,8 @@ show_current_state() {
 
     for conf in /etc/logrotate.d/apache2 /etc/logrotate.d/nginx; do
         if [ -f "$conf" ]; then
-            freq=$(grep -oE '(daily|weekly|monthly)' "$conf" | head -1)
-            count=$(grep -oP 'rotate\s+\K\d+' "$conf" | head -1)
+            freq=$(grep -oE '(daily|weekly|monthly)' "$conf" | head -1 || true)
+            count=$(grep -oP 'rotate\s+\K\d+' "$conf" | head -1 || true)
             echo "  $conf: ${freq:-unknown} / rotate ${count:-unknown}"
         else
             echo "  $conf: NOT FOUND"
@@ -88,9 +88,15 @@ show_current_state() {
     if [ -d /var/log/apache2/domains ]; then
         echo ""
         echo "  Top 5 Apache domain logs:"
-        du -sh /var/log/apache2/domains/*.log 2>/dev/null | sort -rh | head -5 | while read -r size file; do
-            echo "    $size  $(basename "$file")"
-        done
+        (
+            shopt -s nullglob
+            domain_logs=(/var/log/apache2/domains/*.log)
+            if [ ${#domain_logs[@]} -gt 0 ]; then
+                du -sh "${domain_logs[@]}" 2>/dev/null | sort -rh | head -5 | while read -r size file; do
+                    echo "    $size  $(basename "$file")"
+                done
+            fi
+        ) || true
     fi
     echo ""
 }
@@ -143,7 +149,7 @@ write_nginx_config() {
     create 640
     sharedscripts
     postrotate
-        [ -f /run/nginx.pid ] && kill -USR1 `cat /run/nginx.pid`
+        [ ! -f /run/nginx.pid ] || kill -USR1 $(cat /run/nginx.pid)
         endscript
 }
 NGINX_EOF
@@ -195,7 +201,9 @@ echo "=== Validating ==="
 errors=0
 for conf in /etc/logrotate.d/apache2 /etc/logrotate.d/nginx; do
     if [ -f "$conf" ]; then
-        if logrotate -d "$conf" 2>&1 | grep -qi "error"; then
+        lr_rc=0
+        lr_out=$(logrotate -d "$conf" 2>&1) || lr_rc=$?
+        if [ "$lr_rc" -ne 0 ] || printf '%s\n' "$lr_out" | grep -qiE '^error:'; then
             echo "  -> [ERROR] $conf has syntax errors!"
             errors=$((errors + 1))
         else
@@ -208,7 +216,13 @@ if [ "$errors" -gt 0 ]; then
     echo ""
     echo "ERROR: Config validation failed. Restoring backups..."
     for conf in /etc/logrotate.d/apache2 /etc/logrotate.d/nginx; do
-        latest_backup=$(ls -t "$BACKUP_DIR/$(basename "$conf").bak."* 2>/dev/null | head -1)
+        latest_backup=$(
+            shopt -s nullglob
+            baks=("$BACKUP_DIR/$(basename "$conf").bak."*)
+            if [ ${#baks[@]} -gt 0 ]; then
+                ls -t "${baks[@]}" 2>/dev/null | head -1
+            fi
+        ) || true
         if [ -n "$latest_backup" ]; then
             cp "$latest_backup" "$conf"
             echo "  -> [RESTORED] $conf"

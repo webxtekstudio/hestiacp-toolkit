@@ -132,18 +132,41 @@ record_diff() {
     echo "# [$user] $domain" >> "$LOG_FILE"
 
     local changes_found=0
-    while IFS= read -r before_line && IFS= read -r after_line <&3; do
-        if [ "$before_line" != "$after_line" ]; then
-            local fpath=$(echo "$before_line" | awk '{$1=""; $2=""; print}' | sed 's/^ *//')
-            local old_perm=$(echo "$before_line" | awk '{print $1}')
-            local old_owner=$(echo "$before_line" | awk '{print $2}')
-            local new_perm=$(echo "$after_line" | awk '{print $1}')
-            local new_owner=$(echo "$after_line" | awk '{print $2}')
-            local ftype=$([ -d "$fpath" ] && echo "DIR" || echo "FILE")
-            log_change "CHANGED" "$ftype" "$fpath" "${old_perm} ${old_owner}" "${new_perm} ${new_owner}"
-            changes_found=$((changes_found + 1))
-        fi
-    done < "$before_file" 3< "$after_file"
+    while IFS=$'\t' read -r action fpath old_val new_val; do
+        [ -n "$fpath" ] || continue
+        local ftype="FILE"
+        [ -d "$fpath" ] && ftype="DIR"
+        log_change "$action" "$ftype" "$fpath" "$old_val" "$new_val"
+        changes_found=$((changes_found + 1))
+    done < <(
+        awk -v OFS='\t' '
+            NR == FNR {
+                perm = $1; owner = $2
+                sub(/^[^ ]+ +[^ ]+ +/, "", $0)
+                before[$0] = perm " " owner
+                next
+            }
+            {
+                perm = $1; owner = $2
+                sub(/^[^ ]+ +[^ ]+ +/, "", $0)
+                after[$0] = perm " " owner
+            }
+            END {
+                for (p in before) {
+                    if (!(p in after)) {
+                        print "REMOVED", p, before[p], "(deleted)"
+                    } else if (before[p] != after[p]) {
+                        print "CHANGED", p, before[p], after[p]
+                    }
+                }
+                for (p in after) {
+                    if (!(p in before)) {
+                        print "CREATED", p, "(new)", after[p]
+                    }
+                }
+            }
+        ' "$before_file" "$after_file" | LC_ALL=C sort -t$'\t' -k2
+    )
 
     echo "# Total changes: $changes_found" >> "$LOG_FILE"
 }
@@ -555,7 +578,7 @@ harden_file() {
     res=$(_py_fs_op "harden_file" "$CURRENT_USER" "$CURRENT_DOMAIN" "$rel" "$target_perm") || return 0
     IFS=$'\t' read -r status cur target <<< "$res"
     case "$status" in
-        FIX)  log_fix "$label hardened: $cur → $target" ;;
+        FIX)  log_fix "$label hardened: $cur → $target"; changes=$(( ${changes:-0} + 1 )) ;;
         DRY)  log_dry "Would harden $label: $cur → $target" ;;
         WARN) log_warn "$label too permissive: $cur (should be ≤$target)" ;;
     esac
@@ -570,7 +593,7 @@ harden_dir() {
     res=$(_py_fs_op "harden_dir" "$CURRENT_USER" "$CURRENT_DOMAIN" "$rel" "$target_perm") || return 0
     IFS=$'\t' read -r status cur target <<< "$res"
     case "$status" in
-        FIX)  log_fix "$label hardened: $cur → $target" ;;
+        FIX)  log_fix "$label hardened: $cur → $target"; changes=$(( ${changes:-0} + 1 )) ;;
         DRY)  log_dry "Would harden $label: $cur → $target" ;;
         WARN) log_warn "$label too permissive: $cur (should be ≤$target)" ;;
     esac
@@ -584,7 +607,7 @@ harden_executable() {
     res=$(_py_fs_op "harden_exec" "$CURRENT_USER" "$CURRENT_DOMAIN" "$rel" "755") || return 0
     IFS=$'\t' read -r status cur target <<< "$res"
     case "$status" in
-        FIX)  log_fix "$label executable: $cur → 755" ;;
+        FIX)  log_fix "$label executable: $cur → 755"; changes=$(( ${changes:-0} + 1 )) ;;
         DRY)  log_dry "Would fix $label executable: $cur → 755" ;;
         WARN) log_warn "$label not executable: $cur (should be 755)" ;;
     esac
@@ -600,7 +623,7 @@ restore_writable() {
     res=$(_py_fs_op "restore_writable" "$user" "$CURRENT_DOMAIN" "$rel" "$dir_perm") || return 0
     IFS=$'\t' read -r status ow <<< "$res"
     case "$status" in
-        FIX)  log_fix "$label writable restored ($dir_perm dirs, owner $user:$user)" ;;
+        FIX)  log_fix "$label writable restored ($dir_perm dirs, owner $user:$user)"; changes=$(( ${changes:-0} + 1 )) ;;
         DRY)  log_dry "Would restore $label writable dir" ;;
         WARN) log_warn "$label wrong owner: $ow" ;;
     esac
@@ -812,7 +835,7 @@ fix_wordpress_extras() {
         case "$debug_res" in
             WARN) log_warn "wp-content/debug.log is empty (0 bytes) - should be removed" ;;
             DRY)  log_dry "Would remove empty 0-byte wp-content/debug.log" ;;
-            FIX)  log_fix "Removed empty 0-byte wp-content/debug.log" ;;
+            FIX)  log_fix "Removed empty 0-byte wp-content/debug.log"; changes=$(( ${changes:-0} + 1 )) ;;
             NONEMPTY) harden_file "$pubhtml/wp-content/debug.log" "640" "wp-content/debug.log" ;;
         esac
     fi
@@ -1063,6 +1086,11 @@ for arg in "$@"; do
         --wordpress|--drupal|--joomla|--laravel|--symfony|--magento|--opencart|--prestashop|--static) continue ;;
         --filter-wordpress|--filter-drupal|--filter-joomla|--filter-laravel|--filter-symfony) continue ;;
         --filter-magento|--filter-opencart|--filter-prestashop|--filter-composer|--filter-static|--filter-generic) continue ;;
+        -*)
+            echo "ERROR: Unknown option: $arg" >&2
+            show_usage >&2
+            exit 1
+            ;;
         *)
             if [ -z "$USER_ARG" ]; then
                 USER_ARG="$arg"
@@ -1073,18 +1101,25 @@ for arg in "$@"; do
     esac
 done
 
+DOMAIN_ERRORS=0
 if [ "$RUN_ALL" = true ]; then
     for user in $(get_all_users); do
         for domain in $(get_user_domains "$user"); do
-            fix_domain "$user" "$domain"
+            fix_domain "$user" "$domain" || DOMAIN_ERRORS=$((DOMAIN_ERRORS + 1))
         done
     done
 elif [ -n "$USER_ARG" ] && [ -n "$DOMAIN_ARG" ]; then
-    fix_domain "$USER_ARG" "$DOMAIN_ARG"
+    fix_domain "$USER_ARG" "$DOMAIN_ARG" || DOMAIN_ERRORS=$((DOMAIN_ERRORS + 1))
 elif [ -n "$USER_ARG" ]; then
-    for domain in $(get_user_domains "$USER_ARG"); do
-        fix_domain "$USER_ARG" "$domain"
-    done
+    user_domains=$(get_user_domains "$USER_ARG")
+    if [ -z "$user_domains" ]; then
+        log_warn "No domains found for user: $USER_ARG"
+        DOMAIN_ERRORS=$((DOMAIN_ERRORS + 1))
+    else
+        for domain in $user_domains; do
+            fix_domain "$USER_ARG" "$domain" || DOMAIN_ERRORS=$((DOMAIN_ERRORS + 1))
+        done
+    fi
 else
     show_usage
     exit 1
@@ -1171,4 +1206,8 @@ if type log_event >/dev/null 2>&1; then
             log_event "$OK" "Fix Web Permissions: No changes needed ($DOMAINS_PROCESSED domains checked)"
         fi
     fi
+fi
+
+if [ "$DOMAIN_ERRORS" -gt 0 ]; then
+    exit 1
 fi

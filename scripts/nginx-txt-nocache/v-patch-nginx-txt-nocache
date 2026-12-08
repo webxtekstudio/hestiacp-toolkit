@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 
 HESTIA_DIR = "/usr/local/hestia"
@@ -95,20 +96,21 @@ def patch_trusted_system_file(path: str, transform_fn) -> bool:
         os.close(dir_fd)
 
 
-def patch_hestia_user_nginx_configs() -> int:
+def patch_hestia_user_nginx_configs() -> tuple[int, int]:
     changed = 0
+    errors = 0
     users_meta = os.path.join(HESTIA_DIR, "data", "users")
     if not os.path.isdir(users_meta) or os.path.islink(users_meta):
-        return 0
+        return 0, 0
 
     try:
         home_fd = os.open("/home", DIR_FLAGS)
     except OSError:
-        return 0
+        return 0, 0
 
     try:
         if os.fstat(home_fd).st_uid != 0:
-            return 0
+            return 0, 0
         for u_name in sorted(os.listdir(users_meta)):
             if not SAFE_NAME_RE.match(u_name) or ".." in u_name:
                 continue
@@ -163,8 +165,11 @@ def patch_hestia_user_nginx_configs() -> int:
                                                     lambda raw: raw.replace("|txt|", "|") if "|txt|" in raw else raw,
                                                 ):
                                                     changed += 1
-                                            except Exception:
-                                                pass
+                                            except Exception as exc:
+                                                sys.stderr.write(
+                                                    f"ERROR: failed to patch /home/{u_name}/conf/web/{dom_entry.name}/{cfg_entry.name}: {exc}\n"
+                                                )
+                                                errors += 1
                                 finally:
                                     os.close(dom_fd)
                     finally:
@@ -176,10 +181,10 @@ def patch_hestia_user_nginx_configs() -> int:
     finally:
         os.close(home_fd)
 
-    return changed
+    return changed, errors
 
 
-nginx_changed = patch_hestia_user_nginx_configs()
+nginx_changed, errors = patch_hestia_user_nginx_configs()
 other_changed = 0
 
 for pat in pipe_patterns:
@@ -189,8 +194,9 @@ for pat in pipe_patterns:
                 f, lambda raw: raw.replace("|txt|", "|") if "|txt|" in raw else raw
             ):
                 other_changed += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            sys.stderr.write(f"ERROR: failed to patch {f}: {exc}\n")
+            errors += 1
 
 for pat in proxy_ext_patterns:
     for f in glob.glob(pat):
@@ -203,10 +209,20 @@ for pat in proxy_ext_patterns:
 
             if patch_trusted_system_file(f, _transform_proxy):
                 other_changed += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            sys.stderr.write(f"ERROR: failed to patch {f}: {exc}\n")
+            errors += 1
 
 if nginx_changed > 0:
-    check = subprocess.run(["nginx", "-t"], capture_output=True)
+    check = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
     if check.returncode == 0:
-        subprocess.run(["systemctl", "reload", "nginx"], check=False)
+        reload_res = subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, text=True)
+        if reload_res.returncode != 0:
+            sys.stderr.write(f"ERROR: systemctl reload nginx failed: {reload_res.stderr}\n")
+            errors += 1
+    else:
+        sys.stderr.write(f"ERROR: nginx -t failed:\n{check.stderr or check.stdout}\n")
+        errors += 1
+
+if errors > 0:
+    sys.exit(1)

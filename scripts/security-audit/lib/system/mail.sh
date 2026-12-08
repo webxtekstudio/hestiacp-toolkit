@@ -11,8 +11,8 @@ check_mail() {
 
     if [ -f /etc/exim4/exim4.conf.template ]; then
         local relay_hosts
-        relay_hosts=$(grep -i "hostlist relay_from_hosts" /etc/exim4/exim4.conf.template 2>/dev/null)
-        if echo "$relay_hosts" | grep -qE "0\.0\.0\.0|::\s*$|\*"; then
+        relay_hosts=$(grep -i "hostlist relay_from_hosts" /etc/exim4/exim4.conf.template 2>/dev/null | sed 's/#.*//')
+        if grep -qE "(^|[[:space:]:;])(0\.0\.0\.0(/0)?|::(/0)?|\*)([[:space:]:;]|$)" <<< "$relay_hosts"; then
             result_critical "S35" "Exim may be configured as open relay"
         else
             result_pass "S35" "Exim relay is restricted"
@@ -139,6 +139,7 @@ check_mail() {
                 fi
                 m_ca=$(echo "$m_line" | grep -oE "CATCHALL='[^']*'" | cut -d"'" -f2 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
                 [ -z "$m_ca" ] && continue
+                [ "${m_ca,,}" = ":blackhole:" ] && continue
                 fwd_dom=$(printf '%s' "$m_ca" | awk -F'@' 'NF==2{print tolower($2)}' | sed 's/\.*$//')
                 if [ -z "$fwd_dom" ] || [[ "$server_dom_list" != *" ${fwd_dom} "* ]]; then
                     ext_count=$((ext_count + 1))
@@ -181,24 +182,34 @@ check_mail() {
         local dot_fwd="${home_root}/${u_item}/.forward"
         if [ -f "$dot_fwd" ] && [ ! -L "$dot_fwd" ]; then
             while IFS= read -r m_line; do
+                m_line="${m_line//$'\r'/}"
                 m_line="${m_line#"${m_line%%[![:space:]]*}"}"
                 m_line="${m_line%"${m_line##*[![:space:]]}"}"
                 [ -z "$m_line" ] && continue
                 [[ "$m_line" == \#* ]] && continue
                 [[ "$m_line" == *"@"* ]] || continue
-                fwd_dom=$(printf '%s' "$m_line" | awk -F'@' 'NF==2{print tolower($2)}' | sed 's/\.*$//')
-                if [ -z "$fwd_dom" ] || [[ "$server_dom_list" != *" ${fwd_dom} "* ]]; then
-                    ext_count=$((ext_count + 1))
-                    if [ ${#ext_samples[@]} -lt 5 ]; then
-                        ext_samples+=("${u_item}/.forward->${m_line}")
+                local dot_items=() dot_item
+                IFS=', ' read -r -a dot_items <<< "$m_line"
+                for dot_item in "${dot_items[@]}"; do
+                    dot_item="${dot_item// /}"
+                    [ -z "$dot_item" ] && continue
+                    [[ "$dot_item" == \#* ]] && break
+                    [[ "$dot_item" == *"@"* ]] || continue
+                    fwd_dom=$(printf '%s' "$dot_item" | awk -F'@' 'NF==2{print tolower($2)}' | sed 's/\.*$//')
+                    if [ -z "$fwd_dom" ] || [[ "$server_dom_list" != *" ${fwd_dom} "* ]]; then
+                        ext_count=$((ext_count + 1))
+                        if [ ${#ext_samples[@]} -lt 5 ]; then
+                            ext_samples+=("${u_item}/.forward->${dot_item}")
+                        fi
                     fi
-                fi
+                done
             done < <(head -c 65536 "$dot_fwd" 2>/dev/null)
         fi
         local s_file s_target
         for s_file in "${home_root}/${u_item}"/mail/*/*/.dovecot.sieve "${home_root}/${u_item}"/mail/*/*/sieve/*.sieve; do
             [ -f "$s_file" ] && [ ! -L "$s_file" ] || continue
             while IFS= read -r s_target; do
+                s_target="${s_target//$'\r'/}"
                 [ -n "$s_target" ] || continue
                 fwd_dom=$(printf '%s' "$s_target" | awk -F'@' 'NF==2{print tolower($2)}' | sed 's/\.*$//')
                 if [ -z "$fwd_dom" ] || [[ "$server_dom_list" != *" ${fwd_dom} "* ]]; then
@@ -207,7 +218,7 @@ check_mail() {
                         ext_samples+=("${u_item}:sieve->${s_target}")
                     fi
                 fi
-            done < <(head -c 65536 "$s_file" 2>/dev/null | grep -oiE 'redirect([^;"]*:[a-z0-9_]+)*[[:space:]]+"[^"]+"' | sed -n 's/.*"\([^"]\+\)"$/\1/p' || true)
+            done < <(head -c 65536 "$s_file" 2>/dev/null | tr -d '\r' | grep -vE '^[[:space:]]*#' | grep -oiE 'redirect([^;"]*:[a-z0-9_]+)*[[:space:]]+"[^"]+"' | sed -n 's/.*"\([^"]\+\)"$/\1/p' || true)
         done
     done
 

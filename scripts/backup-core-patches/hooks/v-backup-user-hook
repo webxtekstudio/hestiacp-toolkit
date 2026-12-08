@@ -24,9 +24,28 @@ source_tar="$BACKUP_DIR/$tarball"
 
 if [ ! -f "$source_tar" ] || [ -L "$source_tar" ]; then
     # If the user uses ONLY cloud backups (no 'local' in BACKUP_SYSTEM),
-    # Hestia deletes the tarball before this hook runs. Clean up orphaned logs safely.
-    [ -f "$BACKUP_DIR/$user.log" ] && [ ! -L "$BACKUP_DIR/$user.log" ] && rm -f -- "$BACKUP_DIR/$user.log"
+    # Hestia deletes the tarball before this hook runs. Scan for fatal errors
+    # before cleaning up orphaned logs safely.
     log_file="${tarball%.tar}.log"
+    fail_regex='(Error:|(^|[^A-Za-z0-9._-])(Failed|failed)([^A-Za-z0-9._-]|$)|command not found|Unable to|Cannot |FATAL|Fatal:)'
+    log_has_error=0
+    for cand_log in "$BACKUP_DIR/$user.log" "$BACKUP_DIR/$log_file"; do
+        if [ -f "$cand_log" ] && [ ! -L "$cand_log" ] && grep -qE "$fail_regex" "$cand_log" 2>/dev/null; then
+            log_has_error=1
+            break
+        fi
+    done
+    if [ "$log_has_error" -eq 1 ]; then
+        BACKUP_RUN_FAIL_FILE="${BACKUP_RUN_FAIL_FILE:-/run/hestia-backup-users-failed.list}"
+        if [ ! -L "$BACKUP_RUN_FAIL_FILE" ]; then
+            fail_today=$(date +%F)
+            if [ ! -f "$BACKUP_RUN_FAIL_FILE" ] || [ "$(head -n 1 "$BACKUP_RUN_FAIL_FILE" 2>/dev/null)" != "# DATE=$fail_today" ]; then
+                (umask 077; printf '# DATE=%s\n' "$fail_today" > "$BACKUP_RUN_FAIL_FILE") 2>/dev/null || true
+            fi
+            grep -Fxq "$user" "$BACKUP_RUN_FAIL_FILE" 2>/dev/null || printf '%s\n' "$user" >> "$BACKUP_RUN_FAIL_FILE" 2>/dev/null || true
+        fi
+    fi
+    [ -f "$BACKUP_DIR/$user.log" ] && [ ! -L "$BACKUP_DIR/$user.log" ] && rm -f -- "$BACKUP_DIR/$user.log"
     [ -f "$BACKUP_DIR/$log_file" ] && [ ! -L "$BACKUP_DIR/$log_file" ] && rm -f -- "$BACKUP_DIR/$log_file"
     exit 0
 fi

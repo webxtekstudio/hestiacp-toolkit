@@ -153,12 +153,35 @@ collect_backups_for_date() {
         [ -f "$CONF" ] && LATEST=$(grep "DATE='$target_date'" "$CONF" | tail -n 1)
 
         USER_FAILED=0
+        LOG_ERROR_REGEX='(Error:|(^|[^A-Za-z0-9._-])(Failed|failed)([^A-Za-z0-9._-]|$)|command not found|Unable to|Cannot |FATAL|Fatal:)'
         if [ -s "$BACKUP_DIR/$USER.log" ] && [ ! -L "$BACKUP_DIR/$USER.log" ]; then
             if [ -n "$LATEST" ] || ! { [ -f "$USER_DIR/user.conf" ] && grep -q "^SUSPENDED='yes'" "$USER_DIR/user.conf" 2>/dev/null; }; then
                 LOG_DATE=$(stat -c %y "$BACKUP_DIR/$USER.log" 2>/dev/null | cut -d' ' -f1)
                 if [ "$LOG_DATE" = "$target_date" ] && \
-                   grep -qE '(Error:|(^|[^A-Za-z0-9._-])(Failed|failed)([^A-Za-z0-9._-]|$)|command not found|Unable to|Cannot |FATAL|Fatal:)' "$BACKUP_DIR/$USER.log"; then
+                   grep -qE "$LOG_ERROR_REGEX" "$BACKUP_DIR/$USER.log"; then
                     USER_FAILED=1
+                fi
+            fi
+        fi
+        if [ "$USER_FAILED" -eq 0 ] && [ -n "$LATEST" ]; then
+            ARCHIVE=$(printf '%s\n' "$LATEST" | sed -nE "s/.*(^|[[:space:]])BACKUP='([^']*)'.*/\2/p" | tail -n 1)
+            if [ -n "$ARCHIVE" ] && [[ "$ARCHIVE" != */* ]] && [[ "$ARCHIVE" != *..* ]]; then
+                ARCHIVE_LOG="$BACKUP_DIR/${ARCHIVE%.tar}.log"
+                if [ -e "$ARCHIVE_LOG" ]; then
+                    BACKUP_ROOT_REAL=$(readlink -f -- "$BACKUP_DIR" 2>/dev/null || printf '%s' "$BACKUP_DIR")
+                    ARCHIVE_LOG_REAL=""
+                    if [ ! -L "$ARCHIVE_LOG" ]; then
+                        ARCHIVE_LOG_REAL="$ARCHIVE_LOG"
+                    else
+                        _cand_real=$(readlink -f -- "$ARCHIVE_LOG" 2>/dev/null || true)
+                        if [ -n "$_cand_real" ] && [[ "$_cand_real" == "${BACKUP_ROOT_REAL%/}/"* ]]; then
+                            ARCHIVE_LOG_REAL="$_cand_real"
+                        fi
+                    fi
+                    if [ -n "$ARCHIVE_LOG_REAL" ] && [ -f "$ARCHIVE_LOG_REAL" ] && [ -s "$ARCHIVE_LOG_REAL" ] && \
+                       grep -qE "$LOG_ERROR_REGEX" "$ARCHIVE_LOG_REAL"; then
+                        USER_FAILED=1
+                    fi
                 fi
             fi
         fi
@@ -236,7 +259,7 @@ fi
 
 VERIFY_BADGE=""
 if [ "$VERIFY_FAILED" -ne 0 ]; then
-    VERIFY_BADGE=" <span style=\\\"color:#F44336; font-size:11px;\\\">(+verify)</span>"
+    VERIFY_BADGE=" <span style=\"color:#F44336; font-size:11px;\">(+verify)</span>"
 fi
 
 HTML_BODY="<!DOCTYPE html>

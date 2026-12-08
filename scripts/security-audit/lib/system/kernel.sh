@@ -63,24 +63,71 @@ check_kernel_hardening() {
     fi
     
     # Kernel CVE Profiling
-    local kver
+    local kver kmain kpatch kabi kpkg_ver kuname_v
     kver=$(uname -r)
-    local kmain
     kmain=$(echo "$kver" | awk -F. '{print $1"."$2}')
-    local kpatch
     kpatch=$(echo "$kver" | awk -F. '{print $3}' | sed 's/-.*//')
-    
+    [[ "$kpatch" =~ ^[0-9]+$ ]] || kpatch=""
+    kabi=""
+    if [[ "$kver" =~ ^[0-9]+\.[0-9]+\.[0-9]+-([0-9]+) ]]; then
+        kabi="${BASH_REMATCH[1]}"
+    fi
+    kuname_v=$(uname -v 2>/dev/null || true)
+
     local dirty_cow=false
     local dirty_pipe=false
-    
+
     # Dirty COW (CVE-2016-5195) affects < 4.8.3, or 3.x, 2.x
-    if echo "$kmain" | grep -qE "^[23]\." || ( [ "$kmain" = "4.8" ] && [ "$kpatch" -lt 3 ] ); then dirty_cow=true; fi
-    # Dirty Pipe (CVE-2022-0847) affects 5.8 to 5.16.11, 5.15.25, 5.10.102
-    if echo "$kmain" | grep -qE "^5\.(8|9|1[0-6])$"; then
-        if [ "$kmain" = "5.16" ] && [ "$kpatch" -lt 11 ] 2>/dev/null; then dirty_pipe=true; fi
-        if [ "$kmain" = "5.15" ] && [ "$kpatch" -lt 25 ] 2>/dev/null; then dirty_pipe=true; fi
-        if [ "$kmain" = "5.10" ] && [ "$kpatch" -lt 102 ] 2>/dev/null; then dirty_pipe=true; fi
+    if grep -qE "^[23]\." <<< "$kmain" || { [ "$kmain" = "4.8" ] && [ -n "$kpatch" ] && [ "$kpatch" -lt 3 ] 2>/dev/null; }; then
+        dirty_cow=true
     fi
+    # Dirty Pipe (CVE-2022-0847) affects 5.8 to 5.16.11, 5.15.25, 5.10.102
+    case "$kmain" in
+        5.8|5.9|5.11|5.12|5.13|5.14)
+            dirty_pipe=true
+            ;;
+        5.16)
+            [ -n "$kpatch" ] && [ "$kpatch" -lt 11 ] 2>/dev/null && dirty_pipe=true
+            ;;
+        5.15)
+            if [ -n "$kpatch" ] && [ "$kpatch" -eq 0 ] 2>/dev/null && [ -n "$kabi" ]; then
+                if grep -qi "Ubuntu" <<< "$kuname_v"; then
+                    [ "$kabi" -lt 22 ] 2>/dev/null && dirty_pipe=true
+                elif command -v dpkg-query >/dev/null 2>&1; then
+                    kpkg_ver=$(dpkg-query -W -f='${Version}' "linux-image-${kver}" 2>/dev/null || true)
+                    if [[ "$kpkg_ver" =~ ^5\.15\.0-([0-9]+) ]]; then
+                        [ "${BASH_REMATCH[1]}" -lt 22 ] 2>/dev/null && dirty_pipe=true
+                    elif [[ "$kpkg_ver" =~ ^5\.15\.([0-9]+) ]]; then
+                        [ "${BASH_REMATCH[1]}" -lt 25 ] 2>/dev/null && dirty_pipe=true
+                    else
+                        dirty_pipe=true
+                    fi
+                else
+                    dirty_pipe=true
+                fi
+            elif [ -n "$kpatch" ] && [ "$kpatch" -lt 25 ] 2>/dev/null; then
+                dirty_pipe=true
+            fi
+            ;;
+        5.10)
+            if [ -n "$kpatch" ] && [ "$kpatch" -eq 0 ] 2>/dev/null && [ -n "$kabi" ]; then
+                if [[ "$kuname_v" =~ Debian[[:space:]]+5\.10\.([0-9]+) ]]; then
+                    [ "${BASH_REMATCH[1]}" -lt 102 ] 2>/dev/null && dirty_pipe=true
+                elif command -v dpkg-query >/dev/null 2>&1; then
+                    kpkg_ver=$(dpkg-query -W -f='${Version}' "linux-image-${kver}" 2>/dev/null || true)
+                    if [[ "$kpkg_ver" =~ ^5\.10\.([0-9]+) ]]; then
+                        [ "${BASH_REMATCH[1]}" -lt 102 ] 2>/dev/null && dirty_pipe=true
+                    elif [ "$kabi" -lt 12 ] 2>/dev/null; then
+                        dirty_pipe=true
+                    fi
+                elif [ "$kabi" -lt 12 ] 2>/dev/null; then
+                    dirty_pipe=true
+                fi
+            elif [ -n "$kpatch" ] && [ "$kpatch" -lt 102 ] 2>/dev/null; then
+                dirty_pipe=true
+            fi
+            ;;
+    esac
     
     if $dirty_cow; then
         result_critical "S60" "Kernel ${kver} is potentially vulnerable to Dirty COW (CVE-2016-5195) LPE"
@@ -110,10 +157,12 @@ check_filesystem_security() {
 
     local passwd_perms
     passwd_perms=$(stat -c '%a' /etc/passwd 2>/dev/null)
-    if is_more_permissive_than "$passwd_perms" "644"; then
-        result_fail "S47" "/etc/passwd is ${passwd_perms} (should be <=644)"
-    else
-        result_pass "S47" "/etc/passwd permissions OK (${passwd_perms})"
+    if [ -n "$passwd_perms" ]; then
+        if is_more_permissive_than "$passwd_perms" "644"; then
+            result_fail "S47" "/etc/passwd is ${passwd_perms} (should be <=644)"
+        else
+            result_pass "S47" "/etc/passwd permissions OK (${passwd_perms})"
+        fi
     fi
 
     local tmp_mount
@@ -149,12 +198,14 @@ check_filesystem_security() {
         result_pass "S51" "No world-writable scripts in Hestia bin/"
     fi
 
-    local cron_perms
-    cron_perms=$(stat -c '%a' /etc/crontab 2>/dev/null)
-    if is_more_permissive_than "$cron_perms" "600"; then
-        result_warn "S52" "/etc/crontab is ${cron_perms} (recommend 600)"
-    else
-        result_pass "S52" "/etc/crontab permissions OK (${cron_perms})"
+    if [ -f /etc/crontab ]; then
+        local cron_perms
+        cron_perms=$(stat -c '%a' /etc/crontab 2>/dev/null)
+        if [ -n "$cron_perms" ] && is_more_permissive_than "$cron_perms" "600"; then
+            result_warn "S52" "/etc/crontab is ${cron_perms} (recommend 600)"
+        elif [ -n "$cron_perms" ]; then
+            result_pass "S52" "/etc/crontab permissions OK (${cron_perms})"
+        fi
     fi
 }
 

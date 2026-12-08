@@ -68,8 +68,24 @@ backup_target_file() {
     ls -1t "$MFP_BAK_DIR"/"${tag}.bak."* 2>/dev/null | tail -n +4 | xargs -r rm -f -- 2>/dev/null || true
 }
 
+is_native_mail_forward_policy() {
+    local helper_file="$HESTIA/web/inc/mail_forward_policy.php"
+    [ -f "$helper_file" ] && [ ! -L "$helper_file" ] && \
+        grep -q "hst_validate_mail_forward_policy" "$helper_file" 2>/dev/null
+}
+
 run_patch_engine() {
     local mode="$1"
+
+    if is_native_mail_forward_policy; then
+        if [ "$mode" = "apply" ]; then
+            echo "  -> [INFO] Native HestiaCP mail forward policy detected in $HESTIA/web/inc/mail_forward_policy.php; skipping toolkit PHP/hook mutations"
+            return 0
+        fi
+        echo "ERROR: Native HestiaCP mail forward policy detected in $HESTIA/web/inc/mail_forward_policy.php; refusing to modify or delete core HestiaCP files." >&2
+        return 1
+    fi
+
     local php_bin
     php_bin="$(resolve_php_bin)" || {
         echo "ERROR: PHP CLI binary not found (checked HESTIA/php/bin/php and PATH)." >&2
