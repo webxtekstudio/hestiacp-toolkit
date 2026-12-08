@@ -67,8 +67,16 @@ check_hestia_core_patch_compatibility() {
             local prev_held=""
             [ -f "$state_file" ] && [ ! -L "$state_file" ] && prev_held="$(sed -n 's/^held_version=//p' "$state_file" 2>/dev/null | head -n1)"
             if [ "$prev_held" != "${detected:-unknown}" ] && [ ! -L "$state_file" ]; then
-                (umask 077 && printf 'held_version=%s\nsupported_version=%s\nheld_at=%s\n' "${detected:-unknown}" "$SUPPORTED_HESTIA_VERSION" "$(date -u '+%FT%TZ' 2>/dev/null || echo 'unknown')" > "$state_file") 2>/dev/null || true
-                chmod 0600 "$state_file" 2>/dev/null || true
+                local tmp_state=""
+                tmp_state="$(umask 077 && mktemp "$state_dir/.hestia-tools-hold.XXXXXX" 2>/dev/null || true)"
+                if [ -n "$tmp_state" ]; then
+                    if printf 'held_version=%s\nsupported_version=%s\nheld_at=%s\n' "${detected:-unknown}" "$SUPPORTED_HESTIA_VERSION" "$(date -u '+%FT%TZ' 2>/dev/null || echo 'unknown')" > "$tmp_state"; then
+                        chmod 0600 "$tmp_state" 2>/dev/null || true
+                        mv -f -- "$tmp_state" "$state_file" 2>/dev/null || rm -f -- "$tmp_state" 2>/dev/null || true
+                    else
+                        rm -f -- "$tmp_state" 2>/dev/null || true
+                    fi
+                fi
 
                 local root_user="admin"
                 if [ -f "$conf" ]; then
@@ -78,15 +86,35 @@ check_hestia_core_patch_compatibility() {
                 fi
 
                 if [ -x "$hestia_root/bin/v-log-action" ]; then
-                    "$hestia_root/bin/v-log-action" "system" "Warning" "Updates" "hestiacp-useful-tools held core patches on HestiaCP ${detected:-unknown} (verified: ${SUPPORTED_HESTIA_VERSION})." >/dev/null 2>&1 || true
+                    "$hestia_root/bin/v-log-action" "system" "Warning" "Updates" "hestiacp-useful-tools held core patches on HestiaCP ${detected:-unknown} (verified: ${SUPPORTED_HESTIA_VERSION})." 9>&- >/dev/null 2>&1 || true
                 fi
                 if [ -x "$hestia_root/bin/v-add-user-notification" ]; then
-                    "$hestia_root/bin/v-add-user-notification" "$root_user" "hestiacp-useful-tools awaiting update" "HestiaCP updated to ${detected:-unknown}. Core file patches are held until hestiacp-useful-tools is verified for this release (current pin: ${SUPPORTED_HESTIA_VERSION}). Standalone security/backup helpers remain active." >/dev/null 2>&1 || true
+                    "$hestia_root/bin/v-add-user-notification" "$root_user" "hestiacp-useful-tools awaiting update" "HestiaCP updated to ${detected:-unknown}. Core file patches are held until hestiacp-useful-tools is verified for this release (current pin: ${SUPPORTED_HESTIA_VERSION}). Standalone security/backup helpers remain active." 9>&- >/dev/null 2>&1 || true
                 fi
 
                 local admin_email=""
-                if [ -f "$hestia_root/data/users/$root_user/user.conf" ]; then
-                    admin_email="$(sed -n "s/^CONTACT=['\"]\?\([^'\"]*\)['\"]\?/\1/p" "$hestia_root/data/users/$root_user/user.conf" 2>/dev/null | head -n1)"
+                local root_uconf="$hestia_root/data/users/$root_user/user.conf"
+                if [ -f "$root_uconf" ] && ! grep -q "^SUSPENDED='yes'" "$root_uconf" 2>/dev/null; then
+                    admin_email="$(sed -n "s/^CONTACT=['\"]\?\([^'\"]*\)['\"]\?/\1/p" "$root_uconf" 2>/dev/null | head -n1)"
+                fi
+                if [ -z "$admin_email" ] && [ -d "$hestia_root/data/users" ]; then
+                    local cand_uc=""
+                    for cand_uc in "$hestia_root/data/users"/*/user.conf; do
+                        [ -f "$cand_uc" ] || continue
+                        if grep -q "^ROLE='admin'" "$cand_uc" 2>/dev/null && ! grep -q "^SUSPENDED='yes'" "$cand_uc" 2>/dev/null; then
+                            admin_email="$(sed -n "s/^CONTACT=['\"]\?\([^'\"]*\)['\"]\?/\1/p" "$cand_uc" 2>/dev/null | head -n1)"
+                            [ -n "$admin_email" ] && break
+                        fi
+                    done
+                    if [ -z "$admin_email" ]; then
+                        for cand_uc in "$hestia_root/data/users"/*/user.conf; do
+                            [ -f "$cand_uc" ] || continue
+                            if grep -q "^ROLE='admin'" "$cand_uc" 2>/dev/null; then
+                                admin_email="$(sed -n "s/^CONTACT=['\"]\?\([^'\"]*\)['\"]\?/\1/p" "$cand_uc" 2>/dev/null | head -n1)"
+                                [ -n "$admin_email" ] && break
+                            fi
+                        done
+                    fi
                 fi
                 if [ -z "$admin_email" ] && [ -f "$conf" ]; then
                     admin_email="$(sed -n "s/^CONTACT=['\"]\?\([^'\"]*\)['\"]\?/\1/p" "$conf" 2>/dev/null | head -n1)"
@@ -100,11 +128,11 @@ check_hestia_core_patch_compatibility() {
                         echo "Standalone scripts (v-harden-server, v-restic-manager, v-verify-backups, v-security-audit, v-clean-garbage, v-mail-forward-policy --audit/--check, custom JS) remain active."
                         echo ""
                         echo "Next step: review and update hestiacp-useful-tools for HestiaCP ${detected:-unknown}, then re-run install.sh."
-                    } | "$sendmail_bin" -s "[HOLD] HestiaCP ${detected:-unknown}: hestiacp-useful-tools awaiting update" "$admin_email" "yes" >/dev/null 2>&1 || true
+                    } | "$sendmail_bin" -s "[HOLD] HestiaCP ${detected:-unknown}: hestiacp-useful-tools awaiting update" "$admin_email" "yes" 9>&- >/dev/null 2>&1 || true
                 fi
 
                 if [ -n "${HESTIA_TOOLS_ALERT_HOOK:-}" ] && [ -x "${HESTIA_TOOLS_ALERT_HOOK}" ]; then
-                    "${HESTIA_TOOLS_ALERT_HOOK}" "${detected:-unknown}" "$SUPPORTED_HESTIA_VERSION" >/dev/null 2>&1 || true
+                    "${HESTIA_TOOLS_ALERT_HOOK}" "${detected:-unknown}" "$SUPPORTED_HESTIA_VERSION" 9>&- >/dev/null 2>&1 || true
                 fi
             fi
         fi

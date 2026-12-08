@@ -26,13 +26,25 @@ rm -f "$target_bin"
 install -o root -g root -m 0755 "$SCRIPT_DIR/v-security-audit" "$target_bin"
 echo "  -> [OK] Installed script: $target_bin"
 
-# Library modules — atomic swap into place so concurrent runs never see partial lib/
+# Library modules — stage new tree, swap old aside cleanly, restore on mv failure
 tmp_lib="${target_lib}.tmp.$$"
-rm -rf "$tmp_lib"
+old_lib="${target_lib}.old.$$"
+rm -rf "$tmp_lib" "$old_lib"
 mkdir -p "$tmp_lib"
 cp -r --no-preserve=ownership "$SCRIPT_DIR/lib/." "$tmp_lib/"
 chown -R root:root "$tmp_lib"
 chmod -R u=rwX,go=rX "$tmp_lib"
-rm -rf "$target_lib"
-mv "$tmp_lib" "$target_lib"
+if [ -e "$target_lib" ] || [ -L "$target_lib" ]; then
+    mv "$target_lib" "$old_lib"
+fi
+if mv "$tmp_lib" "$target_lib"; then
+    rm -rf "$old_lib"
+else
+    if [ -e "$old_lib" ] && [ ! -e "$target_lib" ]; then
+        mv "$old_lib" "$target_lib" || true
+    fi
+    rm -rf "$tmp_lib"
+    echo "ERROR: Failed to swap security audit library into $target_lib" >&2
+    exit 1
+fi
 echo "  -> [OK] Installed library: $target_lib"

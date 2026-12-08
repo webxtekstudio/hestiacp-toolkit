@@ -507,17 +507,31 @@ if (is_dir($exim_dir)) {
 }
 
 $users = [];
+$suspended_domains_by_user = [];
 if (is_dir($users_dir)) {
     foreach (scandir($users_dir) ?: [] as $u) {
         if ($u === "." || $u === "..") continue;
         if (is_dir($users_dir . "/" . $u)) {
+            $user_conf = $users_dir . "/" . $u . "/user.conf";
+            if (is_file($user_conf) && !is_link($user_conf)) {
+                $raw_uconf = file_get_contents($user_conf);
+                if (is_string($raw_uconf) && preg_match("/^SUSPENDED=\x27yes\x27/m", $raw_uconf)) {
+                    continue;
+                }
+            }
             $users[] = $u;
             $user_domains[$u] = $allowlist;
+            $suspended_domains_by_user[$u] = [];
             $mail_conf = $users_dir . "/" . $u . "/mail.conf";
             if (is_file($mail_conf) && !is_link($mail_conf)) {
                 foreach (file($mail_conf, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
                     $kv = parse_kv_line($line);
-                    if (($kv["SUSPENDED"] ?? "no") === "yes") continue;
+                    if (($kv["SUSPENDED"] ?? "no") === "yes") {
+                        if (!empty($kv["DOMAIN"])) {
+                            $suspended_domains_by_user[$u][strtolower($kv["DOMAIN"])] = true;
+                        }
+                        continue;
+                    }
                     if (!empty($kv["DOMAIN"])) {
                         hst_mfp_add_domain_key($user_domains[$u], $kv["DOMAIN"]);
                         hst_mfp_add_domain_key($server_domains, $kv["DOMAIN"]);
@@ -534,15 +548,18 @@ $checked_domains = 0;
 
 foreach ($users as $u) {
     $u_allowed = ($scope === "server") ? $server_domains : ($user_domains[$u] ?? $allowlist);
+    $u_suspended_doms = $suspended_domains_by_user[$u] ?? [];
 
     // 1. Account forwards in $HESTIA/data/users/<user>/mail/<domain>.conf
     $mail_dir = $users_dir . "/" . $u . "/mail";
     if (is_dir($mail_dir)) {
         foreach (glob($mail_dir . "/*.conf") ?: [] as $dom_conf) {
             $dom = basename($dom_conf, ".conf");
+            if (isset($u_suspended_doms[strtolower($dom)])) continue;
             foreach (file($dom_conf, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
                 $kv = parse_kv_line($line);
                 if (!isset($kv["ACCOUNT"])) continue;
+                if (($kv["SUSPENDED"] ?? "no") === "yes") continue;
                 $checked_accounts++;
                 $fwd_raw = trim((string) ($kv["FWD"] ?? ""));
                 if ($fwd_raw === "") continue;
@@ -569,6 +586,7 @@ foreach ($users as $u) {
         foreach (file($mail_conf, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
             $kv = parse_kv_line($line);
             if (empty($kv["DOMAIN"])) continue;
+            if (($kv["SUSPENDED"] ?? "no") === "yes") continue;
             $checked_domains++;
             $ca = trim((string) ($kv["CATCHALL"] ?? ""));
             if ($ca === "") continue;

@@ -327,7 +327,7 @@ grep -q 'v-delete-user-backup-restic' "$HESTIA/web/delete/backup/incremental/ind
 [ -f "$HESTIA/web/templates/pages/list_backup_incremental.php.original" ]
 grep -q '/delete/backup/incremental/' "$HESTIA/web/templates/pages/list_backup_incremental.php"
 grep -q 'fa-trash icon-red' "$HESTIA/web/templates/pages/list_backup_incremental.php"
-grep -q 'hestia-restic-inc-ctrl-v4' "$HESTIA/web/list/backup/incremental/index.php"
+grep -q 'hestia-restic-inc-ctrl-v5' "$HESTIA/web/list/backup/incremental/index.php"
 grep -q '\$panel\[\$user_plain\]' "$HESTIA/web/list/backup/incremental/index.php"
 grep -q 'no-cache' "$HESTIA/web/list/backup/incremental/index.php"
 echo 'PASS: web UI patch installs hardened download/delete endpoints, trash action, instant search JS, and refreshed controller'
@@ -388,6 +388,35 @@ ALERT
     check_hestia_core_patch_compatibility "apt-hook" || rc=$?
     [ "$rc" -eq 0 ]
     [ ! -e "$HESTIA_TOOLS_HOLD_FILE" ]
+
+    # Regression: admin contact fallback across suspended ROOT_USER -> active admin + 9>&- FD closure
+    mkdir -p "$vg_sand/bin" "$vg_sand/web/inc" "$vg_sand/data/users/admin" "$vg_sand/data/users/opsadmin"
+    printf "ROOT_USER='admin'\nVERSION='1.10.12'\n" > "$vg_sand/conf/hestia.conf"
+    printf "ROLE='admin'\nSUSPENDED='yes'\nCONTACT='old-suspended@example.com'\n" > "$vg_sand/data/users/admin/user.conf"
+    printf "ROLE='admin'\nSUSPENDED='no'\nCONTACT='opsadmin@example.com'\n" > "$vg_sand/data/users/opsadmin/user.conf"
+    cat > "$vg_sand/web/inc/mail-wrapper.php" <<'MAILW'
+#!/bin/bash
+fd9_open=0
+(: >&9) 2>/dev/null && fd9_open=1
+printf 'TO=%s|FD9=%s\n' "$3" "$fd9_open" > "$VG_MAIL_LOG"
+cat >/dev/null
+MAILW
+    cat > "$vg_sand/alert.sh" <<'ALERT2'
+#!/bin/bash
+fd9_open=0
+(: >&9) 2>/dev/null && fd9_open=1
+printf '%s:%s|FD9=%s\n' "$1" "$2" "$fd9_open" >> "$VG_ALERT_LOG"
+ALERT2
+    chmod 0755 "$vg_sand/web/inc/mail-wrapper.php" "$vg_sand/alert.sh"
+    export VG_MAIL_LOG="$vg_sand/state/mail.log"
+    rc=0
+    (
+        exec 9>"$vg_sand/state/lock.tmp"
+        check_hestia_core_patch_compatibility "apt-hook" 2>/dev/null
+    ) || rc=$?
+    [ "$rc" -eq 2 ]
+    grep -qx 'TO=opsadmin@example.com|FD9=0' "$VG_MAIL_LOG"
+    grep -qx '1.10.12:1.10.10|FD9=0' "$VG_ALERT_LOG"
 )
 echo 'PASS: version-gate enforces 1.10.10 pin, apt-hook hold + deduped alert, and override'
 

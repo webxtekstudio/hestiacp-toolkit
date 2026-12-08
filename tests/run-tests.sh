@@ -5128,6 +5128,194 @@ else
     fail "install.sh did not block unprivileged run without opt-in (rc=$inst_nonroot_refused_rc)"
 fi
 
+# 6i. APT hook template parses verbatim in apt-config (zero backslash-escaped dollars/quotes) & inner script passes bash -n
+APT_HOOK_TEST_DIR="$SAND_DIR/apt_hook_test"
+mkdir -p "$APT_HOOK_TEST_DIR/repo/scripts/lib" "$APT_HOOK_TEST_DIR/apt.conf.d"
+printf '#!/bin/bash\nexit 0\n' > "$APT_HOOK_TEST_DIR/repo/install.sh"
+chmod 0755 "$APT_HOOK_TEST_DIR/repo/install.sh"
+
+apt_hook_ok=false
+hook_conf_test="$APT_HOOK_TEST_DIR/apt.conf.d/99hestia-custom-patches"
+if bash -c "
+    set -e
+    source '$REPO_ROOT/scripts/lib/apt-hook.sh'
+    # Non-root/tmp repo must be safely rejected when install_hestia_apt_hook validates ancestors
+    install_hestia_apt_hook '$hook_conf_test' 'backup-core-patches' '$APT_HOOK_TEST_DIR/repo' '--apt-hook' >/dev/null
+    [ ! -e '$hook_conf_test' ]
+"; then
+    # Extract exact DPkg::Post-Invoke template line from scripts/lib/apt-hook.sh and verify apt-config + bash -n + /bin/sh -c
+    tpl_line=$(grep '^DPkg::Post-Invoke ' "$REPO_ROOT/scripts/lib/apt-hook.sh" | head -n 1)
+    tpl_line="${tpl_line//__LABEL__/backup-core-patches}"
+    tpl_line="${tpl_line//__ARGS__/--apt-hook}"
+    tpl_line="${tpl_line//__REPO__/$APT_HOOK_TEST_DIR/repo}"
+    printf '%s\n' "$tpl_line" > "$hook_conf_test"
+
+    if [ -s "$hook_conf_test" ] && ! grep -q '\\"' "$hook_conf_test"; then
+        hook_dump=$(sed -n 's/^DPkg::Post-Invoke { "\(.*\)"; };$/\1/p' "$hook_conf_test")
+        apt_dump_clean=true
+        if command -v apt-config >/dev/null 2>&1; then
+            dumped_val=$(apt-config -c "$hook_conf_test" dump DPkg::Post-Invoke 2>/dev/null | sed -n 's/^DPkg::Post-Invoke:: "\(.*\)";$/\1/p' | tail -n 1)
+            if [ -z "$dumped_val" ] || printf '%s' "$dumped_val" | grep -qF '\$'; then
+                apt_dump_clean=false
+            else
+                hook_dump="$dumped_val"
+            fi
+        fi
+        inner_body=$(printf '%s' "$hook_dump" | sed -n "s|^/bin/bash -c '\(.*\)' _ '.*$|\1|p")
+        if [ "$apt_dump_clean" = true ] && [ -n "$inner_body" ] && /bin/bash -n -c "$inner_body" 2>/dev/null && /bin/sh -c "$hook_dump" 2>/dev/null; then
+            apt_hook_ok=true
+        fi
+    fi
+fi
+if [ "$apt_hook_ok" = true ]; then
+    pass "scripts/lib/apt-hook.sh generates quote-safe DPkg::Post-Invoke passing apt-config, bash -n, and /bin/sh -c"
+else
+    fail "scripts/lib/apt-hook.sh APT Post-Invoke generation/parsing check failed"
+fi
+
+# 6j. monitor_large_emails.py retries on failed Exim delivery, detects inode log rotation, parses inline comments, skips suspended admins, and strips CR/LF
+if command -v python3 >/dev/null 2>&1; then
+    EXIM_MON_DIR="$SAND_DIR/exim_mon_test"
+    mkdir -p "$EXIM_MON_DIR/hestia/conf" "$EXIM_MON_DIR/hestia/data/users/admin" "$EXIM_MON_DIR/hestia/data/users/activeadmin"
+    cat > "$EXIM_MON_DIR/exim.conf" << 'EOF'
+MAX_MESSAGE_SIZE_MB=25 # inline comment
+SENDER_EMAIL="alerts@example.com" # comment
+ADMIN_EMAIL="" # fallback to Hestia admin
+EOF
+    printf "ROOT_USER='admin'\nCONTACT='fallback@example.com'\n" > "$EXIM_MON_DIR/hestia/conf/hestia.conf"
+    printf "ROLE='admin'\nSUSPENDED='yes'\nCONTACT='suspended@example.com'\n" > "$EXIM_MON_DIR/hestia/data/users/admin/user.conf"
+    printf "ROLE='admin'\nSUSPENDED='no'\nCONTACT='active\r@example.com'\n" > "$EXIM_MON_DIR/hestia/data/users/activeadmin/user.conf"
+
+    cat > "$EXIM_MON_DIR/mock_exim4" << 'EOF'
+#!/bin/bash
+raw=$(cat)
+printf '%s\n---\n' "$raw" >> "$MOCK_EXIM_OUT"
+exit "${MOCK_EXIM_RC:-0}"
+EOF
+    chmod +x "$EXIM_MON_DIR/mock_exim4"
+
+    printf '2026-12-08 10:00:00 1abc Large message rejected: from a@example.com to b@gmail.com size 30000000\n' > "$EXIM_MON_DIR/mainlog"
+    exim_mon_ok=false
+    if MOCK_EXIM_OUT="$EXIM_MON_DIR/sent.log" MOCK_EXIM_RC=1 \
+       EXIM_LIMIT_CONF="$EXIM_MON_DIR/exim.conf" HESTIA="$EXIM_MON_DIR/hestia" \
+       EXIM_MAINLOG="$EXIM_MON_DIR/mainlog" EXIM_MONITOR_STATE="$EXIM_MON_DIR/state" \
+       EXIM_BIN="$EXIM_MON_DIR/mock_exim4" \
+       python3 "$REPO_ROOT/scripts/exim-limit/monitor_large_emails.py" >/dev/null 2>&1 && \
+       [ ! -e "$EXIM_MON_DIR/state" ]; then
+        # Retry with exim4 returning 0: alert now succeeds and saves inode:offset
+        if MOCK_EXIM_OUT="$EXIM_MON_DIR/sent.log" MOCK_EXIM_RC=0 \
+           EXIM_LIMIT_CONF="$EXIM_MON_DIR/exim.conf" HESTIA="$EXIM_MON_DIR/hestia" \
+           EXIM_MAINLOG="$EXIM_MON_DIR/mainlog" EXIM_MONITOR_STATE="$EXIM_MON_DIR/state" \
+           EXIM_BIN="$EXIM_MON_DIR/mock_exim4" \
+           python3 "$REPO_ROOT/scripts/exim-limit/monitor_large_emails.py" >/dev/null 2>&1 && \
+           [ -f "$EXIM_MON_DIR/state" ]; then
+            # Rotate mainlog to a NEW file (different inode) LARGER than previous offset
+            mv -f "$EXIM_MON_DIR/mainlog" "$EXIM_MON_DIR/mainlog.1"
+            printf '2026-12-08 11:00:00 2def Large message rejected: from rotated@example.com to b@gmail.com size 35000000 # pad 11111111111111111111111111111111111111111111111111\n' > "$EXIM_MON_DIR/mainlog"
+            if MOCK_EXIM_OUT="$EXIM_MON_DIR/sent2.log" MOCK_EXIM_RC=0 \
+               EXIM_LIMIT_CONF="$EXIM_MON_DIR/exim.conf" HESTIA="$EXIM_MON_DIR/hestia" \
+               EXIM_MAINLOG="$EXIM_MON_DIR/mainlog" EXIM_MONITOR_STATE="$EXIM_MON_DIR/state" \
+               EXIM_BIN="$EXIM_MON_DIR/mock_exim4" \
+               python3 "$REPO_ROOT/scripts/exim-limit/monitor_large_emails.py" >/dev/null 2>&1 && \
+               grep -q '^From: alerts@example.com$' "$EXIM_MON_DIR/sent.log" && \
+               grep -q '^To: active@example.com$' "$EXIM_MON_DIR/sent.log" && \
+               ! grep -q 'suspended@example.com' "$EXIM_MON_DIR/sent.log" && \
+               [ -s "$EXIM_MON_DIR/sent2.log" ] && \
+               grep -q '^Subject: \[ALERT\] 1 Large Emails Blocked$' "$EXIM_MON_DIR/sent2.log" && \
+               python3 -c "import email, sys; msg = email.message_from_file(open(sys.argv[1])); body = ''.join(p.get_payload(decode=True).decode('utf-8', 'ignore') for p in msg.walk() if p.get_content_type() == 'text/html'); sys.exit(0 if 'rotated@example.com' in body else 1)" "$EXIM_MON_DIR/sent2.log"; then
+                exim_mon_ok=true
+            fi
+        fi
+    fi
+    if [ "$exim_mon_ok" = true ]; then
+        pass "monitor_large_emails.py preserves offset on Exim failure, tracks inode across log rotation, strips inline comments/CR-LF, and skips suspended admins"
+    else
+        fail "monitor_large_emails.py alert-retention / inode-rotation regression failed"
+    fi
+fi
+
+# 6k. v-optimize-fail2ban & v-harden-server --unban exact IP token match (no '--', no substring match)
+F2B_UNBAN_DIR="$SAND_DIR/f2b_unban_test"
+mkdir -p "$F2B_UNBAN_DIR/bin"
+cat > "$F2B_UNBAN_DIR/bin/fail2ban-client" << 'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$F2B_CALLS_LOG"
+if [ "$1" = "status" ] && [ "$#" -eq 1 ]; then
+    printf 'Status\n|- Number of jail:\t1\n`- Jail list:\tdovecot-iptables\n'
+    exit 0
+elif [ "$1" = "status" ] && [ -n "${2:-}" ]; then
+    printf 'Status for the jail: %s\n`- Actions\n   `- Banned IP list:\t192.0.2.10 198.51.100.2\n' "$2"
+    exit 0
+elif [ "$1" = "set" ] && [ "${3:-}" = "unbanip" ]; then
+    echo "1"
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "$F2B_UNBAN_DIR/bin/fail2ban-client"
+sed -e 's/^if \[ "\$EUID" -ne 0 \]; then$/if false; then/' "$REPO_ROOT/scripts/fail2ban-optimize/v-optimize-fail2ban" > "$F2B_UNBAN_DIR/v-opt-f2b"
+sed -e 's/^if \[ "\$EUID" -ne 0 \]; then$/if false; then/' -e 's/^export PATH=.*$/:/' "$REPO_ROOT/scripts/server-hardening/v-harden-server" > "$F2B_UNBAN_DIR/v-harden"
+chmod +x "$F2B_UNBAN_DIR/v-opt-f2b" "$F2B_UNBAN_DIR/v-harden"
+
+: > "$F2B_UNBAN_DIR/calls.log"
+f2b_sub_out=$(F2B_CALLS_LOG="$F2B_UNBAN_DIR/calls.log" PATH="$F2B_UNBAN_DIR/bin:$PATH" bash "$F2B_UNBAN_DIR/v-opt-f2b" --unban 192.0.2.1 2>&1 || true)
+harden_sub_out=$(F2B_CALLS_LOG="$F2B_UNBAN_DIR/calls.log" PATH="$F2B_UNBAN_DIR/bin:$PATH" bash "$F2B_UNBAN_DIR/v-harden" --unban 192.0.2.1 2>&1 || true)
+f2b_exact_out=$(F2B_CALLS_LOG="$F2B_UNBAN_DIR/calls.log" PATH="$F2B_UNBAN_DIR/bin:$PATH" bash "$F2B_UNBAN_DIR/v-opt-f2b" --unban 198.51.100.2 2>&1 || true)
+harden_exact_out=$(F2B_CALLS_LOG="$F2B_UNBAN_DIR/calls.log" PATH="$F2B_UNBAN_DIR/bin:$PATH" bash "$F2B_UNBAN_DIR/v-harden" --unban 198.51.100.2 2>&1 || true)
+if ! grep -q 'unbanip .*192\.0\.2\.1' "$F2B_UNBAN_DIR/calls.log" && \
+   ! printf '%s\n%s\n' "$f2b_sub_out" "$harden_sub_out" | grep -qE 'UNBANNED|Unbanned' && \
+   ! grep -q 'unbanip -- ' "$F2B_UNBAN_DIR/calls.log" && \
+   grep -q 'set dovecot-iptables unbanip 198.51.100.2' "$F2B_UNBAN_DIR/calls.log" && \
+   printf '%s\n' "$f2b_exact_out" | grep -q 'UNBANNED' && \
+   printf '%s\n' "$harden_exact_out" | grep -q 'Unbanned 198.51.100.2 from dovecot-iptables' && \
+   grep -q 'rm -f "\$WP_FILTER_LOCAL"' "$REPO_ROOT/scripts/server-hardening/v-harden-server"; then
+    pass "v-optimize-fail2ban & v-harden-server --unban match exact IPs without '--', and WP_FILTER_LOCAL is included in rollback"
+else
+    fail "Fail2Ban --unban / rollback check failed: $(cat "$F2B_UNBAN_DIR/calls.log")"
+fi
+
+# 6l. v-backup-user-hook custom BACKUP= resolution & safe log preservation when cp fails
+BKP_HOOK_DIR="$SAND_DIR/bkp_hook_test"
+mkdir -p "$BKP_HOOK_DIR/hestia/conf" "$BKP_HOOK_DIR/custom_bkp" "$BKP_HOOK_DIR/ro_dir/2026"
+printf "BACKUP='%s/custom_bkp'\n" "$BKP_HOOK_DIR" > "$BKP_HOOK_DIR/hestia/conf/hestia.conf"
+printf 'tardata' > "$BKP_HOOK_DIR/custom_bkp/alice.2026-12-08_00-00-00.tar"
+printf 'logdata' > "$BKP_HOOK_DIR/custom_bkp/alice.log"
+bkp_hook_ok=false
+if HESTIA="$BKP_HOOK_DIR/hestia" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-hook" "alice" "alice.2026-12-08_00-00-00.tar" >/dev/null 2>&1; then
+    cy=$(date +%Y)
+    cm=$(LC_TIME=C date +%m_%B | tr '[:lower:]' '[:upper:]')
+    if [ -L "$BKP_HOOK_DIR/custom_bkp/alice.2026-12-08_00-00-00.tar" ] && \
+       [ -f "$BKP_HOOK_DIR/custom_bkp/$cy/$cm/alice/alice.2026-12-08_00-00-00.log" ] && \
+       [ ! -e "$BKP_HOOK_DIR/custom_bkp/alice.log" ]; then
+        bkp_hook_ok=true
+    fi
+fi
+# Preserve alice.log if cp fails (e.g. unwritable org_dir or mock cp failing)
+mkdir -p "$BKP_HOOK_DIR/cp_fail_bin" "$BKP_HOOK_DIR/custom_bkp2"
+printf '#!/bin/bash\nexit 1\n' > "$BKP_HOOK_DIR/cp_fail_bin/cp"
+chmod +x "$BKP_HOOK_DIR/cp_fail_bin/cp"
+printf "BACKUP='%s/custom_bkp2'\n" "$BKP_HOOK_DIR" > "$BKP_HOOK_DIR/hestia/conf/hestia.conf"
+printf 'tar2' > "$BKP_HOOK_DIR/custom_bkp2/bob.2026-12-08_00-00-00.tar"
+printf 'keep-me-on-cp-fail' > "$BKP_HOOK_DIR/custom_bkp2/bob.log"
+PATH="$BKP_HOOK_DIR/cp_fail_bin:$PATH" HESTIA="$BKP_HOOK_DIR/hestia" \
+    bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-hook" "bob" "bob.2026-12-08_00-00-00.tar" >/dev/null 2>&1 || true
+if [ "$bkp_hook_ok" = true ] && grep -qx 'keep-me-on-cp-fail' "$BKP_HOOK_DIR/custom_bkp2/bob.log" 2>/dev/null; then
+    pass "v-backup-user-hook respects custom BACKUP= in hestia.conf and preserves user.log when cp fails"
+else
+    fail "v-backup-user-hook custom BACKUP= / cp failure preservation check failed (hook_ok=$bkp_hook_ok)"
+fi
+
+# 6m. backup-instant-search.js syntax, .gm-row-hidden pagination isolation, and hestia:units-filter-change sync
+if grep -q "unit.classList.contains('gm-row-hidden')" "$REPO_ROOT/scripts/backup-core-patches/js/backup-instant-search.js" && \
+   grep -q "hestia:units-filter-change" "$REPO_ROOT/scripts/backup-core-patches/js/backup-instant-search.js" && \
+   grep -q "hestia:units-filter-change" "$REPO_ROOT/scripts/github-mirror/web/templates/list_backup_github.php" && \
+   grep -q "gm-table-footer-count" "$REPO_ROOT/scripts/backup-core-patches/js/backup-instant-search.js" && \
+   { ! command -v node >/dev/null 2>&1 || node --check "$REPO_ROOT/scripts/backup-core-patches/js/backup-instant-search.js" 2>/dev/null; }; then
+    pass "backup-instant-search.js integrates cleanly with GitHub Mirror .gm-row-hidden account filter and footer counter"
+else
+    fail "backup-instant-search.js .gm-row-hidden / hestia:units-filter-change integration check failed"
+fi
+
 # -----------------------------------------------------------------------------
 # 7. Public Repo Privacy Check (RFC 5737 / RFC 1918 IPv4 allowlist + error safety)
 # -----------------------------------------------------------------------------

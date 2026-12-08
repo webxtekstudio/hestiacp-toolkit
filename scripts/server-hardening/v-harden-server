@@ -468,9 +468,22 @@ if [ "$MODE" = "unban" ]; then
     fi
     if command -v fail2ban-client >/dev/null 2>&1; then
         for jail in $(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' ' '); do
-            if fail2ban-client status "$jail" 2>/dev/null | grep -qF "$UNBAN_TARGET"; then
-                fail2ban-client set "$jail" unbanip "$UNBAN_TARGET" >/dev/null 2>&1 && \
-                    echo -e "  -> ${GREEN}[Fail2Ban]${NC} Unbanned $UNBAN_TARGET from $jail" || true
+            jail_status=$(fail2ban-client status "$jail" 2>/dev/null || true)
+            banned_list=$(printf '%s\n' "$jail_status" | sed -n 's/.*Banned IP list:[[:space:]]*//p')
+            ip_found=false
+            for bip in $banned_list; do
+                if [ "$bip" = "$UNBAN_TARGET" ]; then
+                    ip_found=true
+                    break
+                fi
+            done
+            if [ "$ip_found" = true ]; then
+                unban_out=""
+                unban_rc=0
+                unban_out=$(fail2ban-client set "$jail" unbanip "$UNBAN_TARGET" 2>/dev/null) || unban_rc=$?
+                if [ "$unban_rc" -eq 0 ] && [ "${unban_out:-1}" != "0" ]; then
+                    echo -e "  -> ${GREEN}[Fail2Ban]${NC} Unbanned $UNBAN_TARGET from $jail"
+                fi
             fi
         done
     fi
@@ -1014,7 +1027,7 @@ EOF
         if [ "$f2b_files_changed" = true ]; then
             if ! fail2ban-client -t >/dev/null 2>&1; then
                 echo -e "  -> ${YELLOW}[Pillar 5 Warning]${NC} fail2ban-client -t reported an issue -- rolling back local Fail2Ban overrides to protect Fail2Ban"
-                rm -f "$RC_JAIL_LOCAL" "$RC_FILTER_LOCAL" "$HESTIA_ACTION_LOCAL"
+                rm -f "$WP_FILTER_LOCAL" "$RC_JAIL_LOCAL" "$RC_FILTER_LOCAL" "$HESTIA_ACTION_LOCAL"
             fi
         fi
 

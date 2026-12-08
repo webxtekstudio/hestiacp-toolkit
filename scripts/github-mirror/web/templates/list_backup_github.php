@@ -2556,6 +2556,9 @@ document.addEventListener('DOMContentLoaded', function () {
 	var filterEmpty = document.getElementById('gm-account-filter-empty');
 	var searchAccountInput = document.getElementById('gm-search-account');
 	var footerCountEl = document.getElementById('gm-table-footer-count');
+	if (footerCountEl && searchAccountInput) {
+		footerCountEl.dataset.gmAccountLabel = searchAccountInput.value || '';
+	}
 	var toggleAllCb = document.querySelector('#gm-mirrors-table .js-toggle-all-checkbox');
 
 	function closeAccountMenu() {
@@ -2634,7 +2637,12 @@ document.addEventListener('DOMContentLoaded', function () {
 		if (toggleAllCb) toggleAllCb.checked = false;
 		if (searchAccountInput) searchAccountInput.value = accLabel || '';
 		if (footerCountEl) {
+			footerCountEl.dataset.gmAccountLabel = accLabel || '';
 			footerCountEl.textContent = visible + (visible === 1 ? ' mirror' : ' mirrors') + (accLabel ? ' (' + accLabel + ')' : '');
+		}
+		var gmTbl = document.getElementById('gm-mirrors-table');
+		if (gmTbl) {
+			gmTbl.dispatchEvent(new CustomEvent('hestia:units-filter-change'));
 		}
 		if (updateUrl && window.history && window.history.replaceState) {
 			try {

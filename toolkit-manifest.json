@@ -5,7 +5,7 @@
       "source": "scripts/exim-limit/monitor_large_emails.py",
       "destRelativeToHestia": "bin/monitor_large_emails.py",
       "module": "exim-limit",
-      "sha256": "542cb6d0e5c702de916a8dce021bd6eb44535d4ffecad0258c61bb747b31084a",
+      "sha256": "4fa249f03437a449d8459768d2dbf068e9026fc03a45aff9f00c667f9e1a3f09",
       "executable": true,
       "optional": false
     },
@@ -21,7 +21,7 @@
       "source": "scripts/backup-core-patches/hooks/v-backup-user-hook",
       "destRelativeToHestia": "bin/v-backup-user-hook",
       "module": "backup-core-patches",
-      "sha256": "6f70923d613d3bd65fcb9468988994dce02e43d25c4f8382d9116206a46fdc54",
+      "sha256": "14bec7052bc0da79d8bcd80bd84bae430f6a8aef98f8e4ce22d2779823aca367",
       "executable": true,
       "optional": false
     },
@@ -93,7 +93,7 @@
       "source": "scripts/server-hardening/v-harden-server",
       "destRelativeToHestia": "bin/v-harden-server",
       "module": "server-hardening",
-      "sha256": "cba252fab18a788d9e5a8dc656346f89687e079f4f6897deb90af4771089b378",
+      "sha256": "79c09e0208f02ca620fd8c7d21a2101d44b92d40154f8520cfc538bfbbdfa404",
       "executable": true,
       "optional": false
     },
@@ -101,7 +101,7 @@
       "source": "scripts/mail-forward-policy/v-mail-forward-policy",
       "destRelativeToHestia": "bin/v-mail-forward-policy",
       "module": "mail-forward-policy",
-      "sha256": "ff013403da054a4c848068d8d3118fd1c59f55dc7116d19d0478ea6f8c34b5d7",
+      "sha256": "afef36f00a33e72a46f99889c37dee69e6f06b909f038ab2eda379354f58c7c8",
       "executable": true,
       "optional": false
     },
@@ -109,7 +109,7 @@
       "source": "scripts/fail2ban-optimize/v-optimize-fail2ban",
       "destRelativeToHestia": "bin/v-optimize-fail2ban",
       "module": "fail2ban-optimize",
-      "sha256": "96fdb5bdd775405285cb7b95a78146891d5a2c63bf7fa69544782b576b77d047",
+      "sha256": "d10ae188eda681cf1e9c53e8e7467693584012482e99a3ae5e0826894d6d3564",
       "executable": true,
       "optional": false
     },
@@ -445,7 +445,7 @@
       "source": "scripts/backup-core-patches/js/backup-instant-search.js",
       "destRelativeToHestia": "web/js/custom_scripts/backup-instant-search.js",
       "module": "backup-core-patches",
-      "sha256": "b29bba2c2ce7596e981b8ee4a4192ba4f541f58bc7d928011bf0d2a881bae291",
+      "sha256": "5aa0651725dae094091518c116e6c9637e27521abab1f26dc728fd52bb4c4fee",
       "executable": false,
       "optional": true
     },
@@ -477,7 +477,7 @@
       "source": "scripts/github-mirror/web/templates/list_backup_github.php",
       "destRelativeToHestia": "web/templates/pages/list_backup_github.php",
       "module": "github-mirror",
-      "sha256": "8f58dc13a875ef39c4e5d7fed9463bdaa363289d7cf0cfb0962d7d292859ef39",
+      "sha256": "e901f87ffc0388eb035ca195c5dc47e4b1edc4225cf50e895489ae79ee010d5b",
       "executable": false,
       "optional": true
     },

@@ -510,6 +510,43 @@ EOF
 cat > "$HESTIA_FIX/data/users/user1/mail/user1.example.conf" << 'EOF'
 ACCOUNT='sales' FWD='info@user1.example,:blackhole:' FWD_ONLY='yes' SUSPENDED='no'
 EOF
+
+# Regression: suspended user, suspended domain, and suspended mail account must NOT trigger false positives in --audit
+mkdir -p "$HESTIA_FIX/data/users/suspuser/mail"
+cat > "$HESTIA_FIX/data/users/suspuser/user.conf" << 'EOF'
+ROLE='user'
+SUSPENDED='yes'
+EOF
+cat > "$HESTIA_FIX/data/users/suspuser/mail.conf" << 'EOF'
+DOMAIN='suspuser.example' CATCHALL='ext@gmail.com' SUSPENDED='no'
+EOF
+cat > "$HESTIA_FIX/data/users/suspuser/mail/suspuser.example.conf" << 'EOF'
+ACCOUNT='info' FWD='ext@gmail.com' FWD_ONLY='yes' SUSPENDED='no'
+EOF
+cat > "$HESTIA_FIX/data/users/user2/mail.conf" << 'EOF'
+DOMAIN='user2.example' CATCHALL='' SUSPENDED='no'
+DOMAIN='old.user2.example' CATCHALL='ext@gmail.com' SUSPENDED='yes'
+EOF
+mkdir -p "$HESTIA_FIX/data/users/user2/mail"
+cat > "$HESTIA_FIX/data/users/user2/mail/old.user2.example.conf" << 'EOF'
+ACCOUNT='oldbox' FWD='local@old.user2.example' FWD_ONLY='yes' SUSPENDED='no'
+EOF
+cat > "$HESTIA_FIX/data/users/user2/mail/user2.example.conf" << 'EOF'
+ACCOUNT='paused' FWD='ext@gmail.com' FWD_ONLY='yes' SUSPENDED='yes'
+EOF
+
+susp_audit_rc=0
+susp_audit_json=$(HESTIA="$HESTIA_FIX" MFP_CONF="$CONF_FIX" HESTIA_HOME_ROOT="$HOME_FIX" EXIM_DOMAINS_DIR="$EXIM_FIX" bash "$CLI_SRC" --audit --json 2>&1) || susp_audit_rc=$?
+if [ "$susp_audit_rc" -eq 0 ] && printf '%s' "$susp_audit_json" | grep -q '"external_count": 0'; then
+    pass "CLI --audit skips suspended users, suspended mail domains, and suspended mail accounts without false positives"
+else
+    fail "CLI --audit reported false positives for suspended entities (rc=$susp_audit_rc): $susp_audit_json"
+fi
+rm -rf "$HESTIA_FIX/data/users/suspuser" "$HESTIA_FIX/data/users/user2/mail"
+cat > "$HESTIA_FIX/data/users/user2/mail.conf" << 'EOF'
+DOMAIN='user2.example' CATCHALL='' SUSPENDED='no'
+EOF
+
 s67_pass=$(HESTIA="$HESTIA_FIX" HESTIA_HOME_ROOT="$HOME_FIX" EXIM_DOMAINS_DIR="$EXIM_FIX" bash -uc "set -uo pipefail; source '$S67_SCRIPT'; check_mail" 2>&1)
 if printf '%s\n' "$s67_pass" | grep -q '^PASS:S67:No external mail forwards or external catch-all redirects found'; then
     pass "v-security-audit S67 passes when only internal forwards and :blackhole: exist (and ignores symlinks)"
@@ -668,16 +705,31 @@ if [ "$(id -u)" -eq 0 ]; then
     fi
     rm -f "$INST_HESTIA/web/inc/mail_forward_policy.php"
 
-    # 6g. Generated DPkg::Post-Invoke hook parses cleanly in apt-config (if present) and executes under /bin/sh -c
+    # 6g. Generated DPkg::Post-Invoke hook contains no nested double quotes, parses verbatim via apt-config, and passes bash -n + /bin/sh -c
     apt_parse_ok=1
-    if command -v apt-config >/dev/null 2>&1; then
-        apt-config -c "$INST_APT/99hestia-mail-forward-policy" dump 2>/dev/null | grep -q 'DPkg::Post-Invoke' || apt_parse_ok=0
+    if grep -q '\\"' "$INST_APT/99hestia-mail-forward-policy"; then
+        apt_parse_ok=0
     fi
-    hook_cmd=$(sed -n 's/^DPkg::Post-Invoke { "\(.*\)"; };$/\1/p' "$INST_APT/99hestia-mail-forward-policy" | sed 's/\\"/"/g')
+    hook_cmd=$(sed -n 's/^DPkg::Post-Invoke { "\(.*\)"; };$/\1/p' "$INST_APT/99hestia-mail-forward-policy")
+    if command -v apt-config >/dev/null 2>&1; then
+        dumped_cmd=$(apt-config -c "$INST_APT/99hestia-mail-forward-policy" dump 2>/dev/null | sed -n 's/^DPkg::Post-Invoke:: "\(.*\)";$/\1/p' | tail -n 1)
+        if [ -z "$dumped_cmd" ] || printf '%s' "$dumped_cmd" | grep -qF '\$'; then
+            apt_parse_ok=0
+        else
+            hook_cmd="$dumped_cmd"
+        fi
+    fi
     sh_rc=0
+    if ! /bin/bash -n -c "$hook_cmd" >/dev/null 2>&1; then
+        apt_parse_ok=0
+    fi
+    inner_script=$(printf '%s' "$hook_cmd" | sed -n "s|^/bin/bash -c '\(.*\)' _ '.*$|\1|p")
+    if [ -z "$inner_script" ] || ! /bin/bash -n -c "$inner_script" >/dev/null 2>&1; then
+        apt_parse_ok=0
+    fi
     /bin/sh -c "$hook_cmd" >/dev/null 2>&1 || sh_rc=$?
     if [ "$apt_parse_ok" -eq 1 ] && [ -n "$hook_cmd" ] && [ "$sh_rc" -eq 0 ]; then
-        pass "Generated APT DPkg::Post-Invoke parses via apt-config and runs cleanly under /bin/sh -c"
+        pass "Generated APT DPkg::Post-Invoke parses verbatim via apt-config, passes bash -n, and runs cleanly under /bin/sh -c"
     else
         fail "Generated APT hook failed (apt_parse_ok=$apt_parse_ok rc=$sh_rc)"
     fi

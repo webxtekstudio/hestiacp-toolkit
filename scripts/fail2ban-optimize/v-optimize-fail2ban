@@ -105,10 +105,24 @@ if [ -n "$UNBAN_IP" ]; then
     fi
     echo -e "${BLUE}=== Unbanning IP: $UNBAN_IP ===${NC}"
     for jail in dovecot-iptables exim-iptables recidive; do
-        if fail2ban-client status "$jail" &>/dev/null; then
-            if fail2ban-client status "$jail" | grep -Fq -- "$UNBAN_IP"; then
-                fail2ban-client set "$jail" unbanip -- "$UNBAN_IP" && \
+        if jail_status=$(fail2ban-client status "$jail" 2>/dev/null); then
+            banned_list=$(printf '%s\n' "$jail_status" | sed -n 's/.*Banned IP list:[[:space:]]*//p')
+            ip_found=false
+            for bip in $banned_list; do
+                if [ "$bip" = "$UNBAN_IP" ]; then
+                    ip_found=true
+                    break
+                fi
+            done
+            if [ "$ip_found" = true ]; then
+                unban_out=""
+                unban_rc=0
+                unban_out=$(fail2ban-client set "$jail" unbanip "$UNBAN_IP" 2>/dev/null) || unban_rc=$?
+                if [ "$unban_rc" -eq 0 ] && [ "${unban_out:-1}" != "0" ]; then
                     echo -e "  -> ${GREEN}[UNBANNED]${NC} Removed $UNBAN_IP from $jail"
+                else
+                    echo -e "  -> ${YELLOW}[WARN]${NC} Failed to unban $UNBAN_IP from $jail (rc=$unban_rc)" >&2
+                fi
             else
                 echo -e "  -> [INFO] $UNBAN_IP is not banned in $jail"
             fi

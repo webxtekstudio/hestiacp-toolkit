@@ -47,7 +47,7 @@ install_hestia_apt_hook() {
         IFS='' read -r -d '' hook_tpl << 'APT_EOF' || true
 // Managed by hestiacp-useful-tools (__LABEL__)
 // Automatically re-applies HestiaCP custom patches after apt/dpkg package updates
-DPkg::Post-Invoke { "/bin/bash -c 'r=\"$1\"; [ -d \"$r\" ] && [ ! -L \"$r\" ] && [ -f \"$r/install.sh\" ] && [ ! -L \"$r/install.sh\" ] && [ -O \"$r\" ] && [ -O \"$r/install.sh\" ] || exit 0; cur=\"$r\"; while true; do [ ! -L \"$cur\" ] && [ -O \"$cur\" ] || exit 0; p=$(stat -c %a \"$cur\" 2>/dev/null || echo 777); [[ ! \"$p\" =~ [2367].$ && ! \"$p\" =~ [2367]$ ]] || exit 0; [ \"$cur\" = / ] && break; cur=$(dirname \"$cur\"); done; unsafe=$(find -P \"$r\" \( ! -user 0 -o -type l -o -perm /022 \) -print -quit 2>/dev/null || echo err); [ -z \"$unsafe\" ] && /bin/bash \"$r/install.sh\" __ARGS__ </dev/null >/dev/null 2>&1 || true' _ '__REPO__' || true"; };
+DPkg::Post-Invoke { "/bin/bash -c 'r=$1; [[ $r =~ ^/[A-Za-z0-9_./-]+$ && $r != /tmp/* && $r != /var/tmp/* && $r != /dev/shm/* && -d $r && ! -L $r && -f $r/install.sh && ! -L $r/install.sh && -O $r && -O $r/install.sh ]] || exit 0; cur=$r; while true; do [[ ! -L $cur && -O $cur ]] || exit 0; p=$(stat -c %a -- $cur 2>/dev/null || echo 777); [[ ! $p =~ [2367].$ && ! $p =~ [2367]$ ]] || exit 0; [[ $cur == / ]] && break; cur=$(dirname -- $cur); done; unsafe=$(find -P $r \( ! -user 0 -o -type l -o -perm /022 \) -print -quit 2>/dev/null || echo err); [[ -z $unsafe ]] && /bin/bash $r/install.sh __ARGS__ </dev/null >/dev/null 2>&1 || true' _ '__REPO__' || true"; };
 APT_EOF
         hook_tpl="${hook_tpl//__LABEL__/$label}"
         hook_tpl="${hook_tpl//__ARGS__/$install_args}"

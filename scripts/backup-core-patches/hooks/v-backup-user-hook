@@ -18,7 +18,15 @@ if [[ ! "$user" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ ! "$tarball" =~ ^[a-zA-Z0-9._-]+$ 
     exit 1
 fi
 
+HESTIA="${HESTIA:-/usr/local/hestia}"
 BACKUP_DIR="/backup"
+if [ -f "$HESTIA/conf/hestia.conf" ] && [ ! -L "$HESTIA/conf/hestia.conf" ]; then
+    _cfg_backup_dir=$(sed -n "s/^BACKUP=['\"]\?\([^'\"]*\)['\"]\?/\1/p" "$HESTIA/conf/hestia.conf" 2>/dev/null | head -n 1)
+    if [ -n "$_cfg_backup_dir" ] && [ ! -L "$_cfg_backup_dir" ]; then
+        BACKUP_DIR="${_cfg_backup_dir%/}"
+        [ -n "$BACKUP_DIR" ] || BACKUP_DIR="/backup"
+    fi
+fi
 [ -d "$BACKUP_DIR" ] && [ ! -L "$BACKUP_DIR" ] || exit 1
 source_tar="$BACKUP_DIR/$tarball"
 
@@ -61,19 +69,21 @@ chown root:hestiaweb "$BACKUP_DIR/$current_year" "$BACKUP_DIR/$current_year/$cur
 chmod 750 "$BACKUP_DIR/$current_year" "$BACKUP_DIR/$current_year/$current_month" "$org_dir" 2>/dev/null || true
 
 # Move tarball
-mv -f "$source_tar" "$org_dir/"
+mv -f "$source_tar" "$org_dir/" || exit 1
 # Create symlink for Hestia native detection
 ln -s "$org_dir/$tarball" "$source_tar"
 
 # Move log file (Hestia typically creates it as $user.log or $tarball.log)
 log_file="${tarball%.tar}.log"
 if [ -f "$BACKUP_DIR/$user.log" ]; then
-    cp "$BACKUP_DIR/$user.log" "$org_dir/$log_file"
-    rm -f "$BACKUP_DIR/$user.log"
-    ln -s "$org_dir/$log_file" "$BACKUP_DIR/$log_file" 2>/dev/null
+    if cp "$BACKUP_DIR/$user.log" "$org_dir/$log_file"; then
+        rm -f "$BACKUP_DIR/$user.log"
+        ln -s "$org_dir/$log_file" "$BACKUP_DIR/$log_file" 2>/dev/null || true
+    fi
 elif [ -f "$BACKUP_DIR/$log_file" ]; then
-    mv -f "$BACKUP_DIR/$log_file" "$org_dir/"
-    ln -s "$org_dir/$log_file" "$BACKUP_DIR/$log_file"
+    if mv -f "$BACKUP_DIR/$log_file" "$org_dir/"; then
+        ln -s "$org_dir/$log_file" "$BACKUP_DIR/$log_file" 2>/dev/null || true
+    fi
 fi
 
 # Apply permissions

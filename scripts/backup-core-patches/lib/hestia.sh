@@ -868,13 +868,13 @@ DEL_PHP_EOF
 
     # Search filtering, cache refresh toggle & back URL in web/list/backup/incremental/index.php
     local inc_ctrl="$HESTIA/web/list/backup/incremental/index.php"
-    if [ -f "$inc_ctrl" ] && ! grep -q 'hestia-restic-inc-ctrl-v4' "$inc_ctrl" 2>/dev/null; then
+    if [ -f "$inc_ctrl" ] && ! grep -q 'hestia-restic-inc-ctrl-v5' "$inc_ctrl" 2>/dev/null; then
         if ! grep -qE 'U_BACKUPS_INCREMENTAL|hestia-restic-inc-ctrl-v' "$inc_ctrl" 2>/dev/null || [ ! -f "${inc_ctrl}.original" ]; then
             cp -f "$inc_ctrl" "${inc_ctrl}.original" 2>/dev/null || true
         fi
         cat > "$inc_ctrl" << 'INC_CTRL_EOF'
 <?php
-// hestia-restic-inc-ctrl-v4
+// hestia-restic-inc-ctrl-v5
 use function Hestiacp\quoteshellarg\quoteshellarg;
 $TAB = "BACKUP";
 
@@ -953,7 +953,7 @@ if (preg_match('/^(?:latest|[a-fA-F0-9]{8,64})$/', $raw_snapshot) !== 1) {
 
 $snapshot = quoteshellarg($raw_snapshot);
 		exec(HESTIA_CMD . "v-list-user-files-restic $user $snapshot $folder", $output, $return_var);
-		$info = json_decode($output[0], true);
+		$info = (isset($output[0]) && is_string($output[0])) ? (json_decode($output[0], true) ?: []) : [];
 		unset($output[0]);
 		$files = [];
 		$q = $_GET["q"] ?? "";

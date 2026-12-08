@@ -164,9 +164,11 @@
 			footer.appendChild(pager);
 		}
 
+		const isExternalHidden = (unit) => unit.classList.contains('gm-row-hidden');
+
 		const enforceHiddenCheckboxesDisabled = () => {
 			getUnits().forEach((unit) => {
-				const isHidden = unit.classList.contains('u-hidden') || unit.style.display === 'none';
+				const isHidden = isExternalHidden(unit) || unit.classList.contains('u-hidden') || unit.style.display === 'none';
 				const cb = unit.querySelector('.js-unit-checkbox');
 				if (!cb) {
 					return;
@@ -181,9 +183,10 @@
 
 		const render = () => {
 			const allUnits = getUnits();
+			const eligibleUnits = allUnits.filter((unit) => !isExternalHidden(unit));
 			const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
 			const matched =
-				query === '' ? allUnits : allUnits.filter((unit) => getSearchText(unit).includes(query));
+				query === '' ? eligibleUnits : eligibleUnits.filter((unit) => getSearchText(unit).includes(query));
 
 			const effectiveSize = pageSize > 0 ? pageSize : Math.max(1, matched.length);
 			const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(matched.length / effectiveSize)) : 1;
@@ -202,7 +205,7 @@
 
 			allUnits.forEach((unit) => {
 				const cb = unit.querySelector('.js-unit-checkbox');
-				if (visibleSet.has(unit)) {
+				if (!isExternalHidden(unit) && visibleSet.has(unit)) {
 					unit.classList.remove('u-hidden');
 					unit.style.display = '';
 					if (cb) {
@@ -221,7 +224,7 @@
 
 			// Keep empty state last inside the container even after listSorting.js appends units.
 			unitsContainer.appendChild(emptyStateRow);
-			emptyStateRow.style.display = allUnits.length > 0 && matched.length === 0 ? '' : 'none';
+			emptyStateRow.style.display = eligibleUnits.length > 0 && matched.length === 0 ? '' : 'none';
 
 			if (toggleAllCheckbox) {
 				const enabledVisible = visibleSlice
@@ -232,7 +235,18 @@
 			}
 
 			if (countEl) {
-				if (query === '' && matched.length === initialTotal && initialCountText !== '') {
+				if (countEl.id === 'gm-table-footer-count') {
+					const accLabel =
+						countEl.dataset.gmAccountLabel !== undefined
+							? countEl.dataset.gmAccountLabel
+							: ((document.getElementById('gm-search-account') || {}).value || '');
+					const accSuffix = accLabel ? ` (${accLabel})` : '';
+					if (query === '') {
+						countEl.textContent = `${matched.length} ${matched.length === 1 ? 'mirror' : 'mirrors'}${accSuffix}`;
+					} else {
+						countEl.textContent = `${matched.length} / ${eligibleUnits.length} mirrors${accSuffix}`;
+					}
+				} else if (query === '' && matched.length === initialTotal && initialCountText !== '') {
 					countEl.textContent = initialCountText;
 				} else {
 					countEl.textContent = unitLabel
@@ -242,7 +256,7 @@
 			}
 
 			if (pager) {
-				const shouldShowPager = allUnits.length > 0;
+				const shouldShowPager = eligibleUnits.length > 0;
 				pager.style.display = shouldShowPager ? 'inline-flex' : 'none';
 				pageInfo.textContent = `${labels.page} ${currentPage} / ${totalPages}`;
 				prevBtn.disabled = currentPage <= 1;
@@ -324,6 +338,11 @@
 				}, 0);
 			});
 		}
+
+		unitsContainer.addEventListener('hestia:units-filter-change', () => {
+			currentPage = 1;
+			render();
+		});
 
 		render();
 	}
