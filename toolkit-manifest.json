@@ -477,7 +477,7 @@
       "source": "scripts/github-mirror/web/templates/list_backup_github.php",
       "destRelativeToHestia": "web/templates/pages/list_backup_github.php",
       "module": "github-mirror",
-      "sha256": "a34f5c01cce47a1d927635e8d357fcf7e0866f3cd3b2c518562d8ced7d34def2",
+      "sha256": "503a6009560080564de87ee6f039d5644fd5e380e8b0c0760fc880980f58e415",
       "executable": false,
       "optional": true
     },

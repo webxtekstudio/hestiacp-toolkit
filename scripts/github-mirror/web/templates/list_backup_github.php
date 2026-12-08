@@ -569,6 +569,20 @@ dialog.modal.gm-modal.gm-theme-light {
 	align-items: center;
 	gap: 5px;
 }
+.gm-bell-pref-form {
+	margin: 0 0 0 auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+.gm-bell-pref-select {
+	width: auto;
+	min-width: 124px;
+	height: 30px;
+	padding: 2px 28px 2px 10px;
+	font-size: 0.8rem;
+	border-radius: 6px;
+}
 .gm-account-filter {
 	position: relative;
 	display: inline-flex;
@@ -845,20 +859,6 @@ dialog.modal.gm-modal.gm-theme-light {
 					<i class="fas fa-gear icon-maroon"></i><?= tohtml(_("Configure")) ?>
 				</button>
 			<?php } ?>
-			<?php if (!$gm_read_only && ($gm_is_admin || $gm_allow_user)) {
-				$gm_cur_bell = (string) ($gm_payload["user_prefs"]["panel_bell"] ?? "all");
-			?>
-				<form method="post" action="/list/backup/github/" style="display:inline-flex;align-items:center;gap:6px;margin:0;">
-					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
-					<input type="hidden" name="action" value="prefs_set">
-					<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
-					<select class="form-select" id="gm-pref-panel-bell" name="panel_bell" aria-label="<?= tohtml(_("Panel bell notifications")) ?>" title="<?= tohtml(_("Panel bell notifications for manual syncs only (emails and scheduled alerts unaffected)")) ?>" onchange="this.form.submit()" style="width:auto;min-width:128px;height:34px;padding-top:4px;padding-bottom:4px;font-size:0.84rem;">
-						<option value="all" <?= $gm_cur_bell === "all" ? "selected" : "" ?>><?= tohtml(_("Bell: All")) ?></option>
-						<option value="errors" <?= $gm_cur_bell === "errors" ? "selected" : "" ?>><?= tohtml(_("Bell: Errors")) ?></option>
-						<option value="off" <?= $gm_cur_bell === "off" ? "selected" : "" ?>><?= tohtml(_("Bell: Off (Manual)")) ?></option>
-					</select>
-				</form>
-			<?php } ?>
 		</div>
 		<div class="toolbar-right">
 			<div class="toolbar-sorting">
@@ -965,54 +965,75 @@ dialog.modal.gm-modal.gm-theme-light {
 		</div>
 	<?php } ?>
 
-	<?php if ($gm_is_admin && count($gm_account_counts) > 1) {
-		$gm_total_mirrors = count($gm_mirrors);
-		$gm_active_acc_label = _("All accounts");
-		$gm_active_acc_cnt = $gm_total_mirrors;
-		if ($gm_selected_account !== "") {
-			$gm_active_acc_label = $gm_selected_account;
-			$gm_active_acc_cnt = 0;
-			foreach ($gm_account_counts as $gm_acc_name => $gm_acc_cnt) {
-				if (strcasecmp($gm_selected_account, $gm_acc_name) === 0) {
-					$gm_active_acc_label = $gm_acc_name;
-					$gm_active_acc_cnt = (int) $gm_acc_cnt;
-					break;
-				}
-			}
-		}
+	<?php
+	$gm_show_account_filter = ($gm_is_admin && count($gm_account_counts) > 1);
+	$gm_show_bell_pref = (!$gm_read_only && ($gm_is_admin || $gm_allow_user));
+	if ($gm_show_account_filter || $gm_show_bell_pref) {
 	?>
 		<div class="gm-account-filter-bar" id="gm-account-filter-bar">
-			<span class="gm-account-filter-label"><i class="fas fa-filter"></i><?= tohtml(_("Account")) ?>:</span>
-			<div class="gm-account-filter" id="gm-account-filter">
-				<button type="button" class="gm-account-filter-btn <?= $gm_selected_account !== "" ? "is-filtered" : "" ?>" id="gm-account-filter-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="gm-account-filter-menu">
-					<span id="gm-account-filter-text"><?= tohtml($gm_active_acc_label) ?></span>
-					<span class="gm-account-pill-count" id="gm-account-filter-count"><?= tohtml((string) $gm_active_acc_cnt) ?></span>
-					<i class="fas fa-chevron-down gm-account-filter-caret" aria-hidden="true"></i>
-				</button>
-				<button type="button" class="gm-account-filter-clear" id="gm-account-filter-clear" title="<?= tohtml(_("Clear account filter")) ?>" aria-label="<?= tohtml(_("Clear account filter")) ?>" <?= $gm_selected_account === "" ? "hidden" : "" ?>>
-					<i class="fas fa-xmark" aria-hidden="true"></i>
-				</button>
-				<div class="gm-account-filter-menu" id="gm-account-filter-menu" hidden>
-					<div class="gm-account-filter-search-wrap">
-						<input type="search" class="form-control" id="gm-account-filter-search" placeholder="<?= tohtml(_("Search account...")) ?>" autocomplete="off" aria-label="<?= tohtml(_("Search account")) ?>">
-					</div>
-					<div class="gm-account-filter-options" id="gm-account-filter-options" role="listbox" aria-label="<?= tohtml(_("Filter by account")) ?>">
-						<button type="button" class="gm-account-option <?= $gm_selected_account === "" ? "is-active" : "" ?>" role="option" data-account="" data-account-label="" data-count="<?= tohtml((string) $gm_total_mirrors) ?>" aria-selected="<?= $gm_selected_account === "" ? "true" : "false" ?>">
-							<span class="gm-account-option-name"><?= tohtml(_("All accounts")) ?></span>
-							<span class="gm-account-pill-count"><?= tohtml((string) $gm_total_mirrors) ?></span>
-						</button>
-						<?php foreach ($gm_account_counts as $gm_acc_name => $gm_acc_cnt) {
-							$gm_acc_active = (strcasecmp($gm_selected_account, $gm_acc_name) === 0);
-						?>
-							<button type="button" class="gm-account-option <?= $gm_acc_active ? "is-active" : "" ?>" role="option" data-account="<?= tohtml(strtolower($gm_acc_name)) ?>" data-account-label="<?= tohtml($gm_acc_name) ?>" data-count="<?= tohtml((string) $gm_acc_cnt) ?>" aria-selected="<?= $gm_acc_active ? "true" : "false" ?>">
-								<span class="gm-account-option-name"><?= tohtml($gm_acc_name) ?></span>
-								<span class="gm-account-pill-count"><?= tohtml((string) $gm_acc_cnt) ?></span>
+			<?php if ($gm_show_account_filter) {
+				$gm_total_mirrors = count($gm_mirrors);
+				$gm_active_acc_label = _("All accounts");
+				$gm_active_acc_cnt = $gm_total_mirrors;
+				if ($gm_selected_account !== "") {
+					$gm_active_acc_label = $gm_selected_account;
+					$gm_active_acc_cnt = 0;
+					foreach ($gm_account_counts as $gm_acc_name => $gm_acc_cnt) {
+						if (strcasecmp($gm_selected_account, $gm_acc_name) === 0) {
+							$gm_active_acc_label = $gm_acc_name;
+							$gm_active_acc_cnt = (int) $gm_acc_cnt;
+							break;
+						}
+					}
+				}
+			?>
+				<span class="gm-account-filter-label"><i class="fas fa-filter"></i><?= tohtml(_("Account")) ?>:</span>
+				<div class="gm-account-filter" id="gm-account-filter">
+					<button type="button" class="gm-account-filter-btn <?= $gm_selected_account !== "" ? "is-filtered" : "" ?>" id="gm-account-filter-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="gm-account-filter-menu">
+						<span id="gm-account-filter-text"><?= tohtml($gm_active_acc_label) ?></span>
+						<span class="gm-account-pill-count" id="gm-account-filter-count"><?= tohtml((string) $gm_active_acc_cnt) ?></span>
+						<i class="fas fa-chevron-down gm-account-filter-caret" aria-hidden="true"></i>
+					</button>
+					<button type="button" class="gm-account-filter-clear" id="gm-account-filter-clear" title="<?= tohtml(_("Clear account filter")) ?>" aria-label="<?= tohtml(_("Clear account filter")) ?>" <?= $gm_selected_account === "" ? "hidden" : "" ?>>
+						<i class="fas fa-xmark" aria-hidden="true"></i>
+					</button>
+					<div class="gm-account-filter-menu" id="gm-account-filter-menu" hidden>
+						<div class="gm-account-filter-search-wrap">
+							<input type="search" class="form-control" id="gm-account-filter-search" placeholder="<?= tohtml(_("Search account...")) ?>" autocomplete="off" aria-label="<?= tohtml(_("Search account")) ?>">
+						</div>
+						<div class="gm-account-filter-options" id="gm-account-filter-options" role="listbox" aria-label="<?= tohtml(_("Filter by account")) ?>">
+							<button type="button" class="gm-account-option <?= $gm_selected_account === "" ? "is-active" : "" ?>" role="option" data-account="" data-account-label="" data-count="<?= tohtml((string) $gm_total_mirrors) ?>" aria-selected="<?= $gm_selected_account === "" ? "true" : "false" ?>">
+								<span class="gm-account-option-name"><?= tohtml(_("All accounts")) ?></span>
+								<span class="gm-account-pill-count"><?= tohtml((string) $gm_total_mirrors) ?></span>
 							</button>
-						<?php } ?>
+							<?php foreach ($gm_account_counts as $gm_acc_name => $gm_acc_cnt) {
+								$gm_acc_active = (strcasecmp($gm_selected_account, $gm_acc_name) === 0);
+							?>
+								<button type="button" class="gm-account-option <?= $gm_acc_active ? "is-active" : "" ?>" role="option" data-account="<?= tohtml(strtolower($gm_acc_name)) ?>" data-account-label="<?= tohtml($gm_acc_name) ?>" data-count="<?= tohtml((string) $gm_acc_cnt) ?>" aria-selected="<?= $gm_acc_active ? "true" : "false" ?>">
+									<span class="gm-account-option-name"><?= tohtml($gm_acc_name) ?></span>
+									<span class="gm-account-pill-count"><?= tohtml((string) $gm_acc_cnt) ?></span>
+								</button>
+							<?php } ?>
+						</div>
+						<div class="gm-account-filter-empty hint" id="gm-account-filter-empty" hidden><?= tohtml(_("No matching accounts")) ?></div>
 					</div>
-					<div class="gm-account-filter-empty hint" id="gm-account-filter-empty" hidden><?= tohtml(_("No matching accounts")) ?></div>
 				</div>
-			</div>
+			<?php } ?>
+			<?php if ($gm_show_bell_pref) {
+				$gm_cur_bell = (string) ($gm_payload["user_prefs"]["panel_bell"] ?? "all");
+			?>
+				<form class="gm-bell-pref-form" method="post" action="/list/backup/github/">
+					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+					<input type="hidden" name="action" value="prefs_set">
+					<input type="hidden" name="expected_actor" value="<?= tohtml($gm_actor) ?>">
+					<span class="gm-account-filter-label" aria-hidden="true"><i class="fas fa-bell"></i></span>
+					<select class="form-select gm-bell-pref-select" id="gm-pref-panel-bell" name="panel_bell" aria-label="<?= tohtml(_("Panel bell notifications")) ?>" title="<?= tohtml(_("Panel bell notifications for manual syncs only (emails and scheduled alerts unaffected)")) ?>" onchange="this.form.submit()">
+						<option value="all" <?= $gm_cur_bell === "all" ? "selected" : "" ?>><?= tohtml(_("Bell: All")) ?></option>
+						<option value="errors" <?= $gm_cur_bell === "errors" ? "selected" : "" ?>><?= tohtml(_("Bell: Errors")) ?></option>
+						<option value="off" <?= $gm_cur_bell === "off" ? "selected" : "" ?>><?= tohtml(_("Bell: Off (Manual)")) ?></option>
+					</select>
+				</form>
+			<?php } ?>
 		</div>
 	<?php } ?>
 
