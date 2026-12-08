@@ -29,7 +29,7 @@
       "source": "scripts/backup-core-patches/hooks/v-backup-user-notify-hook",
       "destRelativeToHestia": "bin/v-backup-user-notify-hook",
       "module": "backup-core-patches",
-      "sha256": "8b3505b11aead4b748b6e9035aaddbd196957d8ab05693f2692e13952d2fd249",
+      "sha256": "8fee797f4a8ebef6037a3f1ac1868162c7a85f1449141c487308ef3da3a67681",
       "executable": true,
       "optional": false
     },
@@ -37,7 +37,7 @@
       "source": "scripts/backup-core-patches/hooks/v-backup-users-notify-hook",
       "destRelativeToHestia": "bin/v-backup-users-notify-hook",
       "module": "backup-core-patches",
-      "sha256": "9767fb26f3cc70874773719e9c86376d6bf4d87af28cd1e0249bcd704106e962",
+      "sha256": "62a0b5f2193be6a17be90cf5b14ed4ffc5b05413d53c3136b74a207f82c12559",
       "executable": true,
       "optional": false
     },
@@ -53,7 +53,7 @@
       "source": "scripts/clean-garbage/v-clean-garbage",
       "destRelativeToHestia": "bin/v-clean-garbage",
       "module": "clean-garbage",
-      "sha256": "9dc80798f0112d375410f171e4026e48a97353499235b0f97b6c822d5b4391fd",
+      "sha256": "be007fe4dfddac3533317ad587ee3aeb4bc38fbb3cf963e8c94d9ffd2cc36054",
       "executable": true,
       "optional": false
     },
@@ -69,7 +69,7 @@
       "source": "scripts/github-mirror/v-github-mirror",
       "destRelativeToHestia": "bin/v-github-mirror",
       "module": "github-mirror",
-      "sha256": "fa83e6e09074a8dac0377ccedd6c58458e5fe08cad0a4b219b9a3e516a66a758",
+      "sha256": "58e2edb4bfd52157bfa8cee62e09d732301830c8d26aaad8fb9b1aeee356257f",
       "executable": true,
       "optional": false
     },
@@ -77,7 +77,7 @@
       "source": "scripts/github-mirror/v-github-mirror-ctl",
       "destRelativeToHestia": "bin/v-github-mirror-ctl",
       "module": "github-mirror",
-      "sha256": "8efb56d9eed59cba43dd084126d5f62fd0bd977ce75e5194030491f2428c0fb3",
+      "sha256": "c75f83de6db94e279384e101394ca0525d354d8a06d7b894837573b77ed1ea85",
       "executable": true,
       "optional": false
     },
@@ -141,7 +141,7 @@
       "source": "scripts/backup-core-patches/bin/v-restic-manager",
       "destRelativeToHestia": "bin/v-restic-manager",
       "module": "backup-core-patches",
-      "sha256": "0e5bd41d300b06e781bab3eb169eca717b4fd5d6e712b09ac94a2fa94d85e678",
+      "sha256": "9d22dd75b9381c33ab8dca9e417df84bd08e7246c25047e1570e1b52c2f8a1d4",
       "executable": true,
       "optional": false
     },
@@ -205,7 +205,7 @@
       "source": "scripts/security-audit/lib/core.sh",
       "destRelativeToHestia": "bin/v-security-audit.d/core.sh",
       "module": "security-audit",
-      "sha256": "bad862c2b1d8df017e6e445c86ad29b35f1a58f582f3e59e7dbcf21ba4f7ec52",
+      "sha256": "d0fb46a15b9d3cb6728eee2ab3b4a55b656fa1eed6a525be45312ccd39e71c8f",
       "executable": false,
       "optional": false
     },
@@ -421,7 +421,7 @@
       "source": "scripts/system-report/v-system-report",
       "destRelativeToHestia": "bin/v-system-report",
       "module": "system-report",
-      "sha256": "78e96edee9e3fbb8928572042cf0165535359f6ed146a12c5b5a540278927f1d",
+      "sha256": "b2bc285525e6b3272485b98e8ab7e1d71f9446ee85fa8219e8f520dcaa68d11d",
       "executable": true,
       "optional": false
     },
@@ -469,7 +469,7 @@
       "source": "scripts/github-mirror/web/list_backup_github/index.php",
       "destRelativeToHestia": "web/list/backup/github/index.php",
       "module": "github-mirror",
-      "sha256": "0f9fcdb9d4342225de935064616109fae2498ca19a52e90f70694953b3cd7ecb",
+      "sha256": "3d68a75c4f1791f426e3b5cb86d1d668d42013d34f9f5691ee675f2932e3c274",
       "executable": false,
       "optional": true
     },
@@ -477,7 +477,7 @@
       "source": "scripts/github-mirror/web/templates/list_backup_github.php",
       "destRelativeToHestia": "web/templates/pages/list_backup_github.php",
       "module": "github-mirror",
-      "sha256": "1773746a89e1fa639f7a3c2b8a1ceca9354c95e5f7dcac6f97091be82919d495",
+      "sha256": "dd97519630a182f6393a5142fab32ed0828c69b95865f72efc51a5bb04a28284",
       "executable": false,
       "optional": true
     },

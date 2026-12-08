@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     export HESTIA="/usr/local/hestia"
-    unset CONFIG_FILE SETTINGS_FILE QUOTAS_FILE TOKEN_FILE USER_CONF_DIR VAULT_DIR VAULT_KEY_FILE \
+    unset CONFIG_FILE SETTINGS_FILE QUOTAS_FILE PREFS_FILE TOKEN_FILE USER_CONF_DIR VAULT_DIR VAULT_KEY_FILE \
           STATE_FILE CACHE_DIR LOG_FILE MIRROR_BIN HOME_ROOT GITHUB_API_BASE \
           MIRROR_LOCK_FILE VAULT_LIB HESTIA_MIRROR_CTL_TEST_MODE HESTIA_MIRROR_TEST_MODE
 else
@@ -45,6 +45,7 @@ if _IS_ROOT:
     CONFIG_FILE = "/etc/hestiacp-github-mirror.conf"
     SETTINGS_FILE = "/etc/hestiacp-github-mirror.settings"
     QUOTAS_FILE = "/etc/hestiacp-github-mirror.d/quotas.json"
+    PREFS_FILE = "/etc/hestiacp-github-mirror.d/prefs.json"
     TOKEN_FILE = "/etc/hestiacp-github-mirror.token"
     USER_CONF_DIR = "/etc/hestiacp-github-mirror.d/users"
     VAULT_DIR = "/etc/hestiacp-github-mirror.d/vault"
@@ -62,6 +63,7 @@ else:
     CONFIG_FILE = os.environ.get("CONFIG_FILE", "/etc/hestiacp-github-mirror.conf")
     SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "/etc/hestiacp-github-mirror.settings")
     QUOTAS_FILE = os.environ.get("QUOTAS_FILE", "/etc/hestiacp-github-mirror.d/quotas.json")
+    PREFS_FILE = os.environ.get("PREFS_FILE", "/etc/hestiacp-github-mirror.d/prefs.json")
     TOKEN_FILE = os.environ.get("TOKEN_FILE", "/etc/hestiacp-github-mirror.token")
     USER_CONF_DIR = os.environ.get("USER_CONF_DIR", "/etc/hestiacp-github-mirror.d/users")
     VAULT_DIR = os.environ.get("VAULT_DIR", "/etc/hestiacp-github-mirror.d/vault")
@@ -77,6 +79,8 @@ else:
 
 VALID_SCHEDULES = ("inherit", "daily", "12h", "6h", "weekly", "manual")
 PRESET_SCHEDULES = ("daily", "12h", "6h", "weekly", "manual")
+VALID_PANEL_BELLS = ("all", "errors", "off")
+VALID_SCHEDULED_BELLS = ("off", "errors", "warnings", "all")
 CRON_FIELD_RE = re.compile(r"^[0-9*,/-]{1,20}$")
 VALID_RETENTIONS = ("overwrite", "versioned", "backup")
 USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -194,6 +198,9 @@ def load_settings() -> dict:
     cfg = {
         "notify_on_success": False,
         "notify_on_warnings": True,
+        "panel_notify_scheduled": "warnings",
+        "panel_notify_dedup": True,
+        "alert_cooldown_hours": 24,
         "github_api_audit": True,
         "audit_unmirrored_org_repos": True,
         "audit_ignore_repos": "",
@@ -234,6 +241,10 @@ def load_settings() -> dict:
 
     cfg["notify_on_success"] = as_bool(raw_map.get("NOTIFY_ON_SUCCESS"), False)
     cfg["notify_on_warnings"] = as_bool(raw_map.get("NOTIFY_ON_WARNINGS"), True)
+    pns = raw_map.get("PANEL_NOTIFY_SCHEDULED", "warnings").strip().lower()
+    cfg["panel_notify_scheduled"] = pns if pns in VALID_SCHEDULED_BELLS else "warnings"
+    cfg["panel_notify_dedup"] = as_bool(raw_map.get("PANEL_NOTIFY_DEDUP"), True)
+    cfg["alert_cooldown_hours"] = min(720, as_int(raw_map.get("ALERT_COOLDOWN_HOURS"), 24, 0))
     cfg["github_api_audit"] = as_bool(raw_map.get("GITHUB_API_AUDIT"), True)
     cfg["audit_unmirrored_org_repos"] = as_bool(raw_map.get("AUDIT_UNMIRRORED_ORG_REPOS"), True)
     cfg["audit_ignore_repos"] = raw_map.get("AUDIT_IGNORE_REPOS", "").strip()
@@ -281,6 +292,9 @@ def save_settings(cfg: dict) -> None:
         "",
         f'NOTIFY_ON_SUCCESS="{"true" if cfg["notify_on_success"] else "false"}"',
         f'NOTIFY_ON_WARNINGS="{"true" if cfg["notify_on_warnings"] else "false"}"',
+        f'PANEL_NOTIFY_SCHEDULED="{cfg.get("panel_notify_scheduled", "warnings")}"',
+        f'PANEL_NOTIFY_DEDUP="{"true" if cfg.get("panel_notify_dedup", True) else "false"}"',
+        f'ALERT_COOLDOWN_HOURS={int(cfg.get("alert_cooldown_hours", 24))}',
         f'GITHUB_API_AUDIT="{"true" if cfg["github_api_audit"] else "false"}"',
         f'AUDIT_UNMIRRORED_ORG_REPOS="{"true" if cfg["audit_unmirrored_org_repos"] else "false"}"',
         f'AUDIT_IGNORE_REPOS="{", ".join(parse_ignore_repos(str(cfg.get("audit_ignore_repos", ""))))}"',
@@ -375,6 +389,60 @@ def save_user_quotas(quotas: dict[str, dict]) -> dict[str, dict]:
     finally:
         os.close(fd)
     os.replace(tmp_path, QUOTAS_FILE)
+    return cleaned
+
+
+def load_user_prefs() -> dict[str, dict]:
+    if not os.path.isfile(PREFS_FILE) or os.path.islink(PREFS_FILE):
+        return {}
+    try:
+        with open(PREFS_FILE, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for uname, pobj in raw.items():
+        if not isinstance(uname, str) or not USER_RE.match(uname) or ".." in uname or not isinstance(pobj, dict):
+            continue
+        pb = str(pobj.get("panel_bell") or "all").strip().lower()
+        if pb in VALID_PANEL_BELLS:
+            out[uname] = {"panel_bell": pb}
+    return out
+
+
+def get_user_panel_bell(username: str) -> str:
+    prefs = load_user_prefs()
+    return str((prefs.get(username) or {}).get("panel_bell") or "all")
+
+
+def save_user_prefs(prefs: dict[str, dict]) -> dict[str, dict]:
+    cleaned: dict[str, dict] = {}
+    for uname, pobj in (prefs or {}).items():
+        if not isinstance(uname, str) or not USER_RE.match(uname) or ".." in uname or not isinstance(pobj, dict):
+            continue
+        pb = str(pobj.get("panel_bell") or "all").strip().lower()
+        if pb not in VALID_PANEL_BELLS:
+            pb = "all"
+        cleaned[uname] = {"panel_bell": pb}
+    parent = os.path.dirname(PREFS_FILE) or "/etc/hestiacp-github-mirror.d"
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    if os.path.islink(PREFS_FILE):
+        fail(f"Refusing symlink prefs file: {PREFS_FILE}")
+    tmp_path = os.path.join(parent, f".prefs.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        os.write(fd, (json.dumps(cleaned, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, PREFS_FILE)
     return cleaned
 
 
@@ -923,6 +991,7 @@ def cmd_list(args: list[str]) -> None:
         "view_user": view_user,
         "settings": out_settings,
         "effective_quotas": {"max_mirrors": eff_m, "max_accounts": eff_a},
+        "user_prefs": {"panel_bell": get_user_panel_bell(actor)},
         "vault": vault_info,
         "mirrors": mirrors_out,
         "summary": summary,
@@ -2274,7 +2343,8 @@ def cmd_settings(args: list[str], write_mode: bool) -> None:
             actor_arg = args[i + 1]
             i += 2
         elif write_mode and k in (
-            "--notify-on-success", "--notify-on-warnings", "--github-api-audit",
+            "--notify-on-success", "--notify-on-warnings", "--panel-notify-scheduled",
+            "--panel-notify-dedup", "--alert-cooldown-hours", "--github-api-audit",
             "--audit-unmirrored", "--audit-ignore-repos", "--token-expiry-warn-days",
             "--default-schedule", "--allow-user-mirrors", "--max-user-mirrors",
             "--max-user-accounts", "--user-quotas-json", "--user-allowed-schedules"
@@ -2295,6 +2365,21 @@ def cmd_settings(args: list[str], write_mode: bool) -> None:
                 locked_cfg["notify_on_success"] = updates["notify-on-success"].lower() == "true"
             if "notify-on-warnings" in updates:
                 locked_cfg["notify_on_warnings"] = updates["notify-on-warnings"].lower() == "true"
+            if "panel-notify-scheduled" in updates:
+                pns = updates["panel-notify-scheduled"].strip().lower()
+                if pns not in VALID_SCHEDULED_BELLS:
+                    fail("panel-notify-scheduled must be off, errors, warnings, or all")
+                locked_cfg["panel_notify_scheduled"] = pns
+            if "panel-notify-dedup" in updates:
+                locked_cfg["panel_notify_dedup"] = updates["panel-notify-dedup"].lower() == "true"
+            if "alert-cooldown-hours" in updates:
+                try:
+                    ch = int(updates["alert-cooldown-hours"])
+                    if ch < 0 or ch > 720:
+                        raise ValueError()
+                    locked_cfg["alert_cooldown_hours"] = ch
+                except ValueError:
+                    fail("alert-cooldown-hours must be between 0 and 720")
             if "github-api-audit" in updates:
                 locked_cfg["github_api_audit"] = updates["github-api-audit"].lower() == "true"
             if "audit-unmirrored" in updates:
@@ -2447,6 +2532,34 @@ def cmd_export(args: list[str]) -> None:
         os.close(home_fd)
 
 
+def cmd_prefs_set(args: list[str]) -> None:
+    actor_arg = None
+    panel_bell = None
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k == "--actor" and i + 1 < len(args):
+            actor_arg = args[i + 1]
+            i += 2
+        elif k == "--panel-bell" and i + 1 < len(args):
+            panel_bell = args[i + 1].strip().lower()
+            i += 2
+        else:
+            fail(f"Unknown option for prefs-set: {k}", 2)
+    if panel_bell not in VALID_PANEL_BELLS:
+        fail("panel-bell must be all, errors, or off", 2)
+    actor, _ = resolve_actor(actor_arg)
+
+    def _save_pref() -> str:
+        prefs = load_user_prefs()
+        prefs[actor] = {"panel_bell": panel_bell}
+        save_user_prefs(prefs)
+        return panel_bell
+
+    saved = with_conf_lock(_save_pref)
+    print(json.dumps({"status": "ok", "actor": actor, "panel_bell": saved}))
+
+
 def usage() -> None:
     print(
         "Usage: v-github-mirror-ctl <subcommand> [options]\n"
@@ -2467,6 +2580,7 @@ def usage() -> None:
         "  vault-migrate [--actor USER]\n"
         "  settings-get [--actor USER]\n"
         "  settings-set [options] [--actor USER]\n"
+        "  prefs-set --panel-bell all|errors|off [--actor USER]\n"
     )
 
 
@@ -2511,6 +2625,8 @@ def main() -> None:
         cmd_settings(rest, write_mode=False)
     elif sub == "settings-set":
         cmd_settings(rest, write_mode=True)
+    elif sub == "prefs-set":
+        cmd_prefs_set(rest)
     else:
         fail(f"Unknown subcommand: {sub}", 2)
 

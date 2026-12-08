@@ -1,0 +1,13 @@
+# HestiaCP Backup & Restic Panel Notification Settings
+# Path: /etc/hestiacp-backup-notifications.conf
+#
+# Modes for scheduled / batch panel bell alerts:
+#   errors -> notify admin bell ONLY when failures or verification errors occur (default, anti-spam)
+#   all    -> notify admin bell on every run (deduplicated: replaces unread card with same topic)
+#   off    -> disable admin panel bell notifications for this job
+BACKUP_PANEL_NOTIFY_GLOBAL="errors"
+RESTIC_PANEL_NOTIFY_DAILY="errors"
+
+# Replace any previous unread (ACK='no') panel notification with the same topic
+# before adding the newest one ("true" | "false")
+BACKUP_PANEL_NOTIFY_DEDUP="true"

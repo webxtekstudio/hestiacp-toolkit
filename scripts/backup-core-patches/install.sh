@@ -15,6 +15,7 @@ LIB_DIR="$SCRIPT_DIR/lib"
 HESTIA_BIN="$HESTIA/bin"
 HESTIA_CONF="$HESTIA/conf/hestia.conf"
 RETENTION_CONF="/etc/hestiacp-backup-retention.conf"
+NOTIFY_CONF="/etc/hestiacp-backup-notifications.conf"
 
 for arg in "$@"; do
     case "$arg" in
@@ -84,6 +85,14 @@ else
     chown root:root "$RETENTION_CONF" 2>/dev/null || true
     chmod 600 "$RETENTION_CONF" 2>/dev/null || true
     echo "  -> Retention config already exists (skipped): $RETENTION_CONF"
+fi
+if [ ! -f "$NOTIFY_CONF" ]; then
+    install -o root -g root -m 0600 "$SCRIPT_DIR/config/backup-notifications.conf.sample" "$NOTIFY_CONF"
+    echo "  -> Installed panel notification config: $NOTIFY_CONF"
+else
+    chown root:root "$NOTIFY_CONF" 2>/dev/null || true
+    chmod 600 "$NOTIFY_CONF" 2>/dev/null || true
+    echo "  -> Panel notification config already exists (skipped): $NOTIFY_CONF"
 fi
 echo "  -> Installed optional native retention hook: v-prune-backups"
 echo "  -> Installed backup integrity verifier: v-verify-backups"

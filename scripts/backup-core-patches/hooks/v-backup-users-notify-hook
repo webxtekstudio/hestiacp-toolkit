@@ -5,11 +5,23 @@
 if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     HESTIA="/usr/local/hestia"
     SENDMAIL_BIN="/usr/sbin/sendmail"
+    BACKUP_NOTIFY_CONF="/etc/hestiacp-backup-notifications.conf"
 else
     HESTIA="${HESTIA:-/usr/local/hestia}"
     SENDMAIL_BIN="${SENDMAIL_BIN:-/usr/sbin/sendmail}"
+    BACKUP_NOTIFY_CONF="${BACKUP_NOTIFY_CONF:-/etc/hestiacp-backup-notifications.conf}"
 fi
 source "$HESTIA/conf/hestia.conf" 2>/dev/null
+BACKUP_PANEL_NOTIFY_GLOBAL="${BACKUP_PANEL_NOTIFY_GLOBAL:-errors}"
+BACKUP_PANEL_NOTIFY_DEDUP="${BACKUP_PANEL_NOTIFY_DEDUP:-true}"
+if [ -n "$BACKUP_NOTIFY_CONF" ] && [ -f "$BACKUP_NOTIFY_CONF" ] && [ ! -L "$BACKUP_NOTIFY_CONF" ]; then
+    _nc_uid=$(stat -c '%u' "$BACKUP_NOTIFY_CONF" 2>/dev/null || echo "")
+    _nc_mode=$(stat -c '%a' "$BACKUP_NOTIFY_CONF" 2>/dev/null || echo "777")
+    if [ "${EUID:-$(id -u)}" -ne 0 ] || { [ "$_nc_uid" = "0" ] && [ $(( 8#${_nc_mode} & 0022 )) -eq 0 ]; }; then
+        # shellcheck disable=SC1090
+        source "$BACKUP_NOTIFY_CONF" 2>/dev/null || true
+    fi
+fi
 
 html_escape() {
     local s="$1" _restore_patsub=0
@@ -70,7 +82,10 @@ TODAY=$(date +"%Y-%m-%d")
 YESTERDAY=$(date -d "yesterday" +"%Y-%m-%d" 2>/dev/null || echo "$TODAY")
 REPORT_DATE="$TODAY"
 TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
-MAIL_FROM=$(printf '%s' "${MAIL_FROM:-root@$RAW_HOSTNAME}" | tr -d '\r\n')
+MAIL_FROM=$(printf '%s' "${MAIL_FROM:-root@$RAW_HOSTNAME}" | tr -d '\r\n[:space:]')
+if [ -z "$MAIL_FROM" ] || [[ "$MAIL_FROM" == -* ]]; then
+    MAIL_FROM="root@$RAW_HOSTNAME"
+fi
 MAIL_FROM_NAME=$(printf '%s' "${MAIL_FROM_NAME:-HestiaCP Backup}" | tr -d '\r\n')
 LOG_FILE="${HESTIA}/log/backup.log"
 BACKUP_DIR="${BACKUP:-/backup}"
@@ -124,9 +139,8 @@ collect_backups_for_date() {
         USER=$(basename "$USER_DIR")
         USER_HTML=$(html_escape "$USER")
         CONF="$USER_DIR/backup.conf"
-        [ ! -f "$CONF" ] && continue
-
-        LATEST=$(grep "DATE='$target_date'" "$CONF" | tail -n 1)
+        LATEST=""
+        [ -f "$CONF" ] && LATEST=$(grep "DATE='$target_date'" "$CONF" | tail -n 1)
         if [ -n "$LATEST" ]; then
             B_TYPE=$(echo "$LATEST" | grep -o "TYPE='[^']*'" | cut -d"'" -f2)
             B_SIZE=$(echo "$LATEST" | grep -o "SIZE='[^']*'" | cut -d"'" -f2)
@@ -147,10 +161,13 @@ collect_backups_for_date() {
                 <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#A0A0A0;\">${B_TIME} min</span></td>
             </tr>"
         else
+            if [ -f "$USER_DIR/user.conf" ] && grep -q "^SUSPENDED='yes'" "$USER_DIR/user.conf" 2>/dev/null; then
+                continue
+            fi
             if [ -f "$BACKUP_DIR/$USER.log" ]; then
                 LOG_DATE=$(stat -c %y "$BACKUP_DIR/$USER.log" 2>/dev/null | cut -d' ' -f1)
                 if [ "$LOG_DATE" = "$target_date" ]; then
-                    if grep -qiE "error|fail" "$BACKUP_DIR/$USER.log"; then
+                    if grep -qE '(Error:|Failed|failed|command not found|Unable to|Cannot |FATAL)' "$BACKUP_DIR/$USER.log"; then
                         FAIL_COUNT=$((FAIL_COUNT + 1))
                         BACKUP_ROWS="${BACKUP_ROWS}<tr>
                             <td style=\"padding:8px 12px; border-bottom:1px solid #555;\"><span style=\"color:#E0E0E0;\">${USER_HTML}</span></td>
@@ -172,16 +189,29 @@ if [ "$SUCCESS_COUNT" -eq 0 ] && [ "$FAIL_COUNT" -eq 0 ] && [ "$YESTERDAY" != "$
     [ $((SUCCESS_COUNT + FAIL_COUNT)) -gt 0 ] && REPORT_DATE="$YESTERDAY"
 fi
 
+VERIFY_FAILED=0
 if [ -x "$HESTIA/bin/v-verify-backups" ]; then
-    verify_summary=$("$HESTIA/bin/v-verify-backups" 2>/dev/null | awk -F= '/^(status|verified_users|active_users|failed_users)=/ {kv[$1]=$2} END {printf "%s verified=%s/%s failed=%s", kv["status"], kv["verified_users"], kv["active_users"], kv["failed_users"]}')
-    [ -n "$verify_summary" ] && echo "$(date +"%Y-%m-%d %H:%M:%S") Remote backup verification: ${verify_summary}" >> "$LOG_FILE"
+    verify_rc=0
+    verify_out=$("$HESTIA/bin/v-verify-backups" 2>/dev/null) || verify_rc=$?
+    verify_summary=$(printf '%s\n' "$verify_out" | awk -F= '/^(status|verified_users|active_users|failed_users)=/ {kv[$1]=$2} END {printf "%s verified=%s/%s failed=%s", kv["status"], kv["verified_users"], kv["active_users"], kv["failed_users"]}')
+    if [ "$verify_rc" -ne 0 ] || printf '%s\n' "$verify_out" | grep -q '^status=BACKUP_VERIFY_FAILED$'; then
+        VERIFY_FAILED=1
+        BACKUP_ROWS="${BACKUP_ROWS}<tr>
+            <td style=\"padding:8px 12px; border-bottom:1px solid #555;\"><span style=\"color:#E0E0E0;\">v-verify-backups</span></td>
+            <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:center;\"><span style=\"color:#F44336; font-weight:bold;\">FAILED</span></td>
+            <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:center;\"><span style=\"color:#F44336;\">verify</span></td>
+            <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#F44336;\">-</span></td>
+            <td style=\"padding:8px 12px; border-bottom:1px solid #555; text-align:right;\"><span style=\"color:#F44336;\">Check Log</span></td>
+        </tr>"
+    fi
+    [ -n "$verify_summary" ] && [ ! -L "$LOG_FILE" ] && echo "$(date +"%Y-%m-%d %H:%M:%S") Remote backup verification: ${verify_summary}" >> "$LOG_FILE"
 fi
 
 upload_global_log_to_b2
 
-[ "$SUCCESS_COUNT" -eq 0 ] && [ "$FAIL_COUNT" -eq 0 ] && exit 0
+[ "$SUCCESS_COUNT" -eq 0 ] && [ "$FAIL_COUNT" -eq 0 ] && [ "$VERIFY_FAILED" -eq 0 ] && exit 0
 
-if [ "$FAIL_COUNT" -gt 0 ]; then
+if [ "$FAIL_COUNT" -gt 0 ] || [ "$VERIFY_FAILED" -ne 0 ]; then
     GLOBAL_STATUS="CONTAINS ERRORS"
     GLOBAL_COLOR="#F44336"
 else
@@ -243,17 +273,40 @@ HTML_BODY="<!DOCTYPE html>
 </body>
 </html>"
 
-if [ -n "$ADMIN_USER" ] && [ -x "$HESTIA/bin/v-add-user-notification" ]; then
-    if [ "$FAIL_COUNT" -gt 0 ]; then
+_dedup_panel_topic() {
+    local user="$1" topic="$2"
+    local nfile="$HESTIA/data/users/$user/notifications.conf"
+    [ -f "$nfile" ] && [ ! -L "$nfile" ] || return 0
+    [ -x "$HESTIA/bin/v-delete-user-notification" ] || return 0
+    local esc_topic nids nid
+    esc_topic=$(printf '%s' "$topic" | sed "s/'/%quote%/g")
+    nids=$(grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true)
+    for nid in $nids; do
+        "$HESTIA/bin/v-delete-user-notification" "$user" "$nid" >/dev/null 2>&1 || true
+    done
+}
+
+PANEL_NOTIFY_MODE=$(printf '%s' "$BACKUP_PANEL_NOTIFY_GLOBAL" | tr '[:upper:]' '[:lower:]')
+PANEL_DEDUP_MODE=$(printf '%s' "$BACKUP_PANEL_NOTIFY_DEDUP" | tr '[:upper:]' '[:lower:]')
+if [ "$PANEL_NOTIFY_MODE" != "off" ] && [ -n "$ADMIN_USER" ] && [ -x "$HESTIA/bin/v-add-user-notification" ]; then
+    VERIFY_LABEL="OK"
+    [ "$VERIFY_FAILED" -ne 0 ] && VERIFY_LABEL="FAILED"
+    if [ "$FAIL_COUNT" -gt 0 ] || [ "$VERIFY_FAILED" -ne 0 ]; then
         PANEL_TOPIC="Global backup completed with errors"
-        PANEL_NOTICE="<p><span class=\"u-text-bold\">Date:</span> <code>${REPORT_DATE}</code> | <span class=\"u-text-bold\">OK:</span> ${SUCCESS_COUNT} | <span class=\"u-text-bold\">Failed:</span> ${FAIL_COUNT} | <span class=\"u-text-bold\">Size:</span> ${TOTAL_SIZE} MB</p>"
-    else
+        PANEL_NOTICE="<p><span class=\"u-text-bold\">Date:</span> <code>${REPORT_DATE}</code> | <span class=\"u-text-bold\">OK:</span> ${SUCCESS_COUNT} | <span class=\"u-text-bold\">Failed:</span> ${FAIL_COUNT} | <span class=\"u-text-bold\">Verify:</span> ${VERIFY_LABEL}</p>"
+    elif [ "$PANEL_NOTIFY_MODE" = "all" ]; then
         PANEL_TOPIC="Global backup completed successfully"
         PANEL_NOTICE="<p><span class=\"u-text-bold\">Date:</span> <code>${REPORT_DATE}</code> | <span class=\"u-text-bold\">Users:</span> ${SUCCESS_COUNT} | <span class=\"u-text-bold\">Size:</span> ${TOTAL_SIZE} MB | <span class=\"u-text-bold\">Time:</span> ${TOTAL_TIME} min</p>"
+    else
+        PANEL_TOPIC=""
+        PANEL_NOTICE=""
     fi
-    PANEL_TOPIC=$(printf '%s' "$PANEL_TOPIC" | tr -d '\r\n')
-    PANEL_NOTICE=$(printf '%s' "$PANEL_NOTICE" | tr -d '\r\n')
-    "$HESTIA/bin/v-add-user-notification" "$ADMIN_USER" "$PANEL_TOPIC" "$PANEL_NOTICE" >/dev/null 2>&1 || true
+    if [ -n "$PANEL_TOPIC" ] && [ -n "$PANEL_NOTICE" ]; then
+        PANEL_TOPIC=$(printf '%s' "$PANEL_TOPIC" | tr -d '\r\n')
+        PANEL_NOTICE=$(printf '%s' "$PANEL_NOTICE" | tr -d '\r\n')
+        [ "$PANEL_DEDUP_MODE" = "true" ] && _dedup_panel_topic "$ADMIN_USER" "$PANEL_TOPIC"
+        "$HESTIA/bin/v-add-user-notification" "$ADMIN_USER" "$PANEL_TOPIC" "$PANEL_NOTICE" >/dev/null 2>&1 || true
+    fi
 fi
 
 [ -z "$ADMIN_EMAIL" ] && exit 0

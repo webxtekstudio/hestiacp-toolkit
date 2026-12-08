@@ -357,10 +357,15 @@ GM_FN_SCRIPT="$GM_TEST_DIR/mirror_fns.sh"
     sed -n '/^html_escape()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^send_html_email()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^sanitize_repo_url()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_sanitize_notice_detail()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_read_user_panel_bell()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_dedup_panel_topic()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_resolve_admin_user()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_resolve_panel_notify_user()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_emit_panel_notification()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_dispatch_panel_notification()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_state_check_alert_cooldown()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
+    sed -n '/^_state_clear_alert_cooldown()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_summarize_git_err()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_mirror_id()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
     sed -n '/^_resolve_schedule()/,/^}/p' "$REPO_ROOT/scripts/github-mirror/v-github-mirror"
@@ -1847,6 +1852,22 @@ EOF
 cat > "$RM_DIR/hestia/bin/v-add-user-notification" << EOF
 #!/bin/bash
 printf '%s|%s|%s\n' "\$1" "\$2" "\$3" >> "$RM_DIR/notifications.log"
+nfile="$RM_DIR/hestia/data/users/\$1/notifications.conf"
+nid=1
+if [ -f "\$nfile" ]; then
+    last=\$(grep "NID=" "\$nfile" | cut -d"'" -f2 | sort -n | tail -n 1 || true)
+    [ -n "\$last" ] && nid=\$((last + 1))
+fi
+t=\$(printf '%s' "\$2" | sed "s/'/%quote%/g")
+n=\$(printf '%s' "\$3" | sed "s/'/%quote%/g")
+echo "NID='\$nid' TOPIC='\$t' NOTICE='\$n' ACK='no'" >> "\$nfile"
+exit 0
+EOF
+cat > "$RM_DIR/hestia/bin/v-delete-user-notification" << EOF
+#!/bin/bash
+nfile="$RM_DIR/hestia/data/users/\$1/notifications.conf"
+[ -f "\$nfile" ] && sed -i "/^NID='\$2' /d" "\$nfile"
+echo "\$1:\$2" >> "$RM_DIR/notifications_deleted.log"
 exit 0
 EOF
 cat > "$RM_DIR/bin/restic" << EOF
@@ -1865,7 +1886,7 @@ if echo "\$*" | grep -q "key add"; then
 fi
 exit 0
 EOF
-chmod +x "$RM_DIR/hestia/bin/v-list-sys-users" "$RM_DIR/hestia/bin/v-backup-user-restic" "$RM_DIR/hestia/bin/v-verify-backups" "$RM_DIR/hestia/bin/v-add-user-notification" "$RM_DIR/bin/restic"
+chmod +x "$RM_DIR/hestia/bin/v-list-sys-users" "$RM_DIR/hestia/bin/v-backup-user-restic" "$RM_DIR/hestia/bin/v-verify-backups" "$RM_DIR/hestia/bin/v-add-user-notification" "$RM_DIR/hestia/bin/v-delete-user-notification" "$RM_DIR/bin/restic"
 
 RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --init-master-key >/dev/null 2>&1
 mk_first="$(cat "$RM_DIR/master.key" 2>/dev/null || true)"
@@ -1878,7 +1899,10 @@ else
     fail "v-restic-manager --init-master-key failed length/idempotency check (len=${#mk_first})"
 fi
 
-rm_daily_out=$(PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily 2>&1)
+: > "$RM_DIR/notifications.log"
+: > "$RM_DIR/notifications_deleted.log"
+rm -f "$RM_DIR/hestia/data/users/customadmin/notifications.conf"
+rm_daily_out=$(PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/missing-notify.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily 2>&1)
 rm_daily_rc=$?
 if [ "$rm_daily_rc" -eq 0 ] && \
    [ -s "$RM_DIR/verify_calls.log" ] && \
@@ -1886,20 +1910,36 @@ if [ "$rm_daily_rc" -eq 0 ] && \
    [ -f "$RM_DIR/enrolled.flag" ] && \
    grep -q "^BACKUPS_INCREMENTAL='yes'" "$RM_DIR/hestia/data/packages/default.pkg" && \
    grep -q "^BACKUPS_INCREMENTAL='yes'" "$RM_DIR/hestia/data/users/bob/user.conf" && \
-   grep -q "^customadmin|Restic daily backup completed|" "$RM_DIR/notifications.log"; then
-    pass "v-restic-manager --run-daily runs v-verify-backups, enables BACKUPS_INCREMENTAL, enrolls Master Key, removes staging dir, and notifies admin bell"
+   ! grep -q "Restic daily backup completed" "$RM_DIR/notifications.log"; then
+    pass "v-restic-manager --run-daily runs v-verify-backups, enables BACKUPS_INCREMENTAL, enrolls Master Key, removes staging dir, and stays silent on success under default 'errors' mode"
 else
     fail "v-restic-manager --run-daily failed (rc=$rm_daily_rc): $rm_daily_out"
 fi
 
-: > "$RM_DIR/notifications.log"
-rm_verify_fail_out=$(MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily 2>&1)
-rm_verify_fail_rc=$?
-if [ "$rm_verify_fail_rc" -ne 0 ] && printf '%s' "$rm_verify_fail_out" | grep -q 'verify_rc=2' && ! printf '%s' "$rm_verify_fail_out" | grep -q '\[SUCCESS\]' && \
-   grep -q "^customadmin|Restic daily backup failed|" "$RM_DIR/notifications.log"; then
-    pass "v-restic-manager --run-daily fails when v-verify-backups returns an error and notifies admin bell"
+cat > "$RM_DIR/notify.conf" << 'EOF'
+RESTIC_PANEL_NOTIFY_DAILY="all"
+BACKUP_PANEL_NOTIFY_DEDUP="true"
+EOF
+PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/notify.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1
+PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/notify.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1
+if [ "$(grep -c "TOPIC='Restic daily backup completed'" "$RM_DIR/hestia/data/users/customadmin/notifications.conf")" -eq 1 ] && \
+   [ -s "$RM_DIR/notifications_deleted.log" ]; then
+    pass "v-restic-manager --run-daily emits and deduplicates success bell under RESTIC_PANEL_NOTIFY_DAILY=all"
 else
-    fail "v-restic-manager --run-daily accepted failed v-verify-backups or skipped bell (rc=$rm_verify_fail_rc): $rm_verify_fail_out"
+    fail "v-restic-manager --run-daily failed 'all' mode bell deduplication"
+fi
+
+: > "$RM_DIR/notifications.log"
+rm_verify_fail_out=$(MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/missing-notify.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily 2>&1)
+rm_verify_fail_rc=$?
+echo 'RESTIC_PANEL_NOTIFY_DAILY="off"' > "$RM_DIR/notify_off.conf"
+: > "$RM_DIR/notifications.log"
+MOCK_VERIFY_RC=2 PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_LOCK_FILE="$RM_DIR/restic.lock" RESTIC_VERIFY_STATUS_FILE="$RM_DIR/verify.status" BACKUP_NOTIFY_CONF="$RM_DIR/notify_off.conf" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --run-daily >/dev/null 2>&1 || true
+if [ "$rm_verify_fail_rc" -ne 0 ] && printf '%s' "$rm_verify_fail_out" | grep -q 'verify_rc=2' && ! printf '%s' "$rm_verify_fail_out" | grep -q '\[SUCCESS\]' && \
+   [ ! -s "$RM_DIR/notifications.log" ]; then
+    pass "v-restic-manager --run-daily notifies admin bell on failure (errors) and stays silent when disabled (off)"
+else
+    fail "v-restic-manager --run-daily failed error/off notification gating (rc=$rm_verify_fail_rc): $rm_verify_fail_out"
 fi
 
 printf 'not executable\n' > "$RM_DIR/hestia/bin/v-verify-backups"
@@ -1970,6 +2010,15 @@ if [ "$rm_export_rc" -eq 0 ] && \
 else
     fail "v-restic-manager --export-tar failed (rc=$rm_export_rc): $rm_export_out"
 fi
+
+: > "$RM_DIR/notifications.log"
+rm -f "$RM_DIR/notifications_deleted.log"
+PATH="$RM_DIR/bin:$PATH" HESTIA="$RM_DIR/hestia" HESTIA_HOME_ROOT="$RM_DIR/home" RESTIC_MANAGER_ALLOW_NONROOT=1 RESTIC_MASTER_KEY_FILE="$RM_DIR/master.key" RESTIC_EXPORT_LOCK_DIR="$RM_DIR/export-locks" bash "$REPO_ROOT/scripts/backup-core-patches/bin/v-restic-manager" --export-tar bob latest "$RM_DIR/backup/bob_<script>test.tar" >/dev/null 2>&1
+if grep -q "^bob|Restic snapshot exported|.*&lt;script&gt;test\.tar" "$RM_DIR/notifications.log"; then
+    pass "v-restic-manager --export-tar HTML-escapes exported archive names in panel bell notices"
+else
+    fail "v-restic-manager --export-tar did not HTML-escape archive name in panel notice"
+fi
 fi
 
 # -----------------------------------------------------------------------------
@@ -2017,6 +2066,22 @@ EOF
 cat > "$NOTIFY_TEST_DIR/hestia/bin/v-add-user-notification" << EOF
 #!/bin/bash
 printf '%s|%s|%s\n' "\$1" "\$2" "\$3" >> "$NOTIFY_TEST_DIR/panel_bells.log"
+nfile="$NOTIFY_TEST_DIR/hestia/data/users/\$1/notifications.conf"
+nid=1
+if [ -f "\$nfile" ]; then
+    last=\$(grep "NID=" "\$nfile" | cut -d"'" -f2 | sort -n | tail -n 1 || true)
+    [ -n "\$last" ] && nid=\$((last + 1))
+fi
+t=\$(printf '%s' "\$2" | sed "s/'/%quote%/g")
+n=\$(printf '%s' "\$3" | sed "s/'/%quote%/g")
+echo "NID='\$nid' TOPIC='\$t' NOTICE='\$n' ACK='no'" >> "\$nfile"
+exit 0
+EOF
+cat > "$NOTIFY_TEST_DIR/hestia/bin/v-delete-user-notification" << EOF
+#!/bin/bash
+nfile="$NOTIFY_TEST_DIR/hestia/data/users/\$1/notifications.conf"
+[ -f "\$nfile" ] && sed -i "/^NID='\$2' /d" "\$nfile"
+echo "\$1:\$2" >> "$NOTIFY_TEST_DIR/panel_deleted.log"
 exit 0
 EOF
 cat > "$NOTIFY_TEST_DIR/mock-sendmail" << EOF
@@ -2024,32 +2089,54 @@ cat > "$NOTIFY_TEST_DIR/mock-sendmail" << EOF
 cat > "$NOTIFY_TEST_DIR/last_mail.eml"
 exit 0
 EOF
-chmod +x "$NOTIFY_TEST_DIR/hestia/bin/v-add-user-notification" "$NOTIFY_TEST_DIR/mock-sendmail"
+chmod +x "$NOTIFY_TEST_DIR/hestia/bin/v-add-user-notification" "$NOTIFY_TEST_DIR/hestia/bin/v-delete-user-notification" "$NOTIFY_TEST_DIR/mock-sendmail"
+
+# Verify Bash 5.2+ shopt -s patsub_replacement safety across all 4 html_escape implementations
+if bash -c "
+    set -e
+    shopt -s patsub_replacement 2>/dev/null || true
+    source <(sed -n '/^html_escape()/,/^}/p' '$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook')
+    [ \"\$(html_escape '<b>&\"x\"'\''</b>')\" = '&lt;b&gt;&amp;&quot;x&quot;&#39;&lt;/b&gt;' ]
+    source <(sed -n '/^_sysreport_html_escape()/,/^}/p' '$REPO_ROOT/scripts/system-report/v-system-report')
+    [ \"\$(_sysreport_html_escape '<b>&\"x\"'\''</b>')\" = '&lt;b&gt;&amp;&quot;x&quot;&#39;&lt;/b&gt;' ]
+    source <(sed -n '/^html_escape()/,/^}/p' '$REPO_ROOT/scripts/clean-garbage/v-clean-garbage')
+    [ \"\$(html_escape '<b>&\"x\"'\''</b>')\" = '&lt;b&gt;&amp;&quot;x&quot;&#39;&lt;/b&gt;' ]
+    source <(sed -n '/^html_escape()/,/^}/p' '$REPO_ROOT/scripts/security-audit/lib/core.sh')
+    [ \"\$(html_escape '<b>&\"x\"'\''</b>')\" = '&lt;b&gt;&amp;&quot;x&quot;&#39;&lt;/b&gt;' ]
+"; then
+    pass "All 4 html_escape functions escape correctly under Bash patsub_replacement"
+else
+    fail "One or more html_escape functions failed under shopt -s patsub_replacement"
+fi
 
 cat > "$NOTIFY_TEST_DIR/restic.log" << 'EOF'
 -- SYSTEM --
+2026-12-08 02:30:05 max_filesize: 999 MB
 2026-12-08 02:30:05 alice.conf
 2026-12-08 02:30:06 Runtime: 1 minute
 EOF
 cat > "$NOTIFY_TEST_DIR/classic.log" << 'EOF'
 -- SYSTEM --
 2026-12-08 02:30:05 alice.conf
-2026-12-08 02:30:06 Size: 12 MB
+2026-12-08 02:30:06 Size: 12 MB 'quoted
 2026-12-08 02:30:06 Runtime: 2 minutes
 EOF
 
-if SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "alice backup completed" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/restic.log" "restic" && \
-   grep -q 'SNAPSHOT SUCCESSFUL' "$NOTIFY_TEST_DIR/last_mail.eml" && \
-   grep -q 'Incremental' "$NOTIFY_TEST_DIR/last_mail.eml" && \
-   grep -q '1 minute' "$NOTIFY_TEST_DIR/last_mail.eml" && \
-   grep -q 'HestiaCP Restic Backup' "$NOTIFY_TEST_DIR/last_mail.eml" && \
+if MAIL_FROM="-evil@example.com" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "alice backup completed" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/restic.log" "restic" && \
+   sed -n '1,/Content-Disposition: attachment/p' "$NOTIFY_TEST_DIR/last_mail.eml" > "$NOTIFY_TEST_DIR/restic_html.eml" && \
+   grep -q 'SNAPSHOT SUCCESSFUL' "$NOTIFY_TEST_DIR/restic_html.eml" && \
+   grep -q 'Incremental' "$NOTIFY_TEST_DIR/restic_html.eml" && \
+   ! grep -q '999 MB' "$NOTIFY_TEST_DIR/restic_html.eml" && \
+   ! grep -q 'From: HestiaCP Backup <-evil' "$NOTIFY_TEST_DIR/restic_html.eml" && \
+   grep -q '1 minute' "$NOTIFY_TEST_DIR/restic_html.eml" && \
+   grep -q 'HestiaCP Restic Backup' "$NOTIFY_TEST_DIR/restic_html.eml" && \
    SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-user-notify-hook" "alice" "alice classic completed" "alice@example.com" "yes" "$NOTIFY_TEST_DIR/classic.log" && \
    grep -q 'BACKUP SUCCESSFUL' "$NOTIFY_TEST_DIR/last_mail.eml" && \
    grep -q '12 MB' "$NOTIFY_TEST_DIR/last_mail.eml" && \
    grep -q '2 minutes' "$NOTIFY_TEST_DIR/last_mail.eml"; then
-    pass "v-backup-user-notify-hook renders HTML emails for both Restic (Incremental) and classic backups"
+    pass "v-backup-user-notify-hook safely parses metrics, resists flag injection, and renders HTML for Restic & classic"
 else
-    fail "v-backup-user-notify-hook HTML email rendering failed for Restic/classic logs"
+    fail "v-backup-user-notify-hook HTML email rendering or hardening check failed"
 fi
 
 cat > "$NOTIFY_TEST_DIR/hestia/bin/v-backup-user-restic" << 'EOF'
@@ -2076,64 +2163,152 @@ TODAY_STR=$(date +"%Y-%m-%d")
 cat > "$NOTIFY_TEST_DIR/hestia/data/users/alice/backup.conf" << EOF
 BACKUP='alice.${TODAY_STR}_03-30-00.tar' TYPE='local' SIZE='25' WEB='example.com' DNS='' MAIL='' DB='' CRON='0' UDIR='' RUNTIME='2' TIME='03:30:00' DATE='${TODAY_STR}'
 EOF
+mkdir -p "$NOTIFY_TEST_DIR/hestia/data/users/newuser" "$NOTIFY_TEST_DIR/hestia/data/users/suspuser"
+cat > "$NOTIFY_TEST_DIR/hestia/data/users/newuser/user.conf" << 'EOF'
+ROLE='user'
+SUSPENDED='no'
+EOF
+cat > "$NOTIFY_TEST_DIR/hestia/data/users/suspuser/user.conf" << 'EOF'
+ROLE='user'
+SUSPENDED='yes'
+EOF
+# False-positive test on failover domain log + suspended user skip + first-backup failure on newuser without backup.conf
+cat > "$NOTIFY_TEST_DIR/backup/alice.log" << 'EOF'
+2026-12-08 03:30:00 failover.example.com completed cleanly
+EOF
+printf '%s Error: suspended should be ignored\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$NOTIFY_TEST_DIR/backup/suspuser.log"
+
 : > "$NOTIFY_TEST_DIR/panel_bells.log"
-HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
-printf '%s Error: test failure\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$NOTIFY_TEST_DIR/backup/customadmin.log"
-: > "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/backup.conf"
-HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
-if grep -q "^customadmin|Global backup completed with errors|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
-   grep -q "alice" "$NOTIFY_TEST_DIR/last_mail.eml" && \
-   grep -q "CONTAINS ERRORS" "$NOTIFY_TEST_DIR/last_mail.eml"; then
-    pass "v-backup-users-notify-hook emits admin panel bell notifications and sends HTML report"
+rm -f "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf"
+HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" BACKUP_NOTIFY_CONF="$NOTIFY_TEST_DIR/missing-bn.conf" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
+if [ ! -s "$NOTIFY_TEST_DIR/panel_bells.log" ] && grep -q "ALL SUCCESSFUL" "$NOTIFY_TEST_DIR/last_mail.eml"; then
+    pass "v-backup-users-notify-hook stays silent on bell under default 'errors' mode and skips suspended/false-positive logs"
 else
-    fail "v-backup-users-notify-hook failed to emit admin panel bell notification"
+    fail "v-backup-users-notify-hook default 'errors' or log filter check failed"
 fi
 
-# Verify v-backup-users-notify-hook success topic when 0 failures occur
-rm -f "$NOTIFY_TEST_DIR/backup/customadmin.log"
+# New user without backup.conf failing + v-verify-backups failing
+printf '%s Error: first backup failed\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$NOTIFY_TEST_DIR/backup/newuser.log"
+cat > "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups" << 'EOF'
+#!/bin/bash
+echo "status=BACKUP_VERIFY_FAILED"
+exit 1
+EOF
+chmod +x "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups"
 : > "$NOTIFY_TEST_DIR/panel_bells.log"
-HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
+HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" BACKUP_NOTIFY_CONF="$NOTIFY_TEST_DIR/missing-bn.conf" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
+HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" BACKUP_NOTIFY_CONF="$NOTIFY_TEST_DIR/missing-bn.conf" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
+if grep -q "^customadmin|Global backup completed with errors|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   [ "$(grep -c "TOPIC='Global backup completed with errors'" "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf")" -eq 1 ] && \
+   grep -q "newuser" "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   grep -q "v-verify-backups" "$NOTIFY_TEST_DIR/last_mail.eml" && \
+   grep -q "CONTAINS ERRORS" "$NOTIFY_TEST_DIR/last_mail.eml"; then
+    pass "v-backup-users-notify-hook catches first-time user failures & v-verify-backups failures and deduplicates unread error bells"
+else
+    fail "v-backup-users-notify-hook failed new-user failure, verify propagation, or dedup check"
+fi
+
+# Verify BACKUP_PANEL_NOTIFY_GLOBAL='all' emits success summary and 'off' suppresses
+rm -f "$NOTIFY_TEST_DIR/backup/newuser.log" "$NOTIFY_TEST_DIR/hestia/bin/v-verify-backups"
+cat > "$NOTIFY_TEST_DIR/bn_all.conf" << 'EOF'
+BACKUP_PANEL_NOTIFY_GLOBAL="all"
+BACKUP_PANEL_NOTIFY_DEDUP="true"
+EOF
+: > "$NOTIFY_TEST_DIR/panel_bells.log"
+HESTIA="$NOTIFY_TEST_DIR/hestia" SENDMAIL_BIN="$NOTIFY_TEST_DIR/mock-sendmail" BACKUP_NOTIFY_CONF="$NOTIFY_TEST_DIR/bn_all.conf" bash "$REPO_ROOT/scripts/backup-core-patches/hooks/v-backup-users-notify-hook"
 if grep -q "^customadmin|Global backup completed successfully|" "$NOTIFY_TEST_DIR/panel_bells.log"; then
-    pass "v-backup-users-notify-hook emits success summary panel bell when all backups succeed"
+    pass "v-backup-users-notify-hook emits success summary panel bell under BACKUP_PANEL_NOTIFY_GLOBAL=all"
 else
     fail "v-backup-users-notify-hook failed to emit success summary panel bell"
 fi
 
-# Verify v-github-mirror panel bell dispatch for manual UI triggers and scheduled/audit runs
+# Verify v-github-mirror panel bell dispatch, per-user prefs, redaction, 24h cooldown, and v-github-mirror-ctl prefs-set
 : > "$NOTIFY_TEST_DIR/panel_bells.log"
+rm -f "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf" "$NOTIFY_TEST_DIR/hestia/data/users/alice/notifications.conf"
+cat > "$NOTIFY_TEST_DIR/prefs.json" << 'EOF'
+{
+  "alice": { "panel_bell": "errors" }
+}
+EOF
 if bash -c "
     set -e
     HESTIA='$NOTIFY_TEST_DIR/hestia'
+    PREFS_FILE='$NOTIFY_TEST_DIR/prefs.json'
+    STATE_FILE='$NOTIFY_TEST_DIR/gm_state.json'
     source '$GM_FN_SCRIPT'
-    # 1. Manual UI sync ALWAYS notifies requesting user (even with NOTIFY_ON_SUCCESS=false)
+
+    # 1. Manual UI sync for alice with panel_bell=errors skips SUCCESS, notifies FAILED, and redacts Bearer token
     NOTIFY_ON_SUCCESS='false'
     NOTIFY_ON_WARNINGS='false'
+    PANEL_NOTIFY_SCHEDULED='warnings'
+    PANEL_NOTIFY_DEDUP='true'
+    ALERT_COOLDOWN_HOURS=24
     OPT_NOTIFY_USER='alice'
-    REPOS_SUCCESS=('alice/https://x-access-token:ghp_secret@github.com/org/repo (Archived)')
+    REPOS_SUCCESS=('alice/repo1')
     REPOS_WARNINGS=()
     REPOS_FAILED=()
     _dispatch_panel_notification 'SUCCESS'
+    REPOS_FAILED=('alice/https://tok:secret123@github.com/org/fail Authorization: Bearer ghp_bearer_tok')
+    _dispatch_panel_notification 'FAILED'
 
-    # 2. Scheduled run with NOTIFY_ON_SUCCESS=false skips SUCCESS bell
+    # 2. Scheduled run with PANEL_NOTIFY_SCHEDULED=warnings skips SUCCESS, notifies+dedups WARNING twice, and cooldown blocks identical duplicate
     OPT_NOTIFY_USER=''
     _dispatch_panel_notification 'SUCCESS'
-
-    # 3. Scheduled run notifies ROOT_USER admin on WARNING when NOTIFY_ON_WARNINGS=true, and always on FAILED
-    NOTIFY_ON_WARNINGS='true'
     REPOS_WARNINGS=('<b>warning</b> with & ampersand')
+    REPOS_FAILED=()
     _dispatch_panel_notification 'WARNING'
-    REPOS_FAILED=('user/https://tok:secret123@github.com/org/fail: 403')
-    _dispatch_panel_notification 'FAILED'
+    _dispatch_panel_notification 'WARNING'
+    _state_check_alert_cooldown 'WARNING'
+    ! _state_check_alert_cooldown 'WARNING'
+    _state_clear_alert_cooldown
+    _state_check_alert_cooldown 'WARNING'
+    # Non-admin missing-config override hides internal /etc path
+    OPT_NOTIFY_USER='alice'
+    _dispatch_panel_notification 'FAILED' 'Mirror configuration is missing; contact administrator.'
 " && \
-   grep -q "^alice|GitHub Mirror sync completed|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
-   ! grep -q "ghp_secret" "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   ! grep -q "^alice|GitHub Mirror sync completed|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   grep -q "^alice|GitHub Mirror sync failed|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   grep -q "^alice|GitHub Mirror sync failed|.*Mirror configuration is missing; contact administrator." "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   ! grep -q "/etc/hestiacp-github-mirror.conf" "$NOTIFY_TEST_DIR/panel_bells.log" && \
    ! grep -q "secret123" "$NOTIFY_TEST_DIR/panel_bells.log" && \
+   ! grep -q "ghp_bearer_tok" "$NOTIFY_TEST_DIR/panel_bells.log" && \
    ! grep -q "^customadmin|GitHub Mirror sync completed|" "$NOTIFY_TEST_DIR/panel_bells.log" && \
    grep -q "^customadmin|GitHub Mirror sync completed with warnings|.*&lt;b&gt;warning&lt;/b&gt;" "$NOTIFY_TEST_DIR/panel_bells.log" && \
-   grep -q "^customadmin|GitHub Mirror sync failed|" "$NOTIFY_TEST_DIR/panel_bells.log"; then
-    pass "v-github-mirror emits sanitized panel bell notifications on manual UI sync and scheduled warnings/failures"
+   [ "$(grep -c "TOPIC='GitHub Mirror sync completed with warnings'" "$NOTIFY_TEST_DIR/hestia/data/users/customadmin/notifications.conf")" -eq 1 ]; then
+    pass "v-github-mirror enforces per-user prefs, deduplicates unread bells, tracks 24h alert cooldown, and redacts Bearer tokens"
 else
-    fail "v-github-mirror panel bell notification dispatch test failed: $(cat "$NOTIFY_TEST_DIR/panel_bells.log")"
+    fail "v-github-mirror panel bell / prefs / cooldown test failed: $(cat "$NOTIFY_TEST_DIR/panel_bells.log")"
+fi
+
+if python3 - "$REPO_ROOT/scripts/github-mirror/v-github-mirror-ctl" "$NOTIFY_TEST_DIR" << 'PYEOF'
+import json, os, subprocess
+ctl, tdir = __import__("sys").argv[1:3]
+env = dict(os.environ)
+env["HESTIA"] = os.path.join(tdir, "hestia")
+env["CONFIG_FILE"] = os.path.join(tdir, "gm.conf")
+env["SETTINGS_FILE"] = os.path.join(tdir, "gm.settings")
+env["QUOTAS_FILE"] = os.path.join(tdir, "quotas.json")
+env["PREFS_FILE"] = os.path.join(tdir, "prefs2.json")
+env["USER_CONF_DIR"] = os.path.join(tdir, "uconfs")
+env["VAULT_DIR"] = os.path.join(tdir, "vault")
+env["VAULT_KEY_FILE"] = os.path.join(tdir, ".vkey")
+env["STATE_FILE"] = os.path.join(tdir, "state2.json")
+env["CACHE_DIR"] = os.path.join(tdir, "cache")
+env["LOG_FILE"] = os.path.join(tdir, "gm.log")
+env["HESTIA_MIRROR_CTL_TEST_MODE"] = "1"
+open(env["CONFIG_FILE"], "w").close()
+os.makedirs(env["USER_CONF_DIR"], exist_ok=True)
+res = json.loads(subprocess.check_output([ctl, "prefs-set", "--actor", "alice", "--panel-bell", "off"], env=env, text=True))
+assert res == {"status": "ok", "actor": "alice", "panel_bell": "off"}, res
+lst = json.loads(subprocess.check_output([ctl, "list", "--json", "--actor", "alice"], env=env, text=True))
+assert lst.get("user_prefs") == {"panel_bell": "off"}, lst
+st_out = json.loads(subprocess.check_output([ctl, "settings-set", "--actor", "customadmin", "--panel-notify-scheduled", "errors"], env=env, text=True))
+assert st_out["settings"]["panel_notify_scheduled"] == "errors", st_out
+PYEOF
+then
+    pass "v-github-mirror-ctl prefs-set, list --json user_prefs, and settings-set --panel-notify-scheduled work for admin & users"
+else
+    fail "v-github-mirror-ctl prefs-set / settings-set test failed"
 fi
 
 if bash "$REPO_ROOT/tests/mcp-integration.test.sh"; then

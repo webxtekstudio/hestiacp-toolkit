@@ -2217,12 +2217,17 @@ check_system_uptime() {
 }
 
 _sysreport_html_escape() {
-    local s="$1"
+    local s="$1" _restore_patsub=0
+    if shopt -q patsub_replacement 2>/dev/null; then
+        shopt -u patsub_replacement
+        _restore_patsub=1
+    fi
     s="${s//&/&amp;}"
     s="${s//</&lt;}"
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
+    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
     printf '%s' "$s"
 }
 

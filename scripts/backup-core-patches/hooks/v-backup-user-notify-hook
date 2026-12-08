@@ -3,12 +3,17 @@
 # Replaces standard plaintext email with beautiful HTML format + inline logs
 
 html_escape() {
-    local s="$1"
+    local s="$1" _restore_patsub=0
+    if shopt -q patsub_replacement 2>/dev/null; then
+        shopt -u patsub_replacement
+        _restore_patsub=1
+    fi
     s="${s//&/&amp;}"
     s="${s//</&lt;}"
     s="${s//>/&gt;}"
     s="${s//\"/&quot;}"
     s="${s//\'/&#39;}"
+    [ "$_restore_patsub" -eq 1 ] && shopt -s patsub_replacement
     printf '%s' "$s"
 }
 
@@ -35,7 +40,10 @@ RAW_HOSTNAME=$(printf '%s' "$RAW_HOSTNAME" | tr -d '\r\n')
 HOSTNAME=$(html_escape "$RAW_HOSTNAME")
 SUBJ_HTML=$(html_escape "$SUBJ")
 TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
-MAIL_FROM=$(printf '%s' "${MAIL_FROM:-root@$RAW_HOSTNAME}" | tr -d '\r\n')
+MAIL_FROM=$(printf '%s' "${MAIL_FROM:-root@$RAW_HOSTNAME}" | tr -d '\r\n[:space:]')
+if [ -z "$MAIL_FROM" ] || [[ "$MAIL_FROM" == -* ]]; then
+    MAIL_FROM="root@$RAW_HOSTNAME"
+fi
 MAIL_FROM_NAME=$(printf '%s' "${MAIL_FROM_NAME:-HestiaCP Backup}" | tr -d '\r\n')
 
 # Check for errors in the log
@@ -64,10 +72,8 @@ else
 fi
 
 # Get size and runtime if available from summary
-SIZE=$(grep -i "Size:" "$LOG_FILE" 2>/dev/null | tail -n 1 | awk '{print $4, $5}' | xargs 2>/dev/null || true)
-if [ -z "$SIZE" ]; then
-    SIZE=$(grep -i "Size:" "$LOG_FILE" 2>/dev/null | tail -n 1 | cut -d: -f4- | xargs 2>/dev/null || true)
-fi
+SIZE_LINE=$(grep -iE '(^|[[:space:]])Size:' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)
+SIZE=$(printf '%s\n' "$SIZE_LINE" | sed -E 's/^(.*[[:space:]])?[Ss][Ii][Zz][Ee]:[[:space:]]*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | awk '{print $1, $2}' | sed -E 's/[[:space:]]+$//')
 if [ -z "$SIZE" ] || [ "$SIZE" = "Unknown" ]; then
     if [ "$BACKUP_TYPE" = "restic" ]; then
         SIZE="Incremental"
@@ -76,10 +82,8 @@ if [ -z "$SIZE" ] || [ "$SIZE" = "Unknown" ]; then
     fi
 fi
 
-RUNTIME=$(grep -i "Runtime:" "$LOG_FILE" 2>/dev/null | tail -n 1 | awk '{print $4, $5}' | xargs 2>/dev/null || true)
-if [ -z "$RUNTIME" ]; then
-    RUNTIME=$(grep -i "Runtime:" "$LOG_FILE" 2>/dev/null | tail -n 1 | cut -d: -f4- | xargs 2>/dev/null || true)
-fi
+RUNTIME_LINE=$(grep -iE '(^|[[:space:]])Runtime:' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)
+RUNTIME=$(printf '%s\n' "$RUNTIME_LINE" | sed -E 's/^(.*[[:space:]])?[Rr][Uu][Nn][Tt][Ii][Mm][Ee]:[[:space:]]*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | awk '{print $1, $2}' | sed -E 's/[[:space:]]+$//')
 if [ -z "$RUNTIME" ] || [ "$RUNTIME" = "Unknown" ]; then
     RUNTIME="N/A"
 fi
@@ -134,8 +138,10 @@ HTML_BODY="<!DOCTYPE html>
 </body>
 </html>"
 
-# Append native log notice
-echo "$(date +"%Y-%m-%d %H:%M:%S") Notification sent to $ADMIN_EMAIL via Custom Hook" >> "$LOG_FILE"
+# Append native log notice (skip symlinks)
+if [ ! -L "$LOG_FILE" ]; then
+    echo "$(date +"%Y-%m-%d %H:%M:%S") Notification sent to $ADMIN_EMAIL via Custom Hook" >> "$LOG_FILE"
+fi
 
 # Construct raw email
 (

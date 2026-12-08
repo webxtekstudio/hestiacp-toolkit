@@ -29,6 +29,13 @@ MASTER_KEY_FILE="${RESTIC_MASTER_KEY_FILE:-/etc/hestiacp-restic-master.key}"
 LOCK_FILE="${RESTIC_LOCK_FILE:-/run/hestia-restic-daily.lock}"
 EXPORT_LOCK_DIR="${RESTIC_EXPORT_LOCK_DIR:-/run/hestia-restic-exports}"
 VERIFY_STATUS_FILE="${RESTIC_VERIFY_STATUS_FILE:-/var/log/hestia/backup-verify.status}"
+if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "${RESTIC_MANAGER_ALLOW_NONROOT:-0}" != "1" ]; then
+    BACKUP_NOTIFY_CONF="/etc/hestiacp-backup-notifications.conf"
+else
+    BACKUP_NOTIFY_CONF="${BACKUP_NOTIFY_CONF:-/etc/hestiacp-backup-notifications.conf}"
+fi
+RESTIC_PANEL_NOTIFY_DAILY="${RESTIC_PANEL_NOTIFY_DAILY:-errors}"
+BACKUP_PANEL_NOTIFY_DEDUP="${BACKUP_PANEL_NOTIFY_DEDUP:-true}"
 
 ACTION=""
 PRINT_KEY=false
@@ -107,6 +114,15 @@ load_hestia_restic_conf() {
         chmod 0660 "$HESTIA/conf/restic.conf" 2>/dev/null || true
         # shellcheck disable=SC1091
         source "$HESTIA/conf/restic.conf"
+    fi
+    if [ -n "${BACKUP_NOTIFY_CONF:-}" ] && [ -f "$BACKUP_NOTIFY_CONF" ] && [ ! -L "$BACKUP_NOTIFY_CONF" ]; then
+        local _nc_uid _nc_mode
+        _nc_uid="$(stat -c '%u' "$BACKUP_NOTIFY_CONF" 2>/dev/null || echo "")"
+        _nc_mode="$(stat -c '%a' "$BACKUP_NOTIFY_CONF" 2>/dev/null || echo "777")"
+        if [ "${RESTIC_MANAGER_ALLOW_NONROOT:-0}" = "1" ] || { [ "$_nc_uid" = "0" ] && [ $(( 8#${_nc_mode} & 0022 )) -eq 0 ]; }; then
+            # shellcheck disable=SC1090
+            source "$BACKUP_NOTIFY_CONF" 2>/dev/null || true
+        fi
     fi
 }
 
@@ -328,6 +344,23 @@ resolve_admin_user() {
     return 0
 }
 
+dedup_panel_topic() {
+    local admin_user="$1"
+    local topic="$2"
+    local dedup_l
+    dedup_l="$(printf '%s' "${BACKUP_PANEL_NOTIFY_DEDUP:-true}" | tr '[:upper:]' '[:lower:]')"
+    [ "$dedup_l" = "true" ] || return 0
+    local nfile="$HESTIA/data/users/$admin_user/notifications.conf"
+    [ -f "$nfile" ] && [ ! -L "$nfile" ] || return 0
+    [ -x "$BIN/v-delete-user-notification" ] || return 0
+    local esc_topic nids nid
+    esc_topic="$(printf '%s' "$topic" | sed "s/'/%quote%/g")"
+    nids="$(grep -F "TOPIC='$esc_topic'" "$nfile" 2>/dev/null | grep -F "ACK='no'" | sed -nE "s/.*NID='([0-9]+)'.*/\1/p" || true)"
+    for nid in $nids; do
+        "$BIN/v-delete-user-notification" "$admin_user" "$nid" 9>&- >/dev/null 2>&1 || true
+    done
+}
+
 emit_panel_notification() {
     local topic="$1"
     local notice="$2"
@@ -335,10 +368,12 @@ emit_panel_notification() {
     admin_user="$(resolve_admin_user)"
     [ -n "$admin_user" ] || return 0
     [ -x "$BIN/v-add-user-notification" ] || return 0
-    topic="$(printf '%s' "$topic" | tr -d '\r\n' | cut -c1-240)"
-    notice="$(printf '%s' "$notice" | tr -d '\r\n' | cut -c1-3800)"
+    topic="$(printf '%s' "$topic" | tr -d '\r\n')"
+    topic="${topic:0:240}"
+    notice="$(printf '%s' "$notice" | tr -d '\r\n')"
     [ -n "$topic" ] && [ -n "$notice" ] || return 0
-    "$BIN/v-add-user-notification" "$admin_user" "$topic" "$notice" >/dev/null 2>&1 || true
+    dedup_panel_topic "$admin_user" "$topic"
+    "$BIN/v-add-user-notification" "$admin_user" "$topic" "$notice" 9>&- >/dev/null 2>&1 || true
 }
 
 emit_failure_alerts() {
@@ -349,18 +384,23 @@ emit_failure_alerts() {
 
     # 1. Invoke optional custom failure hook if configured
     if [ -n "${RESTIC_FAILURE_HOOK:-}" ] && [ -x "$RESTIC_FAILURE_HOOK" ]; then
-        "$RESTIC_FAILURE_HOOK" "${failed_list:-none}" "$verify_rc" >/dev/null 2>&1 || true
+        "$RESTIC_FAILURE_HOOK" "${failed_list:-none}" "$verify_rc" 9>&- >/dev/null 2>&1 || true
     fi
 
-    # 2. Dispatch admin panel bell notification
+    # 2. Dispatch admin panel bell notification (respecting RESTIC_PANEL_NOTIFY_DAILY)
     local root_acct
     root_acct="$(resolve_admin_user)"
     [ -n "$root_acct" ] || root_acct="${ROOT_USER:-admin}"
-    local safe_failed safe_rc
-    safe_failed="$(html_escape "${failed_list:-none}")"
-    safe_rc="$(html_escape "$verify_rc")"
-    emit_panel_notification "Restic daily backup failed" \
-        "<p><span class=\"u-text-bold\">Failed:</span> <code>${safe_failed}</code> | <span class=\"u-text-bold\">Verify exit:</span> <code>${safe_rc}</code></p>"
+    local notify_mode_l raw_failed safe_failed safe_rc
+    notify_mode_l="$(printf '%s' "${RESTIC_PANEL_NOTIFY_DAILY:-errors}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$notify_mode_l" = "errors" ] || [ "$notify_mode_l" = "all" ]; then
+        raw_failed="$(printf '%s' "${failed_list:-none}" | tr -d '\r\n')"
+        raw_failed="${raw_failed:0:400}"
+        safe_failed="$(html_escape "$raw_failed")"
+        safe_rc="$(html_escape "$verify_rc")"
+        emit_panel_notification "Restic daily backup failed" \
+            "<p><span class=\"u-text-bold\">Failed:</span> <code>${safe_failed}</code> | <span class=\"u-text-bold\">Verify exit:</span> <code>${safe_rc}</code></p>"
+    fi
 
     # 3. Send alert email to HestiaCP admin contact
     local admin_email=""
@@ -377,7 +417,7 @@ emit_failure_alerts() {
             echo ""
             echo "--- $VERIFY_STATUS_FILE ---"
             cat "$VERIFY_STATUS_FILE" 2>/dev/null || true
-        } | "$sendmail_bin" -s "[ALERT] Restic Backup Failure on $host_fqdn" "$admin_email" "yes" || true
+        } | "$sendmail_bin" -s "[ALERT] Restic Backup Failure on $host_fqdn" "$admin_email" "yes" 9>&- || true
     fi
 }
 
@@ -493,8 +533,12 @@ do_run_daily() {
         exit 1
     fi
 
-    emit_panel_notification "Restic daily backup completed" \
-        "<p><span class=\"u-text-bold\">Users backed up:</span> ${ok_users} | <span class=\"u-text-bold\">Verification:</span> OK</p>"
+    local notify_mode_l
+    notify_mode_l="$(printf '%s' "${RESTIC_PANEL_NOTIFY_DAILY:-errors}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$notify_mode_l" = "all" ]; then
+        emit_panel_notification "Restic daily backup completed" \
+            "<p><span class=\"u-text-bold\">Users backed up:</span> ${ok_users} | <span class=\"u-text-bold\">Verification:</span> OK</p>"
+    fi
     echo "$(date '+%F %T') [SUCCESS] Restic daily backup & verification passed for all $ok_users active user(s)."
     exit 0
 }
@@ -829,7 +873,17 @@ do_export_tar() {
             sed -i "s/^U_BACKUPS=.*/U_BACKUPS='$new_cnt'/" "$u_dir/user.conf" 2>/dev/null || true
         fi
         if [ -x "$BIN/v-add-user-notification" ]; then
-            "$BIN/v-add-user-notification" "$user" "Restic snapshot exported" "<p>Restic snapshot <code>$snapshot</code> was exported to <code>$archive_name</code> and is ready for download in <b>Backups</b>.</p>" >/dev/null 2>&1 || true
+            local safe_snap safe_arch
+            safe_snap="$(html_escape "${snapshot:0:64}")"
+            safe_arch="$(html_escape "${archive_name:0:128}")"
+            if [[ "${EXPORT_LOCK_FD:-}" =~ ^[0-9]+$ ]]; then
+                (
+                    eval "exec ${EXPORT_LOCK_FD}>&-"
+                    "$BIN/v-add-user-notification" "$user" "Restic snapshot exported" "<p>Restic snapshot <code>${safe_snap}</code> was exported to <code>${safe_arch}</code> and is ready for download in <b>Backups</b>.</p>"
+                ) >/dev/null 2>&1 || true
+            else
+                "$BIN/v-add-user-notification" "$user" "Restic snapshot exported" "<p>Restic snapshot <code>${safe_snap}</code> was exported to <code>${safe_arch}</code> and is ready for download in <b>Backups</b>.</p>" >/dev/null 2>&1 || true
+            fi
         fi
         echo "[OK] Registered $archive_name in $u_dir/backup.conf (visible in HestiaCP BACKUP tab for instant Download/Restore)."
     fi

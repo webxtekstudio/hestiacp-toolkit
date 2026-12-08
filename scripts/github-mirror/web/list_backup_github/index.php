@@ -616,10 +616,30 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		exit();
 	}
 
+	if ($action === "prefs_set") {
+		$panel_bell = strtolower(trim((string) ($_POST["panel_bell"] ?? "all")));
+		if (!in_array($panel_bell, ["all", "errors", "off"], true)) {
+			$_SESSION["gm_error_msg"] = _("Invalid panel bell notification mode.");
+		} else {
+			$res = gm_run_ctl(["prefs-set", "--actor", $gm_actor, "--panel-bell", $panel_bell]);
+			if ($res["rc"] === 0) {
+				$_SESSION["ok_msg"] = _("Panel notification preference updated.");
+			} else {
+				$_SESSION["gm_error_msg"] = gm_safe_error_msg($res["stderr"], _("Failed to save panel notification preference."));
+			}
+		}
+		header("Location: " . $redirect_url, true, 303);
+		exit();
+	}
+
 	if ($action === "settings_set") {
 		if (!$gm_is_effective_admin) {
 			http_response_code(403);
 			exit("Permission denied");
+		}
+		$panel_sched = strtolower(trim((string) ($_POST["panel_notify_scheduled"] ?? "warnings")));
+		if (!in_array($panel_sched, ["off", "errors", "warnings", "all"], true)) {
+			$panel_sched = "warnings";
 		}
 		$args = [
 			"settings-set",
@@ -627,6 +647,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			"--default-schedule", gm_resolve_schedule_post(trim((string) ($_POST["default_schedule"] ?? "daily")), "default_cron"),
 			"--notify-on-success", !empty($_POST["notify_on_success"]) ? "true" : "false",
 			"--notify-on-warnings", !empty($_POST["notify_on_warnings"]) ? "true" : "false",
+			"--panel-notify-scheduled", $panel_sched,
 			"--github-api-audit", !empty($_POST["github_api_audit"]) ? "true" : "false",
 			"--audit-unmirrored", !empty($_POST["audit_unmirrored_org_repos"]) ? "true" : "false",
 			"--audit-ignore-repos", trim((string) ($_POST["audit_ignore_repos"] ?? "")),
@@ -782,10 +803,12 @@ if (!is_array($gm_payload)) {
 		"view_user" => $gm_view_user,
 		"settings" => [
 			"default_schedule" => "daily",
+			"panel_notify_scheduled" => "warnings",
 			"allow_user_mirrors" => true,
 			"max_user_mirrors" => 10,
 			"user_allowed_schedules" => ["daily", "weekly", "manual"],
 		],
+		"user_prefs" => ["panel_bell" => "all"],
 		"vault" => ["active" => ["configured" => false]],
 		"mirrors" => [],
 		"summary" => ["total" => 0, "ok" => 0, "warning" => 0, "error" => 0, "syncing" => 0, "pending" => 0, "disk_bytes" => 0],

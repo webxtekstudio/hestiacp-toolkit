@@ -845,6 +845,19 @@ dialog.modal.gm-modal.gm-theme-light {
 					<i class="fas fa-gear icon-maroon"></i><?= tohtml(_("Configure")) ?>
 				</button>
 			<?php } ?>
+			<?php if (!$gm_read_only) {
+				$gm_cur_bell = (string) ($gm_payload["user_prefs"]["panel_bell"] ?? "all");
+			?>
+				<form method="post" action="/list/backup/github/" style="display:inline-flex;align-items:center;gap:6px;margin:0;">
+					<input type="hidden" name="token" value="<?= tohtml($gm_csrf) ?>">
+					<input type="hidden" name="action" value="prefs_set">
+					<select class="form-select" id="gm-pref-panel-bell" name="panel_bell" aria-label="<?= tohtml(_("Panel bell notifications")) ?>" title="<?= tohtml(_("Panel bell notifications for your manual syncs")) ?>" onchange="this.form.submit()" style="width:auto;min-width:128px;height:34px;padding-top:4px;padding-bottom:4px;font-size:0.84rem;">
+						<option value="all" <?= $gm_cur_bell === "all" ? "selected" : "" ?>><?= tohtml(_("Bell: All")) ?></option>
+						<option value="errors" <?= $gm_cur_bell === "errors" ? "selected" : "" ?>><?= tohtml(_("Bell: Errors")) ?></option>
+						<option value="off" <?= $gm_cur_bell === "off" ? "selected" : "" ?>><?= tohtml(_("Bell: Off")) ?></option>
+					</select>
+				</form>
+			<?php } ?>
 		</div>
 		<div class="toolbar-right">
 			<div class="toolbar-sorting">
@@ -1758,6 +1771,16 @@ dialog.modal.gm-modal.gm-theme-light {
 			<div class="form-check u-mb5">
 				<input class="form-check-input" type="checkbox" id="gm-set-unmirrored" name="audit_unmirrored_org_repos" value="1" <?= !empty($gm_settings["audit_unmirrored_org_repos"]) ? "checked" : "" ?>>
 				<label for="gm-set-unmirrored"><?= tohtml(_("Warn on active non-fork organization repositories missing from mirror list")) ?></label>
+			</div>
+			<div class="gm-field">
+				<label for="gm-set-panel-sched"><?= tohtml(_("Scheduled panel bell alerts")) ?><?= gm_info_btn(_("Controls admin panel bell cards emitted by scheduled/cron runs. Identical warnings/errors are suppressed for 24h and unread cards are replaced instead of stacking.")) ?></label>
+				<?php $gm_pns = (string) ($gm_settings["panel_notify_scheduled"] ?? "warnings"); ?>
+				<select class="form-select" id="gm-set-panel-sched" name="panel_notify_scheduled">
+					<option value="warnings" <?= $gm_pns === "warnings" ? "selected" : "" ?>><?= tohtml(_("Errors & warnings (24h cooldown)")) ?></option>
+					<option value="errors" <?= $gm_pns === "errors" ? "selected" : "" ?>><?= tohtml(_("Errors only")) ?></option>
+					<option value="all" <?= $gm_pns === "all" ? "selected" : "" ?>><?= tohtml(_("All runs (deduplicated)")) ?></option>
+					<option value="off" <?= $gm_pns === "off" ? "selected" : "" ?>><?= tohtml(_("Off")) ?></option>
+				</select>
 			</div>
 			<div class="form-check u-mb5">
 				<input class="form-check-input" type="checkbox" id="gm-set-warn-email" name="notify_on_warnings" value="1" <?= !empty($gm_settings["notify_on_warnings"]) ? "checked" : "" ?>>

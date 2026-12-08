@@ -60,7 +60,7 @@ Manual SSH runs of `v-backup-users` stream live output through `tee`. Cron runs 
 The notification hook replaces plain-text backup emails with multipart HTML reports and attaches the backup log where useful:
 
 - **Individual classic & Restic backups (`v-backup-user` / `v-backup-user-restic`):** When triggered with `notify=yes` (manual Web Panel runs), `v-backup-user-notify-hook` sends multipart HTML emails with runtime/size metrics and attached per-user logs (labeling Restic snapshots as `Incremental` / `SNAPSHOT SUCCESSFUL`).
-- **Global nightly batch (`v-backup-users`):** `v-backup-users-notify-hook` sends the master HTML summary email to the active administrator and records a summary bell notification (`v-add-user-notification`) in the HestiaCP Web Panel for both successful and failed runs.
+- **Global nightly batch (`v-backup-users`) & daily Restic (`v-restic-manager --run-daily`):** Controlled via `/etc/hestiacp-backup-notifications.conf` (`BACKUP_PANEL_NOTIFY_GLOBAL="errors"`, `RESTIC_PANEL_NOTIFY_DAILY="errors"`, `BACKUP_PANEL_NOTIFY_DEDUP="true"`). Both default to `errors` for panel bell notifications (`off` | `errors` | `all`), replace unread (`ACK='no'`) cards with the same topic when `DEDUP="true"`, and surface `v-verify-backups` failures in both the master HTML email and panel bell.
 
 When B2 is configured, the global `v-backup-users` log is uploaded to the month folder:
 

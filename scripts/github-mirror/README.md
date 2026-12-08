@@ -73,7 +73,7 @@ Open **Backups -> GitHub Mirrors** in the HestiaCP panel to:
 1. **Inspect all mirrors sorted and searchable** by user, repository, status (`OK`, `WARNING`, `ERROR`, `SYNCING`, `PENDING`), last commit SHA/date, schedule, disk usage, and unified `Per page: 10 / 25 / 50 / 100 / All` pagination.
 2. **Add Repositories via Live GitHub Search:** Click **Add Mirror** to load your accessible GitHub repositories in real time (`?ajax=repos`), search by name/description, filter out archived/forked/already-mirrored repos, and click any repository to auto-fill its URL, default branch, and private `git/<slug>` destination.
 3. **Assign to Any User (Admin) or Manage Own Repos (User):** Admins assign repos to any HestiaCP account (`Admin Managed`), while users manage only their own `User Managed` repos.
-4. **Sync On Demand, Panel Bell Notifications, Download `.zip`, & Logs:** Trigger asynchronous background pulls (`Sync Now`, bulk `Sync`, `Sync All`) with live polling, receive a HestiaCP panel bell notification (`v-add-user-notification`) when the manual sync finishes (success, warning, or error) or when scheduled runs report failures/warnings, download the inert `.zip` archive with one click (`?ajax=download`), run on-demand **Audit Drift**, and view or download scoped execution logs (`?ajax=logs&download=1`).
+4. **Sync On Demand, Per-User Bell Toggle, Download `.zip`, & Logs:** Trigger asynchronous background pulls (`Sync Now`, bulk `Sync`, `Sync All`) with live polling, choose your personal panel bell mode (`Bell: All` / `Bell: Errors` / `Bell: Off` stored per account in `/etc/hestiacp-github-mirror.d/prefs.json`), receive anti-spam scheduled alerts (`PANEL_NOTIFY_SCHEDULED="warnings"` with unread bell deduplication and 24-hour identical alert cooldown), download the inert `.zip` archive with one click (`?ajax=download`), run on-demand **Audit Drift**, and view or download scoped execution logs (`?ajax=logs&download=1`).
 5. **Manage Encrypted Keys, Custom Cron & Settings:** Store/test/rotate PATs (and optional SSH deploy keys for `git@`/`ssh://` remotes) in the **Vault** modal, configure global or per-mirror schedules (including 5-field **Custom cron...**), and click inline `i` info popovers for field help.
 
 ---
@@ -95,7 +95,9 @@ v-github-mirror --scheduled          # Sync only mirrors currently due according
 v-github-mirror --audit              # Read-only GitHub API drift & PAT expiry audit (exits 0 clean, 2 warnings)
 v-github-mirror --test-email         # Send test HTML report (OK/WARN/FAIL sections) to admin
 v-github-mirror --force-notification # Sync and send HTML report even when status is SUCCESS
-v-github-mirror --notify-user <user> # Emit panel bell notification to <user> regardless of NOTIFY_ON_SUCCESS
+v-github-mirror --notify-user <user> # Emit panel bell notification to <user> honoring prefs.json
+
+v-github-mirror-ctl prefs-set --panel-bell all|errors|off [--actor USER]
 
 v-github-mirror-ctl list --json
 v-github-mirror-ctl repos --json --refresh

@@ -12,6 +12,15 @@ NOTIFY_ON_SUCCESS="false"
 # (renamed/transferred repos, archived repos, unmirrored org repos, expiring PAT).
 NOTIFY_ON_WARNINGS="true"
 
+# Scheduled / CLI panel bell alerts ("warnings" | "errors" | "all" | "off")
+PANEL_NOTIFY_SCHEDULED="warnings"
+
+# Replace unread (ACK='no') panel bell cards with the same topic ("true" | "false")
+PANEL_NOTIFY_DEDUP="true"
+
+# Suppress duplicate identical scheduled alerts for N hours (0 disables cooldown)
+ALERT_COOLDOWN_HOURS=24
+
 #==========================================
 # GITHUB API DRIFT & TOKEN EXPIRY AUDIT
 #==========================================
