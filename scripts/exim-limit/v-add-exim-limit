@@ -3,14 +3,17 @@
 # Blocks emails >25MB and notifies admin
 
 # Initialize HestiaCP environment
-source /etc/profile
-export HESTIA="/usr/local/hestia"
-source $HESTIA/func/main.sh
-source $HESTIA/conf/hestia.conf
+[ -f /etc/profile ] && source /etc/profile
+export HESTIA="${HESTIA:-/usr/local/hestia}"
+[ -f "$HESTIA/func/main.sh" ] && source "$HESTIA/func/main.sh"
+[ -f "$HESTIA/conf/hestia.conf" ] && source "$HESTIA/conf/hestia.conf"
 
 # Set variables
-CONFIG_FILE="/etc/exim4/exim4.conf.template"
-BAK_DIR="/var/backups/hestiacp-useful-tools"
+CONFIG_FILE="${EXIM_CONFIG_FILE:-/etc/exim4/exim4.conf.template}"
+EXIM_LIMIT_CONF="${EXIM_LIMIT_CONF:-/etc/hestiacp-exim-limit.conf}"
+EXIM4_BIN="${EXIM4_BIN:-/usr/sbin/exim4}"
+CRON_FILE="${EXIM_CRON_FILE:-/etc/cron.d/exim-large-monitor}"
+BAK_DIR="${EXIM_BAK_DIR:-/var/backups/hestiacp-useful-tools}"
 install -d -m 0700 "$BAK_DIR"
 BACKUP_FILE="$BAK_DIR/exim4.conf.template.bak.$(date +%Y%m%d-%H%M%S)"
 
@@ -47,7 +50,7 @@ log_wrapper() {
     echo "$message"
     if [ "$type" == "ERROR" ]; then
         # Log to Hestia system log (Error)
-        log_event "$E_UPDATE" "$message"
+        type log_event >/dev/null 2>&1 && log_event "$E_UPDATE" "$message"
         
         # Send email notification
         if [ -n "$ADMIN_EMAIL" ] && [ -f "$SENDMAIL" ]; then
@@ -55,7 +58,7 @@ log_wrapper() {
         fi
     else
         # Log to Hestia system log (Info)
-        log_event "$OK" "$message"
+        type log_event >/dev/null 2>&1 && log_event "$OK" "$message"
     fi
 }
 
@@ -72,22 +75,26 @@ log_wrapper "Starting Exim Limit Monitor installation..."
 MONITOR_BIN="$HESTIA/bin/monitor_large_emails.py"
 if [ "$(cd "$(dirname "$0")" && pwd)" != "$HESTIA/bin" ] && [ -f "$(dirname "$0")/monitor_large_emails.py" ]; then
     log_wrapper "Copying monitor script to $MONITOR_BIN..."
+    mkdir -p "$HESTIA/bin"
     cp --remove-destination "$(dirname "$0")/monitor_large_emails.py" "$MONITOR_BIN"
 fi
-chmod +x "$MONITOR_BIN"
-rm -f /usr/local/bin/monitor_large_emails.py
+[ -f "$MONITOR_BIN" ] && chmod +x "$MONITOR_BIN"
+if [ "$HESTIA" = "/usr/local/hestia" ]; then
+    rm -f /usr/local/bin/monitor_large_emails.py
+fi
 
-log_wrapper "Monitor notifications will use /etc/hestiacp-exim-limit.conf or the Hestia admin contact."
+log_wrapper "Monitor notifications will use $EXIM_LIMIT_CONF or the Hestia admin contact."
 
 # 2. Configuration
 # Default Settings
 MAX_MESSAGE_SIZE_MB=25
 LIMIT_OUTGOING_ONLY="TRUE"
 BLOCK_HEADER_FROM_SPOOF="TRUE"
+ALLOW_DKIM_ALIGNED_LOCAL_FROM="TRUE"
 
 # Load external configuration if exists
-if [ -f "/etc/hestiacp-exim-limit.conf" ]; then
-    source /etc/hestiacp-exim-limit.conf
+if [ -f "$EXIM_LIMIT_CONF" ]; then
+    source "$EXIM_LIMIT_CONF"
 fi
 if ! [[ "${MAX_MESSAGE_SIZE_MB:-}" =~ ^[0-9]+$ ]] || [ "$MAX_MESSAGE_SIZE_MB" -lt 1 ]; then
     MAX_MESSAGE_SIZE_MB=25
@@ -181,39 +188,172 @@ else
 fi
 
 # 5. Apply / Update Anti-Spoofing Rule (+local_domains From: header & bracketed-IP HELO check)
-HAS_ANTISPOOF=$(grep -c "\[hestia-exim-antispoof-start\]" "$CONFIG_FILE")
-HAS_BRACKET_HELO=$(grep -c "sg{\$sender_helo_name}" "$CONFIG_FILE")
-HAS_FORANY_FROM=$(grep -c "addresses:\$h_from:" "$CONFIG_FILE")
+tmp_cfg=$(mktemp)
+tmp_out=$(mktemp)
+snip_dkim_opt=$(mktemp)
+snip_dkim_acl=$(mktemp)
+snip_antispoof=$(mktemp)
+
+cleanup_antispoof_temps() {
+    rm -f "$tmp_cfg" "$tmp_out" "$snip_dkim_opt" "$snip_dkim_acl" "$snip_antispoof"
+}
+
+# Strip any existing managed DKIM and anti-spoofing blocks into tmp_cfg
+awk '
+    /^[[:space:]]*# \[hestia-exim-dkim-opt-start\]/ { skip=1; eat_blank=0; next }
+    /^[[:space:]]*# \[hestia-exim-dkim-opt-end\]/ { skip=0; eat_blank=0; next }
+    /^[[:space:]]*# \[hestia-exim-dkim-acl-start\]/ { skip=1; eat_blank=0; next }
+    /^[[:space:]]*# \[hestia-exim-dkim-acl-end\]/ { skip=0; eat_blank=1; next }
+    /^[[:space:]]*# \[hestia-exim-antispoof-start\]/ { skip=1; eat_blank=0; next }
+    /^[[:space:]]*# \[hestia-exim-antispoof-end\]/ { skip=0; eat_blank=0; next }
+    skip { next }
+    eat_blank && /^[[:space:]]*$/ { eat_blank=0; next }
+    { eat_blank=0; print }
+' "$CONFIG_FILE" > "$tmp_cfg"
 
 if [ "$BLOCK_HEADER_FROM_SPOOF" == "TRUE" ]; then
-    if [ "$HAS_ANTISPOOF" -gt 0 ] && { [ "$HAS_BRACKET_HELO" -eq 0 ] || [ "$HAS_FORANY_FROM" -eq 0 ]; }; then
-        sed -i '/# \[hestia-exim-antispoof-start\]/,/# \[hestia-exim-antispoof-end\]/d' "$CONFIG_FILE"
-        HAS_ANTISPOOF=0
-    fi
-    if [ "$HAS_ANTISPOOF" -eq 0 ]; then
-        log_wrapper "Applying From: header anti-spoofing and bracketed-IP HELO rule..."
-        sed -i '/acl_check_data:/a \  # [hestia-exim-antispoof-start]\n  # Deny unauthenticated external senders spoofing local domains in the From: header\n  deny   message        = smtp auth required (forged From header for local domain)\n         !authenticated = *\n         hosts          = !+relay_from_hosts : !+whitelist\n         condition      = ${if forany{${addresses:$h_from:}}{match_domain{${lc:${domain:$item}}}{+local_domains}}{yes}{no}}\n\n  # Deny unauthenticated external bots using bracketed IP literals as HELO (e.g. [10.88.0.4])\n  deny   message        = Access denied - Invalid HELO IP literal (See RFC5321 4.1.1.1)\n         !authenticated = *\n         hosts          = !+relay_from_hosts : !+whitelist\n         condition      = ${if isip{${sg{$sender_helo_name}{\\N^\\[|\\]$\\N}{}}}{yes}{no}}\n  # [hestia-exim-antispoof-end]\n' "$CONFIG_FILE"
-        UPDATE_NEEDED=1
-    else
-        log_wrapper "Configuration correct: From: header and HELO anti-spoofing rules are active."
+    USE_DKIM_ALIGN="${ALLOW_DKIM_ALIGNED_LOCAL_FROM:-TRUE}"
+    if [ "$USE_DKIM_ALIGN" == "TRUE" ]; then
+        if grep -qE '^[[:space:]]*acl_smtp_dkim[[:space:]]*=' "$tmp_cfg"; then
+            log_wrapper "WARNING: Custom acl_smtp_dkim detected; falling back to strict From: anti-spoofing without modifying acl_smtp_dkim."
+            USE_DKIM_ALIGN="FALSE"
+        elif ! grep -qE '^[[:space:]]*acl_smtp_data[[:space:]]*=' "$tmp_cfg"; then
+            log_wrapper "WARNING: acl_smtp_data option not found; falling back to strict From: anti-spoofing without DKIM ACL."
+            USE_DKIM_ALIGN="FALSE"
+        fi
     fi
 
+    : > "$snip_dkim_opt"
+    : > "$snip_dkim_acl"
+    if [ "$USE_DKIM_ALIGN" == "TRUE" ]; then
+        cat << 'EOF' > "$snip_dkim_opt"
+# [hestia-exim-dkim-opt-start]
+acl_smtp_dkim = acl_check_dkim
+# [hestia-exim-dkim-opt-end]
+EOF
+        cat << 'EOF' > "$snip_dkim_acl"
+# [hestia-exim-dkim-acl-start]
+acl_check_dkim:
+  warn   dkim_status    = pass
+         condition      = ${if !inlisti{${lc:$dkim_cur_signer}}{<:$acl_m_dkim_passed}{yes}{no}}
+         set acl_m_dkim_passed = ${if eq{$acl_m_dkim_passed}{}{${lc:$dkim_cur_signer}}{$acl_m_dkim_passed:${lc:$dkim_cur_signer}}}
+  accept
+# [hestia-exim-dkim-acl-end]
+
+EOF
+        cat << 'EOF' > "$snip_antispoof"
+  # [hestia-exim-antispoof-start]
+  # Deny unauthenticated external senders with multiple From: headers mentioning a local domain (RFC 5322 / DKIM header smuggling guard)
+  deny   message        = smtp auth required (multiple From headers for local domain)
+         !authenticated = *
+         hosts          = !+relay_from_hosts : !+whitelist
+         condition      = ${if forany{${addresses:$h_from:}}{match_domain{${lc:${domain:$item}}}{+local_domains}}{yes}{no}}
+         condition      = ${if match{${sg{${sg{$rh_from:}{\N\r?\n[ \t]+\N}{ }}}{\N\r?\n\z\N}{}}}{\N\n\N}{yes}{no}}
+
+  # Deny unauthenticated external senders spoofing local domains in the From: header unless strictly DKIM-aligned (d=<From-domain> passes)
+  deny   message        = smtp auth required (forged From header for local domain)
+         !authenticated = *
+         hosts          = !+relay_from_hosts : !+whitelist
+         condition      = ${if forany{${addresses:$h_from:}}{and{{match_domain{${lc:${domain:$item}}}{+local_domains}}{!inlisti{${lc:${domain:$item}}}{<:$acl_m_dkim_passed}}}}{yes}{no}}
+
+  # Deny unauthenticated external bots using bracketed IP literals as HELO (e.g. [10.88.0.4])
+  deny   message        = Access denied - Invalid HELO IP literal (See RFC5321 4.1.1.1)
+         !authenticated = *
+         hosts          = !+relay_from_hosts : !+whitelist
+         condition      = ${if isip{${sg{$sender_helo_name}{\N^\[|\]$\N}{}}}{yes}{no}}
+  # [hestia-exim-antispoof-end]
+EOF
+    else
+        cat << 'EOF' > "$snip_antispoof"
+  # [hestia-exim-antispoof-start]
+  # Deny unauthenticated external senders spoofing local domains in the From: header
+  deny   message        = smtp auth required (forged From header for local domain)
+         !authenticated = *
+         hosts          = !+relay_from_hosts : !+whitelist
+         condition      = ${if forany{${addresses:$h_from:}}{match_domain{${lc:${domain:$item}}}{+local_domains}}{yes}{no}}
+
+  # Deny unauthenticated external bots using bracketed IP literals as HELO (e.g. [10.88.0.4])
+  deny   message        = Access denied - Invalid HELO IP literal (See RFC5321 4.1.1.1)
+         !authenticated = *
+         hosts          = !+relay_from_hosts : !+whitelist
+         condition      = ${if isip{${sg{$sender_helo_name}{\N^\[|\]$\N}{}}}{yes}{no}}
+  # [hestia-exim-antispoof-end]
+EOF
+    fi
+
+    awk -v opt_file="$snip_dkim_opt" -v acl_file="$snip_dkim_acl" -v anti_file="$snip_antispoof" '
+        BEGIN {
+            has_opt = 0; opt_str = ""
+            if (opt_file != "") {
+                while ((getline line < opt_file) > 0) {
+                    opt_str = opt_str line "\n"
+                    has_opt = 1
+                }
+                close(opt_file)
+            }
+            has_acl = 0; acl_str = ""
+            if (acl_file != "") {
+                while ((getline line < acl_file) > 0) {
+                    acl_str = acl_str line "\n"
+                    has_acl = 1
+                }
+                close(acl_file)
+            }
+            has_anti = 0; anti_str = ""
+            if (anti_file != "") {
+                while ((getline line < anti_file) > 0) {
+                    anti_str = anti_str line "\n"
+                    has_anti = 1
+                }
+                close(anti_file)
+            }
+        }
+        /^[[:space:]]*acl_smtp_data[[:space:]]*=/ {
+            if (has_opt && !done_opt) {
+                printf "%s", opt_str
+                done_opt = 1
+            }
+        }
+        /^[[:space:]]*acl_check_data:/ {
+            if (has_acl && !done_acl) {
+                printf "%s", acl_str
+                done_acl = 1
+            }
+            print
+            if (has_anti && !done_anti) {
+                printf "%s", anti_str
+                done_anti = 1
+            }
+            next
+        }
+        { print }
+    ' "$tmp_cfg" > "$tmp_out"
+
     # Repair upstream HestiaCP bug #5798 in acl_check_mail (malformed \} in PTR check and unanchored hex HELO regex)
-    if grep -q 'ptr=\$sender_host_address}}\\' "$CONFIG_FILE" 2>/dev/null; then
+    if grep -q 'ptr=\$sender_host_address}}\\' "$tmp_out" 2>/dev/null; then
         log_wrapper "Repairing malformed PTR brace and unanchored hex regex in acl_check_mail (#5798)..."
-        sed -i 's#|(\[0-9a-f\]{8})|(\[0-9A-F\]{8})##g' "$CONFIG_FILE"
-        sed -i 's#ptr=\$sender_host_address}}\\}#ptr=\$sender_host_address}}}#g' "$CONFIG_FILE"
+        sed -i 's#|(\[0-9a-f\]{8})|(\[0-9A-F\]{8})##g' "$tmp_out"
+        sed -i 's#ptr=\$sender_host_address}}\\}#ptr=\$sender_host_address}}}#g' "$tmp_out"
+    fi
+
+    if ! cmp -s "$CONFIG_FILE" "$tmp_out"; then
+        log_wrapper "Applying From: header anti-spoofing and bracketed-IP HELO rule (DKIM-aligned=$USE_DKIM_ALIGN)..."
+        cat "$tmp_out" > "$CONFIG_FILE"
         UPDATE_NEEDED=1
+    else
+        log_wrapper "Configuration correct: From: header and HELO anti-spoofing rules are active (DKIM-aligned=$USE_DKIM_ALIGN)."
     fi
 else
-    if [ "$HAS_ANTISPOOF" -gt 0 ]; then
+    if ! cmp -s "$CONFIG_FILE" "$tmp_cfg"; then
         log_wrapper "Removing From: header anti-spoofing rule (BLOCK_HEADER_FROM_SPOOF=FALSE)..."
-        sed -i '/# \[hestia-exim-antispoof-start\]/,/# \[hestia-exim-antispoof-end\]/d' "$CONFIG_FILE"
+        cat "$tmp_cfg" > "$CONFIG_FILE"
         UPDATE_NEEDED=1
     else
         log_wrapper "Configuration correct: From: header anti-spoofing rule is disabled."
     fi
 fi
+
+cleanup_antispoof_temps
 
 if [ "$UPDATE_NEEDED" == "1" ]; then
     log_wrapper "Backed up config to $BACKUP_FILE. Verifying configuration..."
@@ -224,7 +364,7 @@ if [ "$UPDATE_NEEDED" == "1" ]; then
         handle_error "update-exim4.conf failed. Backup restored."
     fi
 
-    if ! /usr/sbin/exim4 -bV > /dev/null 2>&1; then
+    if ! "$EXIM4_BIN" -bV > /dev/null 2>&1; then
         echo "CRITICAL ERROR: Exim configuration check failed. Restoring backup..."
         cp "$BACKUP_FILE" "$CONFIG_FILE"
         update-exim4.conf
@@ -241,10 +381,11 @@ fi
 
 # 4. Setup Cron Job (only write if missing or changed to avoid touching FIM-watched /etc/cron.d unnecessarily)
 CRON_LINE="0 * * * * root $HESTIA/bin/monitor_large_emails.py"
-if [ ! -f /etc/cron.d/exim-large-monitor ] || [ "$(cat /etc/cron.d/exim-large-monitor 2>/dev/null)" != "$CRON_LINE" ]; then
-    printf '%s\n' "$CRON_LINE" > /etc/cron.d/exim-large-monitor
-    chmod 644 /etc/cron.d/exim-large-monitor
+mkdir -p "$(dirname "$CRON_FILE")"
+if [ ! -f "$CRON_FILE" ] || [ "$(cat "$CRON_FILE" 2>/dev/null)" != "$CRON_LINE" ]; then
+    printf '%s\n' "$CRON_LINE" > "$CRON_FILE"
+    chmod 644 "$CRON_FILE"
 fi
-log_wrapper "Cron job ensured at /etc/cron.d/exim-large-monitor."
+log_wrapper "Cron job ensured at $CRON_FILE."
 
 log_wrapper "Installation Complete."

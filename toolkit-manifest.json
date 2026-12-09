@@ -13,7 +13,7 @@
       "source": "scripts/exim-limit/v-add-exim-limit",
       "destRelativeToHestia": "bin/v-add-exim-limit",
       "module": "exim-limit",
-      "sha256": "c3bef1bd3cc971db96f3c0d6c3bb2cd82b914e3f1cb36b3fd91b46bf62f87e5e",
+      "sha256": "95bb59517f186558fa51254a6fbe1b4d3d70e021430b50f652f67acbcb734ce1",
       "executable": true,
       "optional": false
     },

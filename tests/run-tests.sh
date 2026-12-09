@@ -5234,6 +5234,109 @@ EOF
     fi
 fi
 
+# 6j2. v-add-exim-limit upgrades legacy antispoof cleanly to DKIM-aligned mode, stays idempotent, supports toggles, and guards custom acl_smtp_dkim
+EXIM_ACL_DIR="$SAND_DIR/exim_antispoof_test"
+mkdir -p "$EXIM_ACL_DIR/bin" "$EXIM_ACL_DIR/hestia/func" "$EXIM_ACL_DIR/hestia/conf" "$EXIM_ACL_DIR/hestia/bin" "$EXIM_ACL_DIR/bak"
+printf "ROOT_USER='admin'\nCONTACT='alerts@example.com'\n" > "$EXIM_ACL_DIR/hestia/conf/hestia.conf"
+printf '# mock main.sh\nlog_event() { :; }\n' > "$EXIM_ACL_DIR/hestia/func/main.sh"
+printf '#!/bin/bash\nexit 0\n' > "$EXIM_ACL_DIR/bin/update-exim4.conf"
+printf '#!/bin/bash\nexit 0\n' > "$EXIM_ACL_DIR/bin/exim4"
+cat > "$EXIM_ACL_DIR/bin/service" << 'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$MOCK_SERVICE_LOG"
+exit 0
+EOF
+chmod +x "$EXIM_ACL_DIR/bin/update-exim4.conf" "$EXIM_ACL_DIR/bin/exim4" "$EXIM_ACL_DIR/bin/service"
+
+cat > "$EXIM_ACL_DIR/exim4.conf.template" << 'EOF'
+acl_smtp_connect = acl_check_spammers
+acl_smtp_mail = acl_check_mail
+acl_smtp_rcpt = acl_check_rcpt
+acl_smtp_data = acl_check_data
+
+begin acl
+acl_check_mail:
+  accept
+acl_check_data:
+  # [hestia-exim-antispoof-start]
+  deny   message        = smtp auth required (forged From header for local domain)
+         !authenticated = *
+         hosts          = !+relay_from_hosts : !+whitelist
+         condition      = ${if forany{${addresses:$h_from:}}{match_domain{${lc:${domain:$item}}}{+local_domains}}{yes}{no}}
+  deny   message        = Access denied - Invalid HELO IP literal (See RFC5321 4.1.1.1)
+         !authenticated = *
+         hosts          = !+relay_from_hosts : !+whitelist
+         condition      = ${if isip{${sg{$sender_helo_name}{\N^\[|\]$\N}{}}}{yes}{no}}
+  # [hestia-exim-antispoof-end]
+
+  # Warn admin about large message before rejecting
+  deny   message        = Message size exceeds the limit of 25MB. Please share large files via Drive.
+         condition      = ${if >{$message_size}{25M}}
+         authenticated  = *
+EOF
+
+printf 'MAX_MESSAGE_SIZE_MB=25\nLIMIT_OUTGOING_ONLY="TRUE"\nBLOCK_HEADER_FROM_SPOOF="TRUE"\nALLOW_DKIM_ALIGNED_LOCAL_FROM="TRUE"\n' > "$EXIM_ACL_DIR/exim-limit.conf"
+
+exim_acl_ok=false
+if PATH="$EXIM_ACL_DIR/bin:$PATH" HESTIA="$EXIM_ACL_DIR/hestia" \
+   EXIM_CONFIG_FILE="$EXIM_ACL_DIR/exim4.conf.template" EXIM_LIMIT_CONF="$EXIM_ACL_DIR/exim-limit.conf" \
+   EXIM_BAK_DIR="$EXIM_ACL_DIR/bak" EXIM_CRON_FILE="$EXIM_ACL_DIR/cron_file" EXIM4_BIN="$EXIM_ACL_DIR/bin/exim4" \
+   MOCK_SERVICE_LOG="$EXIM_ACL_DIR/service.log" \
+   bash "$REPO_ROOT/scripts/exim-limit/v-add-exim-limit" >/dev/null 2>&1 && \
+   grep -q '^acl_smtp_dkim = acl_check_dkim$' "$EXIM_ACL_DIR/exim4.conf.template" && \
+   grep -q '^acl_check_dkim:$' "$EXIM_ACL_DIR/exim4.conf.template" && \
+   grep -q 'acl_m_dkim_passed' "$EXIM_ACL_DIR/exim4.conf.template" && \
+   grep -q 'multiple From headers for local domain' "$EXIM_ACL_DIR/exim4.conf.template" && \
+   [ "$(wc -l < "$EXIM_ACL_DIR/service.log")" -eq 1 ]; then
+    # Second run must be completely idempotent (no additional restart)
+    if PATH="$EXIM_ACL_DIR/bin:$PATH" HESTIA="$EXIM_ACL_DIR/hestia" \
+       EXIM_CONFIG_FILE="$EXIM_ACL_DIR/exim4.conf.template" EXIM_LIMIT_CONF="$EXIM_ACL_DIR/exim-limit.conf" \
+       EXIM_BAK_DIR="$EXIM_ACL_DIR/bak" EXIM_CRON_FILE="$EXIM_ACL_DIR/cron_file" EXIM4_BIN="$EXIM_ACL_DIR/bin/exim4" \
+       MOCK_SERVICE_LOG="$EXIM_ACL_DIR/service.log" \
+       bash "$REPO_ROOT/scripts/exim-limit/v-add-exim-limit" >/dev/null 2>&1 && \
+       [ "$(wc -l < "$EXIM_ACL_DIR/service.log")" -eq 1 ]; then
+        # Disable DKIM alignment -> must drop DKIM opt/acl blocks and keep strict From deny
+        sed -i 's/ALLOW_DKIM_ALIGNED_LOCAL_FROM="TRUE"/ALLOW_DKIM_ALIGNED_LOCAL_FROM="FALSE"/' "$EXIM_ACL_DIR/exim-limit.conf"
+        if PATH="$EXIM_ACL_DIR/bin:$PATH" HESTIA="$EXIM_ACL_DIR/hestia" \
+           EXIM_CONFIG_FILE="$EXIM_ACL_DIR/exim4.conf.template" EXIM_LIMIT_CONF="$EXIM_ACL_DIR/exim-limit.conf" \
+           EXIM_BAK_DIR="$EXIM_ACL_DIR/bak" EXIM_CRON_FILE="$EXIM_ACL_DIR/cron_file" EXIM4_BIN="$EXIM_ACL_DIR/bin/exim4" \
+           MOCK_SERVICE_LOG="$EXIM_ACL_DIR/service.log" \
+           bash "$REPO_ROOT/scripts/exim-limit/v-add-exim-limit" >/dev/null 2>&1 && \
+           ! grep -q 'acl_smtp_dkim' "$EXIM_ACL_DIR/exim4.conf.template" && \
+           ! grep -q 'acl_check_dkim:' "$EXIM_ACL_DIR/exim4.conf.template" && \
+           grep -q 'forged From header for local domain' "$EXIM_ACL_DIR/exim4.conf.template"; then
+            # Disable antispoof completely -> must strip managed antispoof block
+            sed -i 's/BLOCK_HEADER_FROM_SPOOF="TRUE"/BLOCK_HEADER_FROM_SPOOF="FALSE"/' "$EXIM_ACL_DIR/exim-limit.conf"
+            if PATH="$EXIM_ACL_DIR/bin:$PATH" HESTIA="$EXIM_ACL_DIR/hestia" \
+               EXIM_CONFIG_FILE="$EXIM_ACL_DIR/exim4.conf.template" EXIM_LIMIT_CONF="$EXIM_ACL_DIR/exim-limit.conf" \
+               EXIM_BAK_DIR="$EXIM_ACL_DIR/bak" EXIM_CRON_FILE="$EXIM_ACL_DIR/cron_file" EXIM4_BIN="$EXIM_ACL_DIR/bin/exim4" \
+               MOCK_SERVICE_LOG="$EXIM_ACL_DIR/service.log" \
+               bash "$REPO_ROOT/scripts/exim-limit/v-add-exim-limit" >/dev/null 2>&1 && \
+               ! grep -q 'hestia-exim-antispoof-start' "$EXIM_ACL_DIR/exim4.conf.template"; then
+                # Custom unmanaged acl_smtp_dkim must prevent duplicate acl_smtp_dkim injection
+                sed -i 's/BLOCK_HEADER_FROM_SPOOF="FALSE"/BLOCK_HEADER_FROM_SPOOF="TRUE"/' "$EXIM_ACL_DIR/exim-limit.conf"
+                sed -i 's/ALLOW_DKIM_ALIGNED_LOCAL_FROM="FALSE"/ALLOW_DKIM_ALIGNED_LOCAL_FROM="TRUE"/' "$EXIM_ACL_DIR/exim-limit.conf"
+                sed -i 's/^acl_smtp_data = acl_check_data$/acl_smtp_dkim = custom_dkim_acl\nacl_smtp_data = acl_check_data/' "$EXIM_ACL_DIR/exim4.conf.template"
+                if PATH="$EXIM_ACL_DIR/bin:$PATH" HESTIA="$EXIM_ACL_DIR/hestia" \
+                   EXIM_CONFIG_FILE="$EXIM_ACL_DIR/exim4.conf.template" EXIM_LIMIT_CONF="$EXIM_ACL_DIR/exim-limit.conf" \
+                   EXIM_BAK_DIR="$EXIM_ACL_DIR/bak" EXIM_CRON_FILE="$EXIM_ACL_DIR/cron_file" EXIM4_BIN="$EXIM_ACL_DIR/bin/exim4" \
+                   MOCK_SERVICE_LOG="$EXIM_ACL_DIR/service.log" \
+                   bash "$REPO_ROOT/scripts/exim-limit/v-add-exim-limit" >/dev/null 2>&1 && \
+                   [ "$(grep -c '^[[:space:]]*acl_smtp_dkim[[:space:]]*=' "$EXIM_ACL_DIR/exim4.conf.template")" -eq 1 ] && \
+                   grep -q '^acl_smtp_dkim = custom_dkim_acl$' "$EXIM_ACL_DIR/exim4.conf.template" && \
+                   ! grep -q 'acl_check_dkim:' "$EXIM_ACL_DIR/exim4.conf.template"; then
+                    exim_acl_ok=true
+                fi
+            fi
+        fi
+    fi
+fi
+if [ "$exim_acl_ok" = true ]; then
+    pass "v-add-exim-limit upgrades to DKIM-aligned antispoof cleanly, stays idempotent, respects toggles, and avoids duplicate acl_smtp_dkim"
+else
+    fail "v-add-exim-limit DKIM-aligned antispoof / toggle / custom-acl_smtp_dkim check failed"
+fi
+
 # 6k. v-optimize-fail2ban & v-harden-server --unban exact IP token match (no '--', no substring match)
 F2B_UNBAN_DIR="$SAND_DIR/f2b_unban_test"
 mkdir -p "$F2B_UNBAN_DIR/bin"
