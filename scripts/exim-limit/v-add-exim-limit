@@ -248,7 +248,7 @@ EOF
          !authenticated = *
          hosts          = !+relay_from_hosts : !+whitelist
          condition      = ${if forany{${addresses:$h_from:}}{match_domain{${lc:${domain:$item}}}{+local_domains}}{yes}{no}}
-         condition      = ${if match{${sg{${sg{$rh_from:}{\N\r?\n[ \t]+\N}{ }}}{\N\r?\n\z\N}{}}}{\N\n\N}{yes}{no}}
+         condition      = ${if match{$message_headers_raw}{\N(?ims)^from[ \t]*:.*^from[ \t]*:\N}{yes}{no}}
 
   # Deny unauthenticated external senders spoofing local domains in the From: header unless strictly DKIM-aligned (d=<From-domain> passes)
   deny   message        = smtp auth required (forged From header for local domain)
