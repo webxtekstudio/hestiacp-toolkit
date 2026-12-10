@@ -8,6 +8,7 @@
 #   bash install.sh --setup-crons             - install all scripts + create/update cron entries
 #   bash install.sh --setup-crons --crowdsec  - install all + crons + CrowdSec IPS
 #   bash install.sh --all                     - install everything (all scripts + crons + CrowdSec)
+#   bash install.sh --dovecot-imap-limit [N]  - standalone: set Dovecot IMAP mail_max_userip_connections (default: 30)
 #   bash install.sh --fail2ban                - standalone: install & apply Fail2Ban email optimizer
 #   bash install.sh --mail-forward-policy     - standalone: install & apply Mail Forward Policy
 #   bash install.sh --harden                  - standalone: install & apply Server Hardening (Pillars 1-5)
@@ -33,6 +34,7 @@ HESTIAWEB_CRONTAB="/var/spool/cron/crontabs/hestiaweb"
 LOCK_DIR_OVERRIDE=""
 INTERACTIVE_WIZARD_OVERRIDE=false
 HESTIA_CONF="$HESTIA/conf/hestia.conf"
+DOVECOT_CONF_DIR="/etc/dovecot/conf.d"
 
 # Test-only sandbox path overrides: strictly ignored under privileged (root) execution.
 if [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${HESTIA_INSTALL_ALLOW_NONROOT:-0}" = "1" ]; then
@@ -44,6 +46,7 @@ if [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${HESTIA_INSTALL_ALLOW_NONROOT:-0}" = "1"
     BAK_DIR="${HESTIA_TOOLS_BACKUP_DIR:-$BAK_DIR}"
     HESTIAWEB_CRONTAB="${HESTIA_CRONTAB_FILE:-$HESTIAWEB_CRONTAB}"
     LOCK_DIR_OVERRIDE="${HESTIA_TOOLS_LOCK_DIR:-}"
+    DOVECOT_CONF_DIR="${HESTIA_TOOLS_DOVECOT_CONF_DIR:-$DOVECOT_CONF_DIR}"
     [ "${HESTIA_INSTALL_FORCE_WIZARD:-0}" = "1" ] && INTERACTIVE_WIZARD_OVERRIDE=true
 fi
 
@@ -55,6 +58,8 @@ WANT_FAIL2BAN_ONLY=false
 WANT_HARDEN_ONLY=false
 WANT_MFP_ONLY=false
 CROWDSEC_WIZARD_ONLY=false
+DOVECOT_IMAP_LIMIT=""
+DOVECOT_LIMIT_ONLY=false
 RUN_ONLY_MODULE=""
 RUN_ONLY_ARGS=()
 INSTALL_ERRORS=0
@@ -64,72 +69,174 @@ print_usage() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "Full installation options (combinable):"
-    echo "  --setup-crons             Create/update /etc/cron.d/hestiacp-custom schedules"
-    echo "  --setup-crons --crowdsec  Install all modules + crons + CrowdSec IPS (Pillar 6)"
-    echo "  --all                     Install everything: all modules + crons + CrowdSec IPS"
-    echo "  --allow-untested-hestia   Allow core patches to run on a HestiaCP version other than the pinned release"
-    echo "  --apt-hook                Internal APT post-invoke mode (holds core patches cleanly on version mismatch)"
+    echo "  --setup-crons               Create/update /etc/cron.d/hestiacp-custom schedules"
+    echo "  --setup-crons --crowdsec    Install all modules + crons + CrowdSec IPS (Pillar 6)"
+    echo "  --all                       Install everything: all modules + crons + CrowdSec IPS"
+    echo "  --dovecot-imap-limit [N]    Set Dovecot IMAP mail_max_userip_connections (default: 30, range: 10-100)"
+    echo "  --allow-untested-hestia     Allow core patches to run on a HestiaCP version other than the pinned release"
+    echo "  --apt-hook                  Internal APT post-invoke mode (holds core patches cleanly on version mismatch)"
     echo ""
     echo "Standalone single-module shortcuts:"
-    echo "  --fail2ban                Install and apply only the Fail2Ban email optimizer"
-    echo "  --mail-forward-policy     Install and apply only the Mail Forward Policy"
-    echo "  --harden                  Install and apply only Server Hardening (Pillars 1-5)"
-    echo "  --crowdsec                Install and apply only Server Hardening + CrowdSec (All 6 Pillars)"
+    echo "  --fail2ban                  Install and apply only the Fail2Ban email optimizer"
+    echo "  --mail-forward-policy       Install and apply only the Mail Forward Policy"
+    echo "  --harden                    Install and apply only Server Hardening (Pillars 1-5)"
+    echo "  --crowdsec                  Install and apply only Server Hardening + CrowdSec (All 6 Pillars)"
     echo ""
-    echo "Without flags:              Install all modules + interactive setup wizard"
+    echo "Without flags:                Install all modules + interactive setup wizard"
 }
 
 # ---------------------------------------------------------------------------
 # 1. Parse & validate CLI arguments FIRST (no root or lock side effects yet)
 # ---------------------------------------------------------------------------
-for arg in "$@"; do
-    case "$arg" in
-        --setup-crons)             SETUP_CRONS=true ;;
-        --crowdsec)                SETUP_CROWDSEC=true ;;
-        --all)                     FULL_INSTALL_ALL=true; SETUP_CRONS=true; SETUP_CROWDSEC=true ;;
-        --fail2ban)                WANT_FAIL2BAN_ONLY=true ;;
-        --mail-forward-policy)     WANT_MFP_ONLY=true ;;
-        --harden)                  WANT_HARDEN_ONLY=true ;;
-        --allow-untested-hestia)   export ALLOW_UNTESTED_HESTIA=1 ;;
-        --apt-hook)                export HESTIA_APT_HOOK=1 ;;
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --setup-crons)             SETUP_CRONS=true; shift ;;
+        --crowdsec)                SETUP_CROWDSEC=true; shift ;;
+        --all)                     FULL_INSTALL_ALL=true; SETUP_CRONS=true; SETUP_CROWDSEC=true; shift ;;
+        --fail2ban)                WANT_FAIL2BAN_ONLY=true; shift ;;
+        --mail-forward-policy)     WANT_MFP_ONLY=true; shift ;;
+        --harden)                  WANT_HARDEN_ONLY=true; shift ;;
+        --dovecot-imap-limit=*)
+            DOVECOT_IMAP_LIMIT="${1#*=}"
+            if [ -z "$DOVECOT_IMAP_LIMIT" ]; then
+                echo "ERROR: --dovecot-imap-limit= requires a numeric value (10-100)." >&2
+                exit 1
+            fi
+            shift
+            ;;
+        --dovecot-imap-limit)
+            if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
+                DOVECOT_IMAP_LIMIT="$2"
+                shift 2
+            else
+                DOVECOT_IMAP_LIMIT="30"
+                shift
+            fi
+            ;;
+        --allow-untested-hestia)   export ALLOW_UNTESTED_HESTIA=1; shift ;;
+        --apt-hook)                export HESTIA_APT_HOOK=1; shift ;;
         --help|-h)
             print_usage
             exit 0
             ;;
         *)
-            echo "ERROR: Unknown option: $arg" >&2
+            echo "ERROR: Unknown option: $1" >&2
             echo "Run '$0 --help' for usage." >&2
             exit 1
             ;;
     esac
 done
 
+if [ -n "$DOVECOT_IMAP_LIMIT" ]; then
+    if ! [[ "$DOVECOT_IMAP_LIMIT" =~ ^[0-9]+$ ]] || [ "$DOVECOT_IMAP_LIMIT" -lt 10 ] || [ "$DOVECOT_IMAP_LIMIT" -gt 100 ]; then
+        echo "ERROR: --dovecot-imap-limit must be an integer between 10 and 100 (got: $DOVECOT_IMAP_LIMIT)." >&2
+        exit 1
+    fi
+fi
+
 # Resolve standalone vs full-install flag combinations without silent drops
 if [ "$WANT_FAIL2BAN_ONLY" = true ]; then
-    if [ "$WANT_MFP_ONLY" = true ] || [ "$WANT_HARDEN_ONLY" = true ] || [ "$SETUP_CROWDSEC" = true ] || [ "$SETUP_CRONS" = true ] || [ "$FULL_INSTALL_ALL" = true ]; then
+    if [ "$WANT_MFP_ONLY" = true ] || [ "$WANT_HARDEN_ONLY" = true ] || [ "$SETUP_CROWDSEC" = true ] || [ "$SETUP_CRONS" = true ] || [ "$FULL_INSTALL_ALL" = true ] || [ -n "$DOVECOT_IMAP_LIMIT" ]; then
         echo "ERROR: --fail2ban is a standalone module shortcut and cannot be combined with other flags." >&2
         exit 1
     fi
     RUN_ONLY_MODULE="fail2ban-optimize"
     RUN_ONLY_ARGS=("--force")
 elif [ "$WANT_MFP_ONLY" = true ]; then
-    if [ "$WANT_HARDEN_ONLY" = true ] || [ "$SETUP_CROWDSEC" = true ] || [ "$SETUP_CRONS" = true ] || [ "$FULL_INSTALL_ALL" = true ]; then
+    if [ "$WANT_HARDEN_ONLY" = true ] || [ "$SETUP_CROWDSEC" = true ] || [ "$SETUP_CRONS" = true ] || [ "$FULL_INSTALL_ALL" = true ] || [ -n "$DOVECOT_IMAP_LIMIT" ]; then
         echo "ERROR: --mail-forward-policy is a standalone module shortcut and cannot be combined with other flags." >&2
         exit 1
     fi
     RUN_ONLY_MODULE="mail-forward-policy"
 elif [ "$WANT_HARDEN_ONLY" = true ]; then
-    if [ "$SETUP_CRONS" = true ] || [ "$FULL_INSTALL_ALL" = true ]; then
+    if [ "$SETUP_CRONS" = true ] || [ "$FULL_INSTALL_ALL" = true ] || [ -n "$DOVECOT_IMAP_LIMIT" ]; then
         echo "ERROR: --harden is a standalone module shortcut; omit --harden to install all modules." >&2
         exit 1
     fi
     RUN_ONLY_MODULE="server-hardening"
     [ "$SETUP_CROWDSEC" = true ] && RUN_ONLY_ARGS=("--crowdsec")
-elif [ "$SETUP_CROWDSEC" = true ] && [ "$SETUP_CRONS" = false ] && [ "$FULL_INSTALL_ALL" = false ]; then
+elif [ "$SETUP_CROWDSEC" = true ] && [ "$SETUP_CRONS" = false ] && [ "$FULL_INSTALL_ALL" = false ] && [ -z "$DOVECOT_IMAP_LIMIT" ]; then
     # Standalone 'bash install.sh --crowdsec' installs only Server Hardening (All 6 Pillars)
     RUN_ONLY_MODULE="server-hardening"
     RUN_ONLY_ARGS=("--crowdsec")
+elif [ -n "$DOVECOT_IMAP_LIMIT" ] && [ "$SETUP_CRONS" = false ] && [ "$SETUP_CROWDSEC" = false ] && [ "$FULL_INSTALL_ALL" = false ] && [ "${HESTIA_APT_HOOK:-0}" != "1" ]; then
+    DOVECOT_LIMIT_ONLY=true
 fi
+
+apply_dovecot_imap_limit() {
+    local limit="$1"
+    local target_file="$DOVECOT_CONF_DIR/99-hestiacp-imap-limits.conf"
+    local tmp_conf="" backup_conf="" had_prev=false
+
+    if [ -L "$DOVECOT_CONF_DIR" ] || [ ! -d "$DOVECOT_CONF_DIR" ]; then
+        echo "  -> [INFO] Dovecot config directory not found ($DOVECOT_CONF_DIR) - skipping IMAP limit tuning."
+        return 0
+    fi
+    if [ -L "$target_file" ]; then
+        echo "ERROR: Refusing symlinked Dovecot drop-in: $target_file" >&2
+        return 1
+    fi
+
+    tmp_conf="$(mktemp "$DOVECOT_CONF_DIR/.99-hestiacp-imap-limits.XXXXXX")" || {
+        echo "ERROR: Failed to create temporary Dovecot drop-in in $DOVECOT_CONF_DIR" >&2
+        return 1
+    }
+
+    if ! cat > "$tmp_conf" << EOF
+# Managed by hestiacp-toolkit (install.sh --dovecot-imap-limit $limit)
+# Prevents false lockouts for multi-device NAT IMAP clients (Apple Mail/Outlook/Thunderbird)
+protocol imap {
+  mail_max_userip_connections = $limit
+}
+EOF
+    then
+        rm -f -- "$tmp_conf"
+        echo "ERROR: Failed to write Dovecot IMAP limit drop-in." >&2
+        return 1
+    fi
+
+    chmod 0644 "$tmp_conf" 2>/dev/null || true
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        chown root:root "$tmp_conf" 2>/dev/null || true
+    fi
+
+    if [ -f "$target_file" ]; then
+        had_prev=true
+        backup_conf="$(mktemp "$DOVECOT_CONF_DIR/.99-hestiacp-imap-limits.bak.XXXXXX" 2>/dev/null || true)"
+        if [ -n "$backup_conf" ]; then
+            cp -p -- "$target_file" "$backup_conf" 2>/dev/null || { rm -f -- "$backup_conf"; backup_conf=""; }
+        fi
+    fi
+
+    if ! mv -f -- "$tmp_conf" "$target_file"; then
+        rm -f -- "$tmp_conf" "$backup_conf"
+        echo "ERROR: Failed to install $target_file" >&2
+        return 1
+    fi
+
+    if command -v doveconf >/dev/null 2>&1; then
+        if ! doveconf -n >/dev/null 2>&1; then
+            echo "ERROR: doveconf -n validation failed after writing $target_file; rolling back." >&2
+            if [ "$had_prev" = true ] && [ -n "$backup_conf" ] && [ -f "$backup_conf" ]; then
+                mv -f -- "$backup_conf" "$target_file" || true
+            else
+                rm -f -- "$target_file"
+            fi
+            return 1
+        fi
+    fi
+    [ -n "$backup_conf" ] && rm -f -- "$backup_conf"
+
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dovecot 2>/dev/null; then
+        if ! systemctl reload dovecot; then
+            echo "ERROR: Failed to reload dovecot after writing $target_file" >&2
+            return 1
+        fi
+    fi
+
+    echo "  -> [OK] Set Dovecot IMAP mail_max_userip_connections=$limit in $target_file"
+    return 0
+}
 
 # ---------------------------------------------------------------------------
 # 2. Enforce root execution BEFORE acquiring system locks
@@ -213,7 +320,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. HestiaCP version gate for core file patches
 # ---------------------------------------------------------------------------
-if [ -z "$RUN_ONLY_MODULE" ] && [ -f "$SRC_DIR/scripts/lib/version-gate.sh" ]; then
+if [ -z "$RUN_ONLY_MODULE" ] && [ "$DOVECOT_LIMIT_ONLY" != true ] && [ -f "$SRC_DIR/scripts/lib/version-gate.sh" ]; then
     # shellcheck source=scripts/lib/version-gate.sh
     source "$SRC_DIR/scripts/lib/version-gate.sh"
     if [ "${HESTIA_APT_HOOK:-0}" = "1" ]; then
@@ -224,7 +331,7 @@ if [ -z "$RUN_ONLY_MODULE" ] && [ -f "$SRC_DIR/scripts/lib/version-gate.sh" ]; t
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Single-module shortcuts
+# 5. Single-module & standalone option shortcuts
 # ---------------------------------------------------------------------------
 if [ -n "$RUN_ONLY_MODULE" ]; then
     module_install="$MODULES_DIR/$RUN_ONLY_MODULE/install.sh"
@@ -240,6 +347,12 @@ if [ -n "$RUN_ONLY_MODULE" ]; then
         exit 0
     fi
     exit "$mod_rc"
+fi
+
+if [ "$DOVECOT_LIMIT_ONLY" = true ]; then
+    echo "Applying Dovecot IMAP concurrency tuning..."
+    apply_dovecot_imap_limit "$DOVECOT_IMAP_LIMIT"
+    exit $?
 fi
 
 # ---------------------------------------------------------------------------
@@ -747,6 +860,14 @@ if [ "$CROWDSEC_WIZARD_ONLY" = true ] && [ -x "$DEST_DIR/v-harden-server" ]; the
     rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "  -> [WARN] CrowdSec setup had issues (exit code $rc)"
+        INSTALL_ERRORS=$((INSTALL_ERRORS + 1))
+    fi
+fi
+
+if [ -n "$DOVECOT_IMAP_LIMIT" ]; then
+    echo ""
+    echo "--- Applying Dovecot IMAP Concurrency Limit ---"
+    if ! apply_dovecot_imap_limit "$DOVECOT_IMAP_LIMIT"; then
         INSTALL_ERRORS=$((INSTALL_ERRORS + 1))
     fi
 fi

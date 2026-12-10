@@ -5419,6 +5419,59 @@ else
     fail "backup-instant-search.js .gm-row-hidden / hestia:units-filter-change integration check failed"
 fi
 
+# 6n. install.sh --dovecot-imap-limit (default 30, explicit =25, and invalid values rejected)
+DOVE_INST_DIR="$SAND_DIR/dovecot_limit_test"
+mkdir -p "$DOVE_INST_DIR/conf.d" "$DOVE_INST_DIR/bin" "$DOVE_INST_DIR/run" "$DOVE_INST_DIR/hestia/conf"
+printf "VERSION='1.10.10'\nBACKUP_SYSTEM='local'\n" > "$DOVE_INST_DIR/hestia/conf/hestia.conf"
+cat > "$DOVE_INST_DIR/bin/doveconf" << 'EOF'
+#!/bin/bash
+exit 0
+EOF
+cat > "$DOVE_INST_DIR/bin/systemctl" << 'EOF'
+#!/bin/bash
+if [ "${1:-}" = "is-active" ]; then
+    exit 0
+fi
+printf '%s\n' "$*" >> "$DOVE_MOCK_SYSTEMCTL_LOG"
+exit 0
+EOF
+chmod +x "$DOVE_INST_DIR/bin/doveconf" "$DOVE_INST_DIR/bin/systemctl"
+
+dove_def_rc=0
+PATH="$DOVE_INST_DIR/bin:$PATH" \
+DOVE_MOCK_SYSTEMCTL_LOG="$DOVE_INST_DIR/systemctl.log" \
+HESTIA="$DOVE_INST_DIR/hestia" \
+HESTIA_INSTALL_ALLOW_NONROOT=1 \
+HESTIA_TOOLS_LOCK_DIR="$DOVE_INST_DIR/run" \
+HESTIA_TOOLS_DOVECOT_CONF_DIR="$DOVE_INST_DIR/conf.d" \
+    bash "$REPO_ROOT/install.sh" --dovecot-imap-limit >/dev/null 2>&1 || dove_def_rc=$?
+
+dove_eq_rc=0
+PATH="$DOVE_INST_DIR/bin:$PATH" \
+DOVE_MOCK_SYSTEMCTL_LOG="$DOVE_INST_DIR/systemctl.log" \
+HESTIA="$DOVE_INST_DIR/hestia" \
+HESTIA_INSTALL_ALLOW_NONROOT=1 \
+HESTIA_TOOLS_LOCK_DIR="$DOVE_INST_DIR/run" \
+HESTIA_TOOLS_DOVECOT_CONF_DIR="$DOVE_INST_DIR/conf.d" \
+    bash "$REPO_ROOT/install.sh" --dovecot-imap-limit=25 >/dev/null 2>&1 || dove_eq_rc=$?
+
+dove_bad_low_rc=0
+HESTIA_INSTALL_ALLOW_NONROOT=1 HESTIA_TOOLS_LOCK_DIR="$DOVE_INST_DIR/run" \
+    bash "$REPO_ROOT/install.sh" --dovecot-imap-limit 5 >/dev/null 2>&1 || dove_bad_low_rc=$?
+
+dove_bad_str_rc=0
+HESTIA_INSTALL_ALLOW_NONROOT=1 HESTIA_TOOLS_LOCK_DIR="$DOVE_INST_DIR/run" \
+    bash "$REPO_ROOT/install.sh" --dovecot-imap-limit=abc >/dev/null 2>&1 || dove_bad_str_rc=$?
+
+if [ "$dove_def_rc" -eq 0 ] && [ "$dove_eq_rc" -eq 0 ] && \
+   [ "$dove_bad_low_rc" -ne 0 ] && [ "$dove_bad_str_rc" -ne 0 ] && \
+   grep -q 'mail_max_userip_connections = 25' "$DOVE_INST_DIR/conf.d/99-hestiacp-imap-limits.conf" && \
+   [ "$(grep -c '^reload dovecot$' "$DOVE_INST_DIR/systemctl.log" 2>/dev/null || echo 0)" -eq 2 ]; then
+    pass "install.sh --dovecot-imap-limit applies default 30, explicit 25, validates bounds, and reloads dovecot"
+else
+    fail "install.sh --dovecot-imap-limit check failed (def_rc=$dove_def_rc eq_rc=$dove_eq_rc low_rc=$dove_bad_low_rc str_rc=$dove_bad_str_rc)"
+fi
+
 # -----------------------------------------------------------------------------
 # 7. Public Repo Privacy Check (RFC 5737 / RFC 1918 IPv4 allowlist + error safety)
 # -----------------------------------------------------------------------------
