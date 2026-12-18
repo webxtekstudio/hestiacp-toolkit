@@ -32,7 +32,7 @@
   <text x="92" y="62" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="13" font-weight="bold" fill="#54ff8a" letter-spacing="1.2">HESTIACP-TOOLKIT // ARCHITECTURE &amp; MCP ECOSYSTEM</text>
 
   <circle cx="866" cy="57" r="4" fill="#54ff8a"/>
-  <text x="1150" y="61" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="bold" fill="#95a89a" text-anchor="end" letter-spacing="1.2">HESTIACP 1.10.10 · UPGRADE-SAFE</text>
+  <text x="1150" y="61" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="bold" fill="#95a89a" text-anchor="end" letter-spacing="1.2">HESTIACP 1.10.11 · UPGRADE-SAFE</text>
 
   <!-- Column 1: Entry & Control -->
   <rect x="50" y="104" width="260" height="452" rx="5" fill="#070c08" stroke="#18421b" stroke-width="1.25"/>
@@ -54,7 +54,7 @@
 
   <rect x="64" y="424" width="232" height="116" rx="4" fill="#0b130d" stroke="#6b5617" stroke-width="1.25"/>
   <text x="78" y="448" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#f2f7f3">Core Patch Version Gate</text>
-  <text x="78" y="469" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#95a89a">version-gate.sh (pin 1.10.10)</text>
+  <text x="78" y="469" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#95a89a">version-gate.sh (pin 1.10.11)</text>
   <text x="78" y="487" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#95a89a">Fails closed on untested panel</text>
   <rect x="78" y="505" width="164" height="22" rx="3" fill="#191407" stroke="#6b5617" stroke-width="1"/>
   <text x="88" y="520" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="10.5" font-weight="bold" fill="#ffd24a">HOLD GUARD + ALERT</text>
@@ -92,7 +92,7 @@
   <text x="864" y="129" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="bold" fill="#54ff8a" letter-spacing="1.1">03 // HESTIACP &amp; LINUX HOST</text>
 
   <rect x="864" y="144" width="272" height="122" rx="4" fill="#0b130d" stroke="#245c31" stroke-width="1.25"/>
-  <text x="878" y="168" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#f2f7f3">HestiaCP 1.10.10 Core</text>
+  <text x="878" y="168" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#f2f7f3">HestiaCP 1.10.11 Core</text>
   <text x="878" y="189" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#95a89a">Native v-* scripts &amp; backup.conf</text>
   <text x="878" y="207" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#95a89a">APT Post-Invoke hook + 0700 vault</text>
   <rect x="878" y="227" width="184" height="24" rx="3" fill="#0b180f" stroke="#245c31" stroke-width="1"/>

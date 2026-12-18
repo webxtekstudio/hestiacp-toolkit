@@ -2,6 +2,13 @@
 
 All notable changes to `hestiacp-toolkit` are documented in this file.
 
+## [1.2.1] - 2026-12-18
+
+### Changed
+- Verified and pinned core file patches to **HestiaCP `1.10.11`** (`scripts/lib/version-gate.sh`, docs, SVGs, and `AI/knowledge/` manuals covering `528` core binaries including `v-list-sys-inventory`, `v-list-sys-mail-queue`, PHP-FPM OPcache/pool isolation, and Exim RFC 3834 updates).
+- `backup-core-patches`: adapted `patch_restic_backup_exclusions` to match `1.10.11`'s `if ! "$BIN/v-backup-user-config" "$user"` block, preserved `1.10.11`'s `update_user_restic_snapshot_count` call in `v-delete-user-backup-restic`, skipped redundant mutations where `1.10.11` ships native Restic `--no-lock`, `/delete/backup/incremental/`, and fd-pinned staging, and synced `list_backup_incremental.php` + `hestia-restic-inc-ctrl-v6` with `1.10.11` markup and `is_string()` guards.
+- `install.sh`: moved default `server-hardening-heal` cron schedule from `04:50` to `07:15` (`15 7 * * *`) so post-update self-healing always runs after HestiaCP `1.10.11`'s randomized `01:00..06:55` auto-update window.
+
 ## [1.2.0] - 2026-12-07
 
 ### Added

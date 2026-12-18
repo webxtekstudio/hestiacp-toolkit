@@ -144,7 +144,7 @@
   <text x="463" y="574" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="10.5" font-weight="bold" fill="#5cf6ff" text-anchor="middle">0700 ROLLBACK VAULT</text>
 
   <rect x="616" y="556" width="242" height="28" rx="3" fill="#191407" stroke="#6b5617" stroke-width="1"/>
-  <text x="737" y="574" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="10.5" font-weight="bold" fill="#ffd24a" text-anchor="middle">CORE PINNED TO 1.10.10</text>
+  <text x="737" y="574" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="10.5" font-weight="bold" fill="#ffd24a" text-anchor="middle">CORE PINNED TO 1.10.11</text>
 
   <rect x="890" y="556" width="242" height="28" rx="3" fill="#1c090e" stroke="#6b1d2e" stroke-width="1"/>
   <text x="1011" y="574" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="10.5" font-weight="bold" fill="#ff5c7a" text-anchor="middle">UNTESTED PANEL -&gt; HOLD + ALERT</text>

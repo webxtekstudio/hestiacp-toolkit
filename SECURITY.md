@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-`hestiacp-toolkit` (`1.1.x`) targets **HestiaCP `1.10.10`** on **Debian 12 / 13** and **Ubuntu 22.04 / 24.04 / 26.04** LTS hosts.
+`hestiacp-toolkit` (`1.1.x`) targets **HestiaCP `1.10.11`** on **Debian 12 / 13** and **Ubuntu 22.04 / 24.04 / 26.04** LTS hosts.
 
 | Version | Target HestiaCP | Security Support |
 | --- | --- | --- |
-| `1.1.x` | `1.10.10` | Supported |
-| `1.0.x` | `1.10.10` | Security fixes backported via `1.1.x` |
+| `1.1.x` | `1.10.11` | Supported |
+| `1.0.x` | `1.10.11` | Security fixes backported via `1.1.x` |
 
 ## Security Design Principles
 

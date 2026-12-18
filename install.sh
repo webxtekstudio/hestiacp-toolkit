@@ -782,7 +782,7 @@ CRONHEADER
             "root /usr/local/hestia/bin/v-security-audit --system --backend --quiet --email >> /var/log/hestia/security-audit/weekly.log 2>&1" || cron_write_ok=false
 
         add_cron_entry "server-hardening-heal" \
-            "50 4 * * *" \
+            "15 7 * * *" \
             "root /usr/local/hestia/bin/v-harden-server --cron-heal >> /var/log/hestia/server-hardening.log 2>&1" || cron_write_ok=false
 
         if [ -f "$HESTIA/conf/restic.conf" ] && grep -q "^BACKUP_INCREMENTAL='yes'" "$HESTIA_CONF" 2>/dev/null; then

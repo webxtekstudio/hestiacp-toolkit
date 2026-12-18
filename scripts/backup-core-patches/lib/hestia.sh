@@ -652,14 +652,15 @@ PHP_EOF
     chown root:root "$dl_dir" "$dl_index" 2>/dev/null || true
     chmod 0644 "$dl_index" 2>/dev/null || true
 
-    cat > "$del_index" << 'DEL_PHP_EOF'
+    if [ ! -f "$del_index" ] || ! grep -q "v-delete-user-backup-restic" "$del_index" 2>/dev/null; then
+        cat > "$del_index" << 'DEL_PHP_EOF'
 <?php
 use function Hestiacp\quoteshellarg\quoteshellarg;
 
 ob_start();
 include $_SERVER["DOCUMENT_ROOT"] . "/inc/main.php";
 
-if ($_SESSION["userContext"] === "admin" && !empty($_GET["user"])) {
+if ($_SESSION["userContext"] === "admin" && !empty($_GET["user"]) && is_string($_GET["user"])) {
 	$user = quoteshellarg($_GET["user"]);
 }
 
@@ -671,7 +672,7 @@ if ($read_only === true) {
 	exit();
 }
 
-if (!empty($_GET["snapshot"])) {
+if (!empty($_GET["snapshot"]) && is_string($_GET["snapshot"])) {
 	$v_snapshot = quoteshellarg($_GET["snapshot"]);
 	exec(
 		HESTIA_CMD . "v-delete-user-backup-restic " . $user . " " . $v_snapshot,
@@ -682,11 +683,18 @@ if (!empty($_GET["snapshot"])) {
 	unset($output);
 }
 
+$back = $_SESSION["back"] ?? "";
+if (!empty($back) && is_string($back)) {
+	header("Location: " . $back);
+	exit();
+}
+
 header("Location: /list/backup/incremental/");
 exit();
 DEL_PHP_EOF
-    chown root:root "$del_dir" "$del_index" 2>/dev/null || true
-    chmod 0644 "$del_index" 2>/dev/null || true
+        chown root:root "$del_dir" "$del_index" 2>/dev/null || true
+        chmod 0644 "$del_index" 2>/dev/null || true
+    fi
 
     if [ -f "$js_src" ]; then
         mkdir -p "$js_dst_dir"
@@ -868,18 +876,27 @@ DEL_PHP_EOF
 
     # Search filtering, cache refresh toggle & back URL in web/list/backup/incremental/index.php
     local inc_ctrl="$HESTIA/web/list/backup/incremental/index.php"
-    if [ -f "$inc_ctrl" ] && ! grep -q 'hestia-restic-inc-ctrl-v5' "$inc_ctrl" 2>/dev/null; then
+    if [ -f "$inc_ctrl" ] && ! grep -q 'hestia-restic-inc-ctrl-v6' "$inc_ctrl" 2>/dev/null; then
         if ! grep -qE 'U_BACKUPS_INCREMENTAL|hestia-restic-inc-ctrl-v' "$inc_ctrl" 2>/dev/null || [ ! -f "${inc_ctrl}.original" ]; then
             cp -f "$inc_ctrl" "${inc_ctrl}.original" 2>/dev/null || true
         fi
         cat > "$inc_ctrl" << 'INC_CTRL_EOF'
 <?php
-// hestia-restic-inc-ctrl-v5
+// hestia-restic-inc-ctrl-v6
 use function Hestiacp\quoteshellarg\quoteshellarg;
 $TAB = "BACKUP";
 
 // Main include
 include $_SERVER["DOCUMENT_ROOT"] . "/inc/main.php";
+
+foreach (["snapshot", "browse", "folder", "q", "refresh"] as $param) {
+	if (isset($_GET[$param]) && !is_string($_GET[$param])) {
+		$_GET[$param] = "";
+	}
+}
+if (isset($_POST["q"]) && !is_string($_POST["q"])) {
+	$_POST["q"] = "";
+}
 
 function getTransByType($type) {
 	switch ($type) {
@@ -927,12 +944,12 @@ if (empty($_GET["snapshot"])) {
 } else {
 	if (empty($_GET["browse"])) {
 		$raw_snapshot = trim((string) ($_GET["snapshot"] ?? ""));
-if (preg_match('/^(?:latest|[a-fA-F0-9]{8,64})$/', $raw_snapshot) !== 1) {
-	header("Location: /list/backup/incremental/");
-	exit();
-}
+		if (preg_match('/^(?:latest|[a-fA-F0-9]{8,64})$/', $raw_snapshot) !== 1) {
+			header("Location: /list/backup/incremental/");
+			exit();
+		}
 
-$snapshot = quoteshellarg($raw_snapshot);
+		$snapshot = quoteshellarg($raw_snapshot);
 		exec(HESTIA_CMD . "v-list-user-backup-restic $user $snapshot json", $output, $return_var);
 		$data = json_decode(implode("", $output), true);
 		render_page($user, $TAB, "list_backup_detail_incremental");
@@ -946,30 +963,37 @@ $snapshot = quoteshellarg($raw_snapshot);
 		}
 		$folder = quoteshellarg($_GET["folder"]);
 		$raw_snapshot = trim((string) ($_GET["snapshot"] ?? ""));
-if (preg_match('/^(?:latest|[a-fA-F0-9]{8,64})$/', $raw_snapshot) !== 1) {
-	header("Location: /list/backup/incremental/");
-	exit();
-}
+		if (preg_match('/^(?:latest|[a-fA-F0-9]{8,64})$/', $raw_snapshot) !== 1) {
+			header("Location: /list/backup/incremental/");
+			exit();
+		}
 
-$snapshot = quoteshellarg($raw_snapshot);
+		$snapshot = quoteshellarg($raw_snapshot);
 		exec(HESTIA_CMD . "v-list-user-files-restic $user $snapshot $folder", $output, $return_var);
-		$info = (isset($output[0]) && is_string($output[0])) ? (json_decode($output[0], true) ?: []) : [];
-		unset($output[0]);
 		$files = [];
-		$q = $_GET["q"] ?? "";
-		foreach ($output as $key => $value) {
-			$item = json_decode($value, true);
-			if ($q !== "" && $key !== 1 && ($item["path"] ?? "") !== $_GET["folder"]) {
-				$haystack = implode(" ", [
-					$item["name"] ?? "",
-					$item["type"] ?? "",
-					$item["ctime"] ?? "",
-				]);
-				if (stripos($haystack, $q) === false) {
+		if ($return_var === 0) {
+			$info = (isset($output[0]) && is_string($output[0])) ? (json_decode($output[0], true) ?: []) : [];
+			unset($output[0]);
+			$q = $_GET["q"] ?? "";
+			foreach ($output as $key => $value) {
+				$item = json_decode($value, true);
+				if (!is_array($item)) {
 					continue;
 				}
+				if ($q !== "" && $key !== 1 && ($item["path"] ?? "") !== $_GET["folder"]) {
+					$haystack = implode(" ", [
+						$item["name"] ?? "",
+						$item["type"] ?? "",
+						$item["ctime"] ?? "",
+					]);
+					if (stripos($haystack, $q) === false) {
+						continue;
+					}
+				}
+				$files[] = $item;
 			}
-			$files[] = $item;
+		} else {
+			check_return_code($return_var, $output);
 		}
 		render_page($user, $TAB, "list_files_incremental");
 	}
@@ -979,7 +1003,7 @@ $snapshot = quoteshellarg($raw_snapshot);
 $_SESSION["back"] = $_SERVER["REQUEST_URI"];
 INC_CTRL_EOF
         chmod 0644 "$inc_ctrl" 2>/dev/null || true
-        _log "[$(date)] : Patched web/list/backup/incremental/index.php (search filtering + refresh bypass + empty array guard)"
+        _log "[$(date)] : Patched web/list/backup/incremental/index.php (search filtering + refresh bypass + 1.10.11 guards)"
     fi
 
     # Top menu 2nd line ('Snapshots: X') in panel.php + U_BACKUPS_INCREMENTAL in v-list-user & syshealth.sh
@@ -1180,9 +1204,9 @@ patch_restic_read_and_delete() {
     local patch_tmp_root="/run"
     [ -d "$patch_tmp_root" ] && [ -w "$patch_tmp_root" ] || patch_tmp_root="${TMPDIR:-/tmp}"
 
-    # 1. v-list-user-backup-restic (--no-lock + tmpdir cleanup on failure)
+    # 1. v-list-user-backup-restic (--no-lock + tmpdir cleanup on failure; native in HestiaCP 1.10.11+)
     local cli_detail="$HESTIA/bin/v-list-user-backup-restic"
-    if [ -f "$cli_detail" ] && ! grep -q "hestia-restic-nolock-v3" "$cli_detail" 2>/dev/null; then
+    if [ -f "$cli_detail" ] && ! grep -q "hestia-restic-nolock-v3" "$cli_detail" 2>/dev/null && ! { grep -q -- "restic --no-lock" "$cli_detail" 2>/dev/null && grep -q -- 'dump -- "\$snapshot"' "$cli_detail" 2>/dev/null; }; then
         if grep -q "hestia-restic-nolock-v" "$cli_detail" 2>/dev/null; then
             [ -f "${cli_detail}.original" ] && cp -f "${cli_detail}.original" "$cli_detail" 2>/dev/null || true
         elif ! grep -q "hestia-restic-" "$cli_detail" 2>/dev/null || [ ! -f "${cli_detail}.original" ]; then
@@ -1232,9 +1256,9 @@ DETAIL_EOF
         fi
     fi
 
-    # 2. v-list-user-files-restic (--no-lock + -- separator)
+    # 2. v-list-user-files-restic (--no-lock + -- separator; native in HestiaCP 1.10.11+)
     local cli_files="$HESTIA/bin/v-list-user-files-restic"
-    if [ -f "$cli_files" ] && { ! grep -q "hestia-restic-nolock-v1" "$cli_files" 2>/dev/null || ! grep -q -- "--json ls -- " "$cli_files" 2>/dev/null; }; then
+    if [ -f "$cli_files" ] && ! { grep -q -- "restic --no-lock" "$cli_files" 2>/dev/null && grep -q -- "--json ls -- " "$cli_files" 2>/dev/null; } && { ! grep -q "hestia-restic-nolock-v1" "$cli_files" 2>/dev/null || ! grep -q -- "--json ls -- " "$cli_files" 2>/dev/null; }; then
         if grep -q "hestia-restic-nolock-v" "$cli_files" 2>/dev/null; then
             [ -f "${cli_files}.original" ] && cp -f "${cli_files}.original" "$cli_files" 2>/dev/null || true
         elif ! grep -q "hestia-restic-" "$cli_files" 2>/dev/null || [ ! -f "${cli_files}.original" ]; then
@@ -1380,7 +1404,7 @@ DEL_MOD_EOF
                     found = 1
                     next
                 }
-                in_skip && (/^# Preserve/ || /^if snapshots_json=/ || /^sed -i .*backup\.pipe/ || /^#----------/) {
+                in_skip && (/^update_user_restic_snapshot_count/ || /^# Preserve/ || /^if snapshots_json=/ || /^sed -i .*backup\.pipe/ || /^#----------/) {
                     in_skip = 0
                     print
                     next
@@ -1405,9 +1429,9 @@ patch_restic_staging_perms() {
     local patch_tmp_root="/run"
     [ -d "$patch_tmp_root" ] && [ -w "$patch_tmp_root" ] || patch_tmp_root="${TMPDIR:-/tmp}"
 
-    # 1. v-backup-user-config (0700 root:root staging dir + no trailing slash unlink + 0660 $BACKUP/$user.log)
+    # 1. v-backup-user-config (0700 root:root staging dir + no trailing slash unlink + 0660 $BACKUP/$user.log; native fd-pinned in 1.10.11+)
     local cli_cfg="$HESTIA/bin/v-backup-user-config"
-    if [ -f "$cli_cfg" ] && ! grep -q "hestia-restic-staging-v1" "$cli_cfg" 2>/dev/null; then
+    if [ -f "$cli_cfg" ] && ! grep -q "hestia-restic-staging-v1" "$cli_cfg" 2>/dev/null && ! grep -q '/proc/\$\$/fd/9' "$cli_cfg" 2>/dev/null; then
         if ! grep -q "hestia-restic-" "$cli_cfg" 2>/dev/null || [ ! -f "${cli_cfg}.original" ]; then
             cp -f "$cli_cfg" "${cli_cfg}.original" 2>/dev/null || true
         fi
@@ -1517,7 +1541,7 @@ patch_restic_backup_exclusions() {
         cp -f "$cli_bkp" "${cli_bkp}.original" 2>/dev/null || true
     fi
 
-    if ! grep -q '\$BIN/v-backup-user-config \$user' "$cli_bkp" 2>/dev/null || \
+    if ! grep -qE '(\$BIN/v-backup-user-config \$user|"\$BIN/v-backup-user-config" "\$user")' "$cli_bkp" 2>/dev/null || \
        ! grep -q 'restic --repo .*backup /home/\$user$' "$cli_bkp" 2>/dev/null; then
         return 0
     fi
@@ -1602,10 +1626,23 @@ fi
 EXC_EOF
 
     if awk -v repl="$work_exc/block" '
-        /\$BIN\/v-backup-user-config \$user/ {
+        !found_cfg && /^\$BIN\/v-backup-user-config \$user$/ {
             print
             while ((getline line < repl) > 0) print line
             close(repl)
+            found_cfg = 1
+            next
+        }
+        !found_cfg && /if ! "\$BIN\/v-backup-user-config" "\$user"; then/ {
+            in_cfg_if = 1
+            print
+            next
+        }
+        in_cfg_if && /^fi$/ {
+            print
+            while ((getline line < repl) > 0) print line
+            close(repl)
+            in_cfg_if = 0
             found_cfg = 1
             next
         }

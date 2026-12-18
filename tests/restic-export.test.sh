@@ -13,7 +13,7 @@ export RESTIC_MASTER_KEY_FILE="$sand/master.key" FIXTURE_DATA="$sand/fixture"
 export EXPORT_TEST_STATE="$sand/state"
 mkdir -p "$HESTIA/conf" "$HESTIA/data/users/bob" "$sand/bin" "$sand/backup" "$EXPORT_TEST_STATE"
 mkdir -p "$FIXTURE_DATA/backup/hestia" "$FIXTURE_DATA/backup/web/example.com/hestia" "$FIXTURE_DATA/web/example.com/public_html"
-printf "VERSION='1.10.10'\nBACKUP='%s/backup'\nBACKUP_MODE='gzip'\nBACKUP_GZIP='1'\n" "$sand" > "$HESTIA/conf/hestia.conf"
+printf "VERSION='1.10.11'\nBACKUP='%s/backup'\nBACKUP_MODE='gzip'\nBACKUP_GZIP='1'\n" "$sand" > "$HESTIA/conf/hestia.conf"
 printf "REPO='local:fixture'\n" > "$HESTIA/conf/restic.conf"
 printf "U_BACKUPS='0'\nU_DISK='1'\n" > "$HESTIA/data/users/bob/user.conf"
 printf 'fixture-password\n' > "$HESTIA/data/users/bob/restic.conf"
@@ -127,7 +127,7 @@ HESTIA="$sand/patch-fixture"
 mkdir -p "$HESTIA/bin" "$HESTIA/conf" "$HESTIA/data/users/bob" "$HESTIA/data/queue" "$HESTIA/backup"
 mkdir -p "$HESTIA/web/templates/pages" "$HESTIA/web/list/backup/incremental" "$HESTIA/web/templates/includes"
 touch "$HESTIA/data/queue/backup.pipe"
-printf "VERSION='1.10.10'\nBACKUP='%s/backup'\n" "$HESTIA" > "$HESTIA/conf/hestia.conf"
+printf "VERSION='1.10.11'\nBACKUP='%s/backup'\n" "$HESTIA" > "$HESTIA/conf/hestia.conf"
 printf "REPO='local:fixture'\n" > "$HESTIA/conf/restic.conf"
 printf "U_BACKUPS_INCREMENTAL='3'\nU_BACKUPS='0'\n" > "$HESTIA/data/users/bob/user.conf"
 printf "fixture-password\n" > "$HESTIA/data/users/bob/restic.conf"
@@ -327,12 +327,12 @@ grep -q 'v-delete-user-backup-restic' "$HESTIA/web/delete/backup/incremental/ind
 [ -f "$HESTIA/web/templates/pages/list_backup_incremental.php.original" ]
 grep -q '/delete/backup/incremental/' "$HESTIA/web/templates/pages/list_backup_incremental.php"
 grep -q 'fa-trash icon-red' "$HESTIA/web/templates/pages/list_backup_incremental.php"
-grep -q 'hestia-restic-inc-ctrl-v5' "$HESTIA/web/list/backup/incremental/index.php"
+grep -q 'hestia-restic-inc-ctrl-v6' "$HESTIA/web/list/backup/incremental/index.php"
 grep -q '\$panel\[\$user_plain\]' "$HESTIA/web/list/backup/incremental/index.php"
 grep -q 'no-cache' "$HESTIA/web/list/backup/incremental/index.php"
 echo 'PASS: web UI patch installs hardened download/delete endpoints, trash action, instant search JS, and refreshed controller'
 
-# Version gate tests (1.10.10 pin, manual reject, apt-hook safe hold + alert dedupe, override, auto-clear)
+# Version gate tests (1.10.11 pin, manual reject, apt-hook safe hold + alert dedupe, override, auto-clear)
 vg_repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 (
     set -euo pipefail
@@ -355,12 +355,12 @@ ALERT
 
     source "$vg_repo_root/scripts/lib/version-gate.sh"
 
-    printf "VERSION='1.10.10'\n" > "$vg_sand/conf/hestia.conf"
+    printf "VERSION='1.10.11'\n" > "$vg_sand/conf/hestia.conf"
     rc=0
     check_hestia_core_patch_compatibility "manual" || rc=$?
     [ "$rc" -eq 0 ]
 
-    printf "VERSION='1.10.11'\n" > "$vg_sand/conf/hestia.conf"
+    printf "VERSION='1.10.12'\n" > "$vg_sand/conf/hestia.conf"
     rc=0
     check_hestia_core_patch_compatibility "manual" 2>/dev/null || rc=$?
     [ "$rc" -eq 1 ]
@@ -368,9 +368,9 @@ ALERT
     rc=0
     check_hestia_core_patch_compatibility "apt-hook" 2>/dev/null || rc=$?
     [ "$rc" -eq 2 ]
-    grep -qx 'held_version=1.10.11' "$HESTIA_TOOLS_HOLD_FILE"
+    grep -qx 'held_version=1.10.12' "$HESTIA_TOOLS_HOLD_FILE"
     [ "$(wc -l < "$VG_ALERT_LOG" | tr -d '[:space:]')" -eq 1 ]
-    grep -qx '1.10.11:1.10.10' "$VG_ALERT_LOG"
+    grep -qx '1.10.12:1.10.11' "$VG_ALERT_LOG"
 
     rc=0
     check_hestia_core_patch_compatibility "apt-hook" 2>/dev/null || rc=$?
@@ -383,7 +383,7 @@ ALERT
     [ "$rc" -eq 0 ]
 
     ALLOW_UNTESTED_HESTIA=0
-    printf "VERSION='1.10.10'\n" > "$vg_sand/conf/hestia.conf"
+    printf "VERSION='1.10.11'\n" > "$vg_sand/conf/hestia.conf"
     rc=0
     check_hestia_core_patch_compatibility "apt-hook" || rc=$?
     [ "$rc" -eq 0 ]
@@ -391,7 +391,7 @@ ALERT
 
     # Regression: admin contact fallback across suspended ROOT_USER -> active admin + 9>&- FD closure
     mkdir -p "$vg_sand/bin" "$vg_sand/web/inc" "$vg_sand/data/users/admin" "$vg_sand/data/users/opsadmin"
-    printf "ROOT_USER='admin'\nVERSION='1.10.12'\n" > "$vg_sand/conf/hestia.conf"
+    printf "ROOT_USER='admin'\nVERSION='1.10.13'\n" > "$vg_sand/conf/hestia.conf"
     printf "ROLE='admin'\nSUSPENDED='yes'\nCONTACT='old-suspended@example.com'\n" > "$vg_sand/data/users/admin/user.conf"
     printf "ROLE='admin'\nSUSPENDED='no'\nCONTACT='opsadmin@example.com'\n" > "$vg_sand/data/users/opsadmin/user.conf"
     cat > "$vg_sand/web/inc/mail-wrapper.php" <<'MAILW'
@@ -416,9 +416,9 @@ ALERT2
     ) || rc=$?
     [ "$rc" -eq 2 ]
     grep -qx 'TO=opsadmin@example.com|FD9=0' "$VG_MAIL_LOG"
-    grep -qx '1.10.12:1.10.10|FD9=0' "$VG_ALERT_LOG"
+    grep -qx '1.10.13:1.10.11|FD9=0' "$VG_ALERT_LOG"
 )
-echo 'PASS: version-gate enforces 1.10.10 pin, apt-hook hold + deduped alert, and override'
+echo 'PASS: version-gate enforces 1.10.11 pin, apt-hook hold + deduped alert, and override'
 
 # Restic staging perms, conf perms, and existing backup log hardening
 patch_restic_staging_perms
@@ -529,3 +529,43 @@ MAIN
     [ -z "$(ls -A "$det_sand/backup")" ]
 )
 echo 'PASS: v-list-user-backup-restic preserves parse failure exit code and cleans tmpdir'
+
+# HestiaCP 1.10.11 regression: multi-line v-backup-user-config block in v-backup-user-restic + update_user_restic_snapshot_count preservation
+(
+    set -euo pipefail
+    h11_sand="$sand/h11-fixture"
+    mkdir -p "$h11_sand/bin" "$h11_sand/conf" "$h11_sand/data/users/bob" "$h11_sand/backup"
+    cat > "$h11_sand/bin/v-backup-user-restic" <<'CLI'
+#!/bin/bash
+if ! "$BIN/v-backup-user-config" "$user"; then
+	echo "Unable to stage the configuration of $user for backup" | $SENDMAIL -s "$subj" "$email" "yes"
+	check_result "$E_BACKUP" "Unable to stage the configuration of $user for backup"
+fi
+export GOMAXPROCS=2
+ionice -c2 -n7 nice -n 19 restic --repo "${REPO%/}/$user" --limit-upload 10240 --read-concurrency 2 --password-file $USER_DATA/restic.conf backup /home/$user
+log_event "$OK" "$ARGUMENTS"
+CLI
+    cat > "$h11_sand/bin/v-delete-user-backup-restic" <<'CLI'
+#!/bin/bash
+forget_out=$(restic --repo "${REPO%/}/$user" --password-file "$USER_DATA/restic.conf" forget -- "$snapshot" 2>&1)
+forget_rc=$?
+if [ "$forget_rc" -ne 0 ]; then
+	check_result "$E_CONNECT" "Unable to delete Restic snapshot"
+fi
+
+update_user_restic_snapshot_count "$user"
+
+#----------------------------------------------------------#
+#                       Hestia                             #
+#----------------------------------------------------------#
+log_event "$OK" "$ARGUMENTS"
+CLI
+    chmod 0755 "$h11_sand/bin/v-backup-user-restic" "$h11_sand/bin/v-delete-user-backup-restic"
+    HESTIA="$h11_sand" patch_restic_backup_exclusions
+    HESTIA="$h11_sand" patch_restic_read_and_delete
+    grep -q 'hestia-restic-excludes-v1' "$h11_sand/bin/v-backup-user-restic"
+    grep -q 'backup "\${restic_excludes\[@\]}" /home/\$user' "$h11_sand/bin/v-backup-user-restic"
+    grep -q 'hestia-restic-delete-v3' "$h11_sand/bin/v-delete-user-backup-restic"
+    grep -q 'update_user_restic_snapshot_count "\$user"' "$h11_sand/bin/v-delete-user-backup-restic"
+)
+echo 'PASS: HestiaCP 1.10.11 v-backup-user-restic exclusions and v-delete-user-backup-restic snapshot counter preserved'

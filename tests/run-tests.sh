@@ -4775,7 +4775,7 @@ INST_DIR="$SAND_DIR/install_test"
 mkdir -p "$INST_DIR/hestia/bin" "$INST_DIR/hestia/conf" "$INST_DIR/modules/dummy-mod" \
          "$INST_DIR/cron.d" "$INST_DIR/cron-is-a-dir" "$INST_DIR/legacy-cron" \
          "$INST_DIR/log/sec" "$INST_DIR/log/rep" "$INST_DIR/backups" "$INST_DIR/run"
-printf "VERSION='1.10.10'\nBACKUP_SYSTEM='local'\n" > "$INST_DIR/hestia/conf/hestia.conf"
+printf "VERSION='1.10.11'\nBACKUP_SYSTEM='local'\n" > "$INST_DIR/hestia/conf/hestia.conf"
 cat > "$INST_DIR/modules/dummy-mod/install.sh" << 'EOF'
 #!/bin/bash
 [ -n "${MOCK_MOD_TRACE:-}" ] && printf 'ran:%s\n' "${MOCK_MOD_RC:-0}" >> "$MOCK_MOD_TRACE"
@@ -4884,7 +4884,7 @@ fi
 
 # 6e. Hybrid .tar schedule guard (write failure, commented-only Restic cron, and active Restic success)
 mkdir -p "$INST_DIR/hestia_restic/bin" "$INST_DIR/hestia_restic/conf"
-printf "VERSION='1.10.10'\nBACKUP_SYSTEM='local'\nBACKUP_INCREMENTAL='yes'\n" > "$INST_DIR/hestia_restic/conf/hestia.conf"
+printf "VERSION='1.10.11'\nBACKUP_SYSTEM='local'\nBACKUP_INCREMENTAL='yes'\n" > "$INST_DIR/hestia_restic/conf/hestia.conf"
 printf "REPO='local:fixture'\n" > "$INST_DIR/hestia_restic/conf/restic.conf"
 
 seed_hestiaweb_crontab() {
@@ -5422,7 +5422,7 @@ fi
 # 6n. install.sh --dovecot-imap-limit (default 30, explicit =25, and invalid values rejected)
 DOVE_INST_DIR="$SAND_DIR/dovecot_limit_test"
 mkdir -p "$DOVE_INST_DIR/conf.d" "$DOVE_INST_DIR/run" "$DOVE_INST_DIR/hestia/bin" "$DOVE_INST_DIR/hestia/conf"
-printf "VERSION='1.10.10'\nBACKUP_SYSTEM='local'\n" > "$DOVE_INST_DIR/hestia/conf/hestia.conf"
+printf "VERSION='1.10.11'\nBACKUP_SYSTEM='local'\n" > "$DOVE_INST_DIR/hestia/conf/hestia.conf"
 cat > "$DOVE_INST_DIR/hestia/bin/doveconf" << 'EOF'
 #!/bin/bash
 exit 0

@@ -600,7 +600,7 @@ if [ "$(id -u)" -eq 0 ]; then
     cp "$TEST_ROOT/orig_add.php" "$INST_HESTIA/web/add/mail/index.php"
     cp "$TEST_ROOT/orig_edit.php" "$INST_HESTIA/web/edit/mail/index.php"
     cp "$TEST_ROOT/orig_api.php" "$INST_HESTIA/web/api/index.php"
-    printf "VERSION='1.10.10'\n" > "$INST_HESTIA/conf/hestia.conf"
+    printf "VERSION='1.10.11'\n" > "$INST_HESTIA/conf/hestia.conf"
 
     # 6a. Fresh standalone module install creates 0644 config, patches core files, and installs standalone APT hook
     if HESTIA="$INST_HESTIA" MFP_CONF="$INST_CONF" APT_CONF_DIR="$INST_APT" MFP_BAK_DIR="$INST_BAK" \

@@ -1,7 +1,7 @@
 # HestiaCP Toolkit
 
 [![GitHub Stars](https://img.shields.io/github/stars/webxtekstudio/hestiacp-toolkit?style=flat-square&logo=github&labelColor=080c09&color=54ff8a)](https://github.com/webxtekstudio/hestiacp-toolkit/stargazers)
-[![HestiaCP Target](https://img.shields.io/badge/HestiaCP-1.10.10-5cf6ff?style=flat-square&labelColor=080c09)](https://github.com/hestiacp/hestiacp)
+[![HestiaCP Target](https://img.shields.io/badge/HestiaCP-1.10.11-5cf6ff?style=flat-square&labelColor=080c09)](https://github.com/hestiacp/hestiacp)
 [![Platforms](https://img.shields.io/badge/Debian%20%7C%20Ubuntu-LTS-54ff8a?style=flat-square&labelColor=080c09)](./install.sh)
 [![Modules](https://img.shields.io/badge/Modules-12%20CLI%20%2B%203%20Guides-ffd24a?style=flat-square&labelColor=080c09)](#custom-scripts-scripts)
 [![Companion MCP](https://img.shields.io/badge/MCP-webxtekstudio%2Fhestiacp--mcp-5cf6ff?style=flat-square&labelColor=080c09)](https://github.com/webxtekstudio/hestiacp-mcp)
@@ -19,7 +19,7 @@ Built and battle-tested for real production environments. A contribution to the 
 
 Want AI assistants (Claude, Cursor, VS Code, Codex, Antigravity) to inspect and safely operate these tools over SSH?
 
-**[webxtekstudio/hestiacp-mcp](https://github.com/webxtekstudio/hestiacp-mcp)** is our official fail-closed TypeScript **Model Context Protocol (MCP)** server engineered specifically for HestiaCP 1.10.10 hosts:
+**[webxtekstudio/hestiacp-mcp](https://github.com/webxtekstudio/hestiacp-mcp)** is our official fail-closed TypeScript **Model Context Protocol (MCP)** server engineered specifically for HestiaCP 1.10.11 hosts:
 
 - **Auto-detects this toolkit over SSH (`toolkit` & `upgrade` toolsets):** Exposes structured read-only inspection (`hestia_useful_tools_status`, `hestia_verify_backups`, `hestia_security_audit`, `hestia_system_report`, `hestia_mail_forward_audit`, `hestia_fail2ban_status`, `hestia_restic_status`, `hestia_harden_status`) plus opt-in `dryRun`-first operational wrappers.
 - **Syncs `AI/knowledge/` directly:** Bundles the 16 curated manuals in [`AI/knowledge`](./AI/knowledge/) as verified MCP guides (`hestia_get_guide` and `hestia://knowledge/{topic}`).
@@ -169,7 +169,7 @@ Automation and maintenance scripts to enhance HestiaCP's default capabilities.
 
 ### Prerequisites
 
-- A server running **HestiaCP** (core file patches are verified & pinned to **1.10.10**; standalone scripts work across recent versions)
+- A server running **HestiaCP** (core file patches are verified & pinned to **1.10.11**; standalone scripts work across recent versions)
 - **Root access** via SSH
 - `git` installed (`apt install git` if needed)
 
@@ -195,7 +195,7 @@ bash install.sh --harden                 # Run only the 5-pillar Server Hardenin
 bash install.sh --crowdsec               # Run Server Hardening + CrowdSec Collaborative IPS (6 pillars)
 bash install.sh --fail2ban               # Run only the Fail2Ban Email Optimizer
 bash install.sh --mail-forward-policy    # Run only the Mail Forward Policy module
-bash install.sh --allow-untested-hestia  # Override the HestiaCP 1.10.10 core-patch version pin (manual runs)
+bash install.sh --allow-untested-hestia  # Override the HestiaCP 1.10.11 core-patch version pin (manual runs)
 ```
 
 This installs the selected tools to `/usr/local/hestia/bin/` and creates default configs in `/etc/` (existing configs are never overwritten on re-runs; original backups go to `/var/backups/hestiacp-useful-tools/`).

@@ -485,7 +485,7 @@
       "source": "scripts/backup-core-patches/templates/list_backup_incremental.php",
       "destRelativeToHestia": "web/templates/pages/list_backup_incremental.php",
       "module": "backup-core-patches",
-      "sha256": "d8676b321f28c365efb339f4113c866bb79d647fe39f4bcf2d2f1a0cace77d2d",
+      "sha256": "01a8734edf41690b111f81600c7256eb499eae49d89d7105cb2986194a583713",
       "executable": false,
       "optional": true
     }

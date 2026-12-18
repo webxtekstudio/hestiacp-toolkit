@@ -305,7 +305,7 @@ fi
 LOCK_TEST_DIR="$TEST_ROOT/install_lock"
 mkdir -p "$LOCK_TEST_DIR/hestia/bin" "$LOCK_TEST_DIR/hestia/conf" \
          "$LOCK_TEST_DIR/modules/dummy" "$LOCK_TEST_DIR/run" "$LOCK_TEST_DIR/bin"
-printf "VERSION='1.10.10'\nBACKUP_SYSTEM='local'\n" > "$LOCK_TEST_DIR/hestia/conf/hestia.conf"
+printf "VERSION='1.10.11'\nBACKUP_SYSTEM='local'\n" > "$LOCK_TEST_DIR/hestia/conf/hestia.conf"
 cat > "$LOCK_TEST_DIR/modules/dummy/install.sh" << 'EOF'
 #!/usr/bin/env bash
 touch "${MOCK_MOD_MARKER:?}"

@@ -30,19 +30,19 @@
 						<span class="name"><?= tohtml( _("Name")) ?> <i class="fas fa-arrow-down-a-z"></i></span><span class="up"><i class="fas fa-arrow-up-a-z"></i></span>
 					</li>
 				</ul>
+				<?php if ($read_only !== true) { ?>
+					<form x-data x-bind="BulkEdit" action="/bulk/backup/incremental/" method="post">
+						<input type="hidden" name="token" value="<?= tohtml($_SESSION["token"]) ?>">
+						<select class="form-select" name="action">
+							<option value=""><?= tohtml( _("Apply to selected")) ?></option>
+							<option value="delete"><?= tohtml( _("Delete")) ?></option>
+						</select>
+						<button type="submit" class="toolbar-input-submit" title="<?= tohtml( _("Apply to selected")) ?>">
+							<i class="fas fa-arrow-right"></i>
+						</button>
+					</form>
+				<?php } ?>
 			</div>
-			<?php if ($read_only !== true) { ?>
-				<form x-data x-bind="BulkEdit" action="/bulk/backup/incremental/" method="post">
-					<input type="hidden" name="token" value="<?= tohtml($_SESSION["token"]) ?>">
-					<select class="form-select" name="action">
-						<option value=""><?= tohtml( _("Apply to selected")) ?></option>
-						<option value="delete"><?= tohtml( _("Delete")) ?></option>
-					</select>
-					<button type="submit" class="toolbar-input-submit" title="<?= tohtml( _("Apply to selected")) ?>">
-						<i class="fas fa-arrow-right"></i>
-					</button>
-				</form>
-			<?php } ?>
 			<div class="toolbar-search">
 				<form action="/list/backup/incremental/" method="get">
 					<input type="hidden" name="token" value="<?= tohtml($_SESSION["token"]) ?>">
@@ -102,7 +102,7 @@
 					<ul class="units-table-row-actions">
 						<li class="units-table-row-action u-mr10 shortcut-b" data-key-action="href">
 							<a
-								class="units-table-row-action-link"
+								class="units-table-row-action-link data-controls"
 								href="/list/backup/incremental/?<?= tohtml(http_build_query(["snapshot" => $value['short_id'], "browse" => 'yes', "token" => $_SESSION["token"]])) ?>"
 								title="<?= tohtml( _("Browse")) ?>"
 							>
@@ -112,7 +112,7 @@
 						</li>
 						<li class="units-table-row-action u-mr10 shortcut-d" data-key-action="href">
 							<a
-								class="units-table-row-action-link"
+								class="units-table-row-action-link data-controls"
 								href="/download/backup/incremental/?<?= tohtml(http_build_query(["snapshot" => $value['short_id'], "token" => $_SESSION["token"]])) ?>"
 								title="<?= tohtml( _("Download")) ?>"
 							>
@@ -169,9 +169,10 @@
 	 ?>
 </div>
 
-	<div class="units-table-footer">
+<footer class="app-footer">
+	<div class="container app-footer-inner">
 		<p>
 			<?php printf(ngettext("%d snapshot", "%d snapshots", $i), $i); ?>
 		</p>
 	</div>
-</div>
+</footer>

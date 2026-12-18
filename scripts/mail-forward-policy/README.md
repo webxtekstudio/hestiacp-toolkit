@@ -34,7 +34,7 @@ cd /root/hestiacp-useful-tools/scripts/mail-forward-policy
 bash install.sh
 ```
 
-Core PHP hooks are gated by `scripts/lib/version-gate.sh` (currently pinned to HestiaCP `1.10.10`). If you intentionally run on a different verified HestiaCP release during a manual run, pass `--allow-untested-hestia`:
+Core PHP hooks are gated by `scripts/lib/version-gate.sh` (currently pinned to HestiaCP `1.10.11`). If you intentionally run on a different verified HestiaCP release during a manual run, pass `--allow-untested-hestia`:
 
 ```bash
 bash install.sh --mail-forward-policy --allow-untested-hestia
@@ -114,7 +114,7 @@ v-mail-forward-policy --disable
 - **HestiaCP Package Upgrades & APT Auto-Heal:** `/usr/local/hestia/web/inc/mail_forward_policy.php` and `/usr/local/hestia/web/js/custom_scripts/mail-forward-policy-ui.php` survive panel upgrades automatically. When APT upgrades HestiaCP packages and overwrites `web/{add/mail,edit/mail,api}/index.php`:
   - Standalone installations install `/etc/apt/apt.conf.d/99hestia-mail-forward-policy` (only when the repository tree and all ancestor directories up to `/` are root-owned, symlink-free, and non-group/world-writable), which runs `install.sh --mail-forward-policy --apt-hook` automatically.
   - Full-toolkit installations use `/etc/apt/apt.conf.d/99hestia-custom-patches`, which covers `mail-forward-policy` alongside `backup-core-patches` and `nginx-txt-nocache` (the redundant standalone hook file is automatically removed).
-  - Both hooks enforce `scripts/lib/version-gate.sh`: on matching HestiaCP `1.10.10`, hooks are refreshed automatically; on an untested HestiaCP version, core PHP mutations are safely placed on hold and an admin notification/email is sent once.
+  - Both hooks enforce `scripts/lib/version-gate.sh`: on matching HestiaCP `1.10.11`, hooks are refreshed automatically; on an untested HestiaCP version, core PHP mutations are safely placed on hold and an admin notification/email is sent once.
   - **Coexistence with HestiaCP `1.11.0+` native support:** When upgrading to HestiaCP `1.11.0+` (which defines `hst_validate_mail_forward_policy` natively in core), the installer detects native support automatically, preserves the native helper and core files, skips duplicate hook injection, removes any obsolete toolkit `mail-forward-policy-ui.php`, and advises migrating `/etc/hestiacp-mail-forward-policy.conf` (`ENABLED="yes"`) to native `POLICY_USER_EXTERNAL_MAIL_FORWARD`.
 - **Disabling Permanently:** On full-toolkit installations where `99hestia-custom-patches` re-applies core modules after APT upgrades, set `ENABLED="no"` in `/etc/hestiacp-mail-forward-policy.conf` if you want the policy to remain inactive across future updates. Running `v-mail-forward-policy --disable` restores all core PHP files cleanly and removes the standalone APT hook (`99hestia-mail-forward-policy`).
 - **Recommended Quota Hardening (`MAIL_DOMAINS`):** HestiaCP's `v-add-mail-domain` only checks whether another local user owns a domain, without DNS/MX verification. Do not leave non-admin users with `MAIL_DOMAINS='unlimited'`; set per-user `MAIL_DOMAINS` limits matching their actual domain count (`v-change-user-config-value <user> MAIL_DOMAINS <count>`) so a client cannot temporarily add an external domain (such as `gmail.com`), create a forward to it, and delete it afterwards.
